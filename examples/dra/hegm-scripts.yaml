@@ -1,0 +1,678 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: hegm-scripts
+  namespace: hegm-demo
+data:
+  # ----------------------------------------------------------------
+  # launcher.py — HeGM Launcher (Python 3.6+ compatible)
+  # ----------------------------------------------------------------
+  launcher.py: |
+    #!/usr/bin/env python3
+    """
+    launcher.py — HeGM Launcher
+    ============================
+    Heterogeneous GPU Migration Framework
+
+    A lightweight, CPU-only supervisor that spawns the user's training script
+    (the *Worker*) as a subprocess with the HeGM ``sitecustomize.py`` payload
+    injected via ``PYTHONPATH``.
+
+    Lifecycle
+    ---------
+        1. Spawn the Worker with the user-supplied command.
+        2. Wait for it to exit.
+        3. **Exit 0**  -> training finished, exit normally.
+           **Exit 99** -> Worker saved its state and died (GPU context cleared).
+               a. Write the flag file ``/tmp/READY_FOR_CRIU``.
+               b. Poll (1 s) until the external controller removes the flag
+                  (signalling that the Kubelet checkpoint is complete).
+               c. Respawn a new Worker (go to step 1).
+           **Other**   -> unexpected failure, propagate the exit code.
+
+    Usage
+    -----
+        python launcher.py <user_command> [args ...]
+
+    Examples
+    --------
+        python launcher.py python train.py --epochs 100
+        python launcher.py python -m torch.distributed.launch train.py
+
+    Environment
+    -----------
+        HEGM_EXIT_CODE       -- exit code the Worker uses for "snapshot done"
+                                (default ``99``; must match sitecustomize.py).
+        HEGM_READY_FLAG      -- path of the CRIU-ready flag file
+                                (default ``/checkpoint/READY_FOR_CRIU``).
+        HEGM_POLL_INTERVAL   -- seconds between flag-file polls (default ``1``).
+        HEGM_CHECKPOINT_PATH -- checkpoint file written by the Worker
+                                (default ``/checkpoint/latest.pt``;
+                                must match sitecustomize.py).
+
+    Architecture Reference
+    ----------------------
+    See ``docs/HeGM_Architecture.md`` -- The Launcher.
+    """
+
+    import os
+    import subprocess
+    import sys
+    import time
+    from typing import Dict, List, Optional
+
+    # --------------------------------------------------------------------------
+    # Configuration
+    # --------------------------------------------------------------------------
+    SNAPSHOT_EXIT_CODE = int(os.environ.get("HEGM_EXIT_CODE", "99"))
+    READY_FLAG = os.environ.get("HEGM_READY_FLAG", "/checkpoint/READY_FOR_CRIU")
+    POLL_INTERVAL = float(os.environ.get("HEGM_POLL_INTERVAL", "1"))
+    CHECKPOINT_PATH = os.environ.get("HEGM_CHECKPOINT_PATH", "/checkpoint/latest.pt")
+
+    # Directory that contains sitecustomize.py (this script lives beside it).
+    _PAYLOAD_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+    # --------------------------------------------------------------------------
+    # Helpers
+    # --------------------------------------------------------------------------
+
+    def _build_env():
+        # type: () -> Dict[str, str]
+        """Return a copy of the current environment with PYTHONPATH extended."""
+        env = os.environ.copy()
+        existing = env.get("PYTHONPATH", "")
+        if existing:
+            env["PYTHONPATH"] = _PAYLOAD_DIR + os.pathsep + existing
+        else:
+            env["PYTHONPATH"] = _PAYLOAD_DIR
+        return env
+
+
+    def _create_ready_flag():
+        # type: () -> None
+        """Create the flag file that signals 'Worker is down, ready for CRIU'."""
+        try:
+            with open(READY_FLAG, "w") as fh:
+                fh.write(str(os.getpid()))
+        except FileNotFoundError:
+            flag_dir = os.path.dirname(READY_FLAG)
+            if flag_dir:
+                os.makedirs(flag_dir, exist_ok=True)
+            with open(READY_FLAG, "w") as fh:
+                fh.write(str(os.getpid()))
+
+
+    def _wait_for_flag_removal():
+        # type: () -> None
+        """Block until the external controller removes the ready-flag file."""
+        while os.path.exists(READY_FLAG):
+            time.sleep(POLL_INTERVAL)
+
+
+    def _slurp_checkpoint():
+        # type: () -> Optional[bytes]
+        """Read checkpoint file into Python heap (RAM) for CRIU capture."""
+        if not os.path.isfile(CHECKPOINT_PATH):
+            print("[Launcher] No checkpoint at %s to buffer." % CHECKPOINT_PATH)
+            sys.stdout.flush()
+            return None
+        with open(CHECKPOINT_PATH, "rb") as fh:
+            buf = fh.read()
+        size_mb = len(buf) / (1024 * 1024)
+        print("[Launcher] Checkpoint buffered into RAM (%.1f MB)." % size_mb)
+        sys.stdout.flush()
+        return buf
+
+
+    def _flush_checkpoint(buf):
+        # type: (bytes) -> None
+        """Write buffered checkpoint back to disk for the Worker to load."""
+        ckpt_dir = os.path.dirname(CHECKPOINT_PATH)
+        if ckpt_dir and not os.path.isdir(ckpt_dir):
+            os.makedirs(ckpt_dir, exist_ok=True)
+        with open(CHECKPOINT_PATH, "wb") as fh:
+            fh.write(buf)
+        size_mb = len(buf) / (1024 * 1024)
+        print("[Launcher] Checkpoint flushed to %s (%.1f MB)." % (CHECKPOINT_PATH, size_mb))
+        sys.stdout.flush()
+
+
+    def _spawn_worker(command, env):
+        # type: (List[str], Dict[str, str]) -> int
+        """Spawn the user command and return its exit code."""
+        print("[Launcher] Spawning worker: %s" % " ".join(command))
+        sys.stdout.flush()
+        proc = subprocess.Popen(command, env=env)
+        proc.wait()
+        return proc.returncode
+
+
+    # --------------------------------------------------------------------------
+    # Main loop
+    # --------------------------------------------------------------------------
+
+    def main(command):
+        # type: (List[str]) -> int
+        """Run the Launcher-Worker loop with RAM checkpoint buffering."""
+        env = _build_env()
+        iteration = 0
+        checkpoint_buffer = None  # type: Optional[bytes]
+
+        while True:
+            # Flush buffer to disk before (re)spawning — critical on CRIU restore
+            if checkpoint_buffer is not None:
+                _flush_checkpoint(checkpoint_buffer)
+                checkpoint_buffer = None
+
+            iteration += 1
+            print("[Launcher] ---- iteration %d ----" % iteration)
+            sys.stdout.flush()
+
+            rc = _spawn_worker(command, env)
+            print("[Launcher] Worker exited with code %s" % rc)
+            sys.stdout.flush()
+
+            if rc == 0:
+                print("[Launcher] Worker finished successfully. Exiting.")
+                sys.stdout.flush()
+                return 0
+
+            if rc == SNAPSHOT_EXIT_CODE:
+                print("[Launcher] Worker ready for snapshot.")
+                sys.stdout.flush()
+
+                # Slurp checkpoint into RAM so CRIU carries it
+                checkpoint_buffer = _slurp_checkpoint()
+
+                _create_ready_flag()
+                print("[Launcher] Flag created at %s. Waiting for controller to remove it..." % READY_FLAG)
+                sys.stdout.flush()
+
+                _wait_for_flag_removal()
+                print("[Launcher] Snapshot complete. Resuming...")
+                sys.stdout.flush()
+                continue
+
+            print("[Launcher] Worker failed with unexpected exit code %s. Aborting." % rc)
+            sys.stdout.flush()
+            return rc
+
+
+    # --------------------------------------------------------------------------
+    # Command normalisation
+    # --------------------------------------------------------------------------
+
+    def _normalize_command(argv):
+        # type: (List[str]) -> List[str]
+        """Prepend the Python interpreter when the user passes a bare .py script."""
+        if argv and argv[0].endswith(".py"):
+            return [sys.executable, "-u"] + argv
+        return argv
+
+
+    # --------------------------------------------------------------------------
+    # Entry point
+    # --------------------------------------------------------------------------
+
+    if __name__ == "__main__":
+        if len(sys.argv) < 2:
+            print(
+                "Usage: python launcher.py <command> [args ...]\n"
+                "Example: python launcher.py python train.py --epochs 100"
+            )
+            sys.exit(1)
+
+        user_command = _normalize_command(sys.argv[1:])
+        sys.exit(main(user_command))
+
+
+  # ----------------------------------------------------------------
+  # sitecustomize.py — HeGM Payload (Python 3.6+ compatible)
+  # ----------------------------------------------------------------
+  sitecustomize.py: |
+    """
+    sitecustomize.py — HeGM Payload
+    ================================
+    Heterogeneous GPU Migration Framework
+
+    Automatically loaded by the Python interpreter when placed on PYTHONPATH.
+    Provides:
+
+        1. Import Hook -- intercepts ``import torch`` via a PEP-451
+           MetaPathFinder so that monkey-patches are applied the instant
+           PyTorch is available.
+        2. Model / Optimizer Tracking -- wraps torch.nn.Module.__init__
+           and torch.optim.Optimizer.__init__ to register every instance in
+           global tracking lists.
+        3. Auto-Resume -- on the first Optimizer creation, checks for a
+           checkpoint file and calls load_state_dict on all tracked root
+           models and optimizers.
+        4. SIGUSR1 Handler -- serializes all tracked state to disk and
+           performs a clean exit (code 99) so the Launcher can respawn the
+           worker on new hardware.
+        5. DataParallel / DDP -- transparently unwraps wrapper modules when
+           saving and loading state dicts.
+
+    Configuration (environment variables)
+    --------------------------------------
+        HEGM_CHECKPOINT_PATH  -- checkpoint file location
+                                 (default: /checkpoint/latest.pt)
+        HEGM_EXIT_CODE        -- exit code on SIGUSR1 (default: 99)
+    """
+
+    import functools
+    import importlib
+    import importlib.abc
+    import importlib.machinery
+    import importlib.util
+    import os
+    import signal
+    import sys
+    import threading
+    import weakref
+    from typing import Any, Dict, List, Optional, Set
+
+    # --------------------------------------------------------------------------
+    # Configuration
+    # --------------------------------------------------------------------------
+    CHECKPOINT_PATH = os.environ.get("HEGM_CHECKPOINT_PATH", "/checkpoint/latest.pt")
+    EXIT_CODE = int(os.environ.get("HEGM_EXIT_CODE", "99"))
+
+    # --------------------------------------------------------------------------
+    # Global tracking state
+    # --------------------------------------------------------------------------
+    __tracked_models = []       # type: List[weakref.ref]
+    __tracked_optimizers = []   # type: List[weakref.ref]
+
+    _checkpoint_loaded = False  # type: bool
+    _torch_patched = False      # type: bool
+    _lock = threading.Lock()
+
+    # --------------------------------------------------------------------------
+    # Utility helpers
+    # --------------------------------------------------------------------------
+
+    def _unwrap_model(model):
+        # type: (Any) -> Any
+        """Unwrap DataParallel / DistributedDataParallel."""
+        while hasattr(model, "module"):
+            model = model.module
+        return model
+
+
+    def _live_refs(ref_list):
+        # type: (List[weakref.ref]) -> List[Any]
+        """Dereference a list of weak-refs and return only live objects."""
+        alive = []
+        for r in ref_list:
+            obj = r()
+            if obj is not None:
+                alive.append(obj)
+        return alive
+
+
+    def _has_parameters(module):
+        # type: (Any) -> bool
+        """Return True if module owns at least one parameter (recursively)."""
+        try:
+            next(module.parameters())
+            return True
+        except StopIteration:
+            return False
+
+
+    def _root_models():
+        # type: () -> List[Any]
+        """Return tracked models that are not sub-modules of another model
+        and that carry learnable parameters.
+
+        Stateless modules (e.g. nn.ReLU, HuggingFace ACT2FN singletons)
+        are excluded -- they have no parameters to checkpoint and would
+        pollute the creation-order index used for save/restore matching.
+        """
+        all_models = _live_refs(__tracked_models)
+        if not all_models:
+            return []
+
+        child_ids = set()  # type: Set[int]
+        for m in all_models:
+            for child in m.modules():
+                if child is not m:
+                    child_ids.add(id(child))
+
+        return [
+            m for m in all_models
+            if id(m) not in child_ids and _has_parameters(m)
+        ]
+
+
+    # --------------------------------------------------------------------------
+    # RNG state helpers
+    # --------------------------------------------------------------------------
+
+    def _collect_rng_states():
+        # type: () -> Dict[str, Any]
+        """Snapshot all RNG states for deterministic resumption."""
+        import torch
+        rng = {}  # type: Dict[str, Any]
+        rng["torch_cpu"] = torch.random.get_rng_state()
+        if torch.cuda.is_available():
+            rng["torch_cuda"] = torch.cuda.get_rng_state_all()
+        if "random" in sys.modules:
+            import random
+            rng["python"] = random.getstate()
+        if "numpy" in sys.modules:
+            import numpy
+            rng["numpy"] = numpy.random.get_state()
+        return rng
+
+
+    def _restore_rng_states(rng):
+        # type: (Dict[str, Any]) -> None
+        """Restore RNG states captured by _collect_rng_states."""
+        import torch
+        if "torch_cpu" in rng:
+            torch.random.set_rng_state(rng["torch_cpu"])
+        if "torch_cuda" in rng and torch.cuda.is_available():
+            torch.cuda.set_rng_state_all(rng["torch_cuda"])
+        if "python" in rng:
+            import random
+            random.setstate(rng["python"])
+        if "numpy" in rng:
+            import numpy
+            numpy.random.set_state(rng["numpy"])
+
+
+    # --------------------------------------------------------------------------
+    # Checkpoint save
+    # --------------------------------------------------------------------------
+
+    def _save_checkpoint():
+        # type: () -> None
+        """Serialize all tracked state (models, optimizers, steps, RNG)."""
+        import torch
+
+        models = _root_models()
+        optimizers = _live_refs(__tracked_optimizers)
+
+        payload = {}  # type: Dict[str, Any]
+        payload["models"] = []
+        payload["optimizers"] = []
+
+        for idx, mdl in enumerate(models):
+            inner = _unwrap_model(mdl)
+            payload["models"].append({
+                "idx": idx,
+                "cls": type(inner).__qualname__,
+                "state_dict": inner.state_dict(),
+            })
+
+        for idx, opt in enumerate(optimizers):
+            payload["optimizers"].append({
+                "idx": idx,
+                "cls": type(opt).__qualname__,
+                "state_dict": opt.state_dict(),
+            })
+
+        payload["step_counts"] = [
+            getattr(opt, "_hegm_step", 0) for opt in optimizers
+        ]
+        payload["rng_states"] = _collect_rng_states()
+
+        ckpt_dir = os.path.dirname(CHECKPOINT_PATH)
+        if ckpt_dir:
+            os.makedirs(ckpt_dir, exist_ok=True)
+
+        tmp_path = CHECKPOINT_PATH + ".tmp"
+        torch.save(payload, tmp_path)
+        os.replace(tmp_path, CHECKPOINT_PATH)
+
+
+    # --------------------------------------------------------------------------
+    # Checkpoint load (auto-resume)
+    # --------------------------------------------------------------------------
+
+    def _move_optimizer_state_to_device(optimizer):
+        # type: (Any) -> None
+        """Move optimizer state tensors to match their parameter devices."""
+        import torch
+
+        for group in optimizer.param_groups:
+            for p in group["params"]:
+                if p not in optimizer.state:
+                    continue
+                state = optimizer.state[p]
+                for key, val in state.items():
+                    if isinstance(val, torch.Tensor) and val.device != p.device:
+                        state[key] = val.to(p.device)
+
+
+    def _try_load_checkpoint():
+        # type: () -> None
+        """Load checkpoint into tracked root models and optimizers if it exists."""
+        global _checkpoint_loaded
+
+        with _lock:
+            if _checkpoint_loaded:
+                return
+            _checkpoint_loaded = True
+
+        if not os.path.isfile(CHECKPOINT_PATH):
+            return
+
+        import torch
+
+        try:
+            ckpt = torch.load(
+                CHECKPOINT_PATH, map_location="cpu", weights_only=False
+            )
+        except TypeError:
+            ckpt = torch.load(CHECKPOINT_PATH, map_location="cpu")
+        except Exception as exc:
+            print("[HeGM] WARNING -- failed to read checkpoint: %s" % exc)
+            sys.stderr.flush()
+            return
+
+        # --- restore models ---
+        models = _root_models()
+        for entry in ckpt.get("models", []):
+            idx = entry["idx"]
+            if idx < len(models):
+                inner = _unwrap_model(models[idx])
+                try:
+                    inner.load_state_dict(entry["state_dict"])
+                    print("[HeGM] Restored model[%d] (%s)" % (idx, entry["cls"]))
+                except Exception as exc:
+                    print("[HeGM] WARNING -- model[%d] restore failed: %s" % (idx, exc))
+                    sys.stderr.flush()
+            else:
+                print("[HeGM] WARNING -- checkpoint has model[%d] but only %d root model(s) tracked" % (idx, len(models)))
+                sys.stderr.flush()
+
+        # --- restore optimizers ---
+        optimizers = _live_refs(__tracked_optimizers)
+        for entry in ckpt.get("optimizers", []):
+            idx = entry["idx"]
+            if idx < len(optimizers):
+                try:
+                    optimizers[idx].load_state_dict(entry["state_dict"])
+                    _move_optimizer_state_to_device(optimizers[idx])
+                    print("[HeGM] Restored optimizer[%d] (%s)" % (idx, entry["cls"]))
+                except Exception as exc:
+                    print("[HeGM] WARNING -- optimizer[%d] restore failed: %s" % (idx, exc))
+                    sys.stderr.flush()
+            else:
+                print("[HeGM] WARNING -- checkpoint has optimizer[%d] but only %d optimizer(s) tracked" % (idx, len(optimizers)))
+                sys.stderr.flush()
+
+        # --- restore step counts ---
+        step_counts = ckpt.get("step_counts", [])
+        for idx, count in enumerate(step_counts):
+            if idx < len(optimizers):
+                optimizers[idx]._hegm_step = count
+                print("[HeGM] Optimizer[%d] resuming from global step %d" % (idx, count))
+
+        # --- restore RNG states ---
+        rng = ckpt.get("rng_states")
+        if rng:
+            try:
+                _restore_rng_states(rng)
+                print("[HeGM] RNG states restored (torch/CUDA/Python/NumPy)")
+            except Exception as exc:
+                print("[HeGM] WARNING -- RNG state restore failed: %s" % exc)
+                sys.stderr.flush()
+
+        print("[HeGM] Checkpoint resumed from %s" % CHECKPOINT_PATH)
+
+
+    # --------------------------------------------------------------------------
+    # Signal handling -- SIGUSR1
+    # --------------------------------------------------------------------------
+
+    def _sigusr1_handler(signum, frame):
+        # type: (int, Any) -> None
+        """Save checkpoint, log, exit."""
+        if "torch" not in sys.modules:
+            print("[HeGM] SIGUSR1 received but torch was never imported -- nothing to save.")
+            sys.stderr.flush()
+            sys.exit(EXIT_CODE)
+
+        print("[HeGM] SIGUSR1 received. Saving checkpoint...")
+        sys.stderr.flush()
+        try:
+            _save_checkpoint()
+        except Exception as exc:
+            print("[HeGM] ERROR saving checkpoint: %s" % exc)
+            sys.stderr.flush()
+
+        print("[HeGM] Checkpoint saved. Exiting for migration.")
+        sys.exit(EXIT_CODE)
+
+
+    if hasattr(signal, "SIGUSR1"):
+        signal.signal(signal.SIGUSR1, _sigusr1_handler)
+
+
+    # --------------------------------------------------------------------------
+    # Monkey-patching
+    # --------------------------------------------------------------------------
+
+    def _apply_patches():
+        # type: () -> None
+        """Wrap nn.Module.__init__ and optim.Optimizer.__init__."""
+        global _torch_patched
+
+        with _lock:
+            if _torch_patched:
+                return
+            _torch_patched = True
+
+        import torch.nn as nn
+        import torch.optim as optim
+
+        _original_module_init = nn.Module.__init__
+
+        @functools.wraps(_original_module_init)
+        def _patched_module_init(self, *args, **kwargs):
+            _original_module_init(self, *args, **kwargs)
+            __tracked_models.append(weakref.ref(self))
+
+        nn.Module.__init__ = _patched_module_init
+
+        _original_optimizer_init = optim.Optimizer.__init__
+
+        @functools.wraps(_original_optimizer_init)
+        def _patched_optimizer_init(self, *args, **kwargs):
+            _original_optimizer_init(self, *args, **kwargs)
+            __tracked_optimizers.append(weakref.ref(self))
+
+            # Per-instance step() wrapper -- subclasses override step(),
+            # so we must wrap the bound method on each instance.
+            self._hegm_step = 0
+            _orig_step = self.step
+
+            def _counted_step(*a, **kw):
+                result = _orig_step(*a, **kw)
+                self._hegm_step += 1
+                return result
+
+            self.step = _counted_step
+
+            _try_load_checkpoint()
+
+        optim.Optimizer.__init__ = _patched_optimizer_init
+
+        print("[HeGM] Patches applied -- tracking torch.nn.Module & torch.optim.Optimizer")
+
+
+    # --------------------------------------------------------------------------
+    # PEP-451 Import Hook -- MetaPathFinder + Loader
+    # --------------------------------------------------------------------------
+
+    class _HeGMLoader(importlib.abc.Loader):
+        """Wraps the real torch loader to apply patches after exec_module."""
+
+        def __init__(self, original_loader):
+            self._original = original_loader
+
+        def create_module(self, spec):
+            if hasattr(self._original, "create_module"):
+                return self._original.create_module(spec)
+            return None
+
+        def exec_module(self, module):
+            """Execute the real torch/__init__.py, then apply patches."""
+            self._original.exec_module(module)
+            _apply_patches()
+
+
+    class _HeGMFinder(importlib.abc.MetaPathFinder):
+        """One-shot MetaPathFinder that intercepts import torch."""
+
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname != "torch":
+                return None
+
+            try:
+                sys.meta_path.remove(self)
+            except ValueError:
+                return None
+
+            real_spec = importlib.util.find_spec("torch")
+            if real_spec is None:
+                return None
+
+            real_spec.loader = _HeGMLoader(real_spec.loader)
+            return real_spec
+
+
+    # --------------------------------------------------------------------------
+    # Public API -- ``import hegm``
+    # --------------------------------------------------------------------------
+
+    import types as _types
+
+    _hegm_mod = _types.ModuleType("hegm")
+    _hegm_mod.__doc__ = "HeGM -- Heterogeneous GPU Migration public API."
+
+    def _public_global_step(optimizer=None):
+        # type: (Any) -> int
+        """Return the global training step (from optimizer.step() count)."""
+        if optimizer is not None:
+            return getattr(optimizer, "_hegm_step", 0)
+        live = _live_refs(__tracked_optimizers)
+        return getattr(live[0], "_hegm_step", 0) if live else 0
+
+    _hegm_mod.global_step = _public_global_step
+    sys.modules["hegm"] = _hegm_mod
+
+
+    # --------------------------------------------------------------------------
+    # Install
+    # --------------------------------------------------------------------------
+
+    if "torch" in sys.modules:
+        _apply_patches()
+    else:
+        sys.meta_path.insert(0, _HeGMFinder())

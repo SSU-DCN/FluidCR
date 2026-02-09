@@ -1,0 +1,57 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: train-script
+  namespace: hegm-demo
+data:
+  train.py: |
+    import torch
+    import torch.nn as nn
+    import torch.optim as optim
+    from transformers import GPT2Config, GPT2LMHeadModel
+
+    # HeGM integration — resumes step counter after migration.
+    # Falls back to a no-op lambda when running outside HeGM.
+    try:
+        from hegm import global_step
+    except ImportError:
+        global_step = lambda: 0
+
+    # Single-thread mode
+    torch.set_num_threads(1)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print("Using device:", device)
+
+    # Small GPT model for training
+    config = GPT2Config(
+        vocab_size=50257,
+        n_layer=4,
+        n_head=4,
+        n_embd=256,
+    )
+    model = GPT2LMHeadModel(config).to(device)
+
+    optimizer = optim.AdamW(model.parameters(), lr=5e-4)
+    loss_fn = nn.CrossEntropyLoss()
+
+    # Dummy dataset (random token sequences)
+    batch_size, seq_len = 8, 128
+    vocab_size = config.vocab_size
+
+    step = global_step()  # Resumes from checkpoint, or 0 on fresh start
+
+    while True:
+        inputs = torch.randint(0, vocab_size, (batch_size, seq_len), device=device)
+        labels = inputs.clone()
+
+        outputs = model(inputs, labels=labels)
+        loss = outputs.loss
+
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+
+        step += 1
+        if step % 10 == 0:
+            print(f"Step {step} | Loss {loss.item():.4f}")

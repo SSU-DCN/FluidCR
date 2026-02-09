@@ -1,0 +1,16 @@
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaim
+metadata:
+  name: shared-time-slicing-gpu
+  namespace: hegm-demo
+spec:
+  devices:
+    requests:
+      - name: time-slicing-gpu
+        exactly:
+          allocationMode: ExactCount
+          count: 1
+          deviceClassName: gpu.nvidia.com
+          selectors:
+          - cel:
+              expression: device.attributes["gpu.nvidia.com"].uuid == "GPU-7ee58073-64f3-b5c7-860d-4f8cdb7c3f4e"

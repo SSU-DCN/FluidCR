@@ -11,7 +11,9 @@ spec:
       resourceClaimName: shared-time-slicing-gpu-restore
   containers:
   - name: trainer
-    image: deepspeed/deepspeed:latest
+    # image: docker.io/deepspeed/deepspeed:v072_torch112_cu117
+    image: 192.168.40.246:30080/gpu-images/deepspeed:v072_torch112_cu117
+    imagePullPolicy: IfNotPresent
     command: ["/bin/bash", "-c"]
     args:
       - |
@@ -20,13 +22,9 @@ spec:
         pip install transformers==4.18.0;
         
         echo "--> Setting up HeGM Environment..."
-        # 1. Thêm đường dẫn chứa launcher và sitecustomize vào PYTHONPATH
-        export PYTHONPATH=/opt/hegm:/home/deepspeed/.local/lib/python3.6/site-packages:$PYTHONPATH;
+        export PYTHONPATH=/opt/hegm:$PYTHONPATH;
         
         echo "--> Starting Launcher..."
-        # 2. Thay thế lệnh python trực tiếp bằng launcher
-        # Cũ: python -u /workspace/train.py
-        # Mới: python -u /opt/hegm/launcher.py /workspace/train.py
         python -u /opt/hegm/launcher.py /workspace/train.py
     resources:
       claims:
@@ -34,14 +32,12 @@ spec:
     env:
       - name: OMP_NUM_THREADS
         value: "1"
-      # Không cần set PYTHONPATH ở đây vì ta đã export trong args, 
-      # nhưng giữ lại cũng không sao (sẽ bị override trong script)
     volumeMounts:
       - name: workspace
         mountPath: /workspace
-      - name: hegm-scripts  # Mount code Phase 1 & 2
+      - name: hegm-scripts
         mountPath: /opt/hegm
-      - name: checkpoint-storage # Mount chỗ lưu file .pt
+      - name: checkpoint-storage
         mountPath: /checkpoint
   volumes:
     - name: workspace
@@ -50,7 +46,20 @@ spec:
     - name: hegm-scripts
       configMap:
         name: hegm-scripts
+        items:
+          - key: sitecustomize.py
+            path: sitecustomize.py
+          - key: launcher.py
+            path: launcher.py
+          - key: hegm-init
+            path: hegm/__init__.py
+          - key: hegm-config
+            path: hegm/_config.py
+          - key: hegm-hook
+            path: hegm/_hook.py
+          - key: hegm-backends-init
+            path: hegm/backends/__init__.py
+          - key: hegm-backends-pytorch
+            path: hegm/backends/pytorch.py
     - name: checkpoint-storage
-      # persistentVolumeClaim:
-      #   claimName: hegm-pvc
       emptyDir: {}

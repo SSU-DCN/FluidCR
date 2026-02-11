@@ -216,14 +216,19 @@ def _normalize_command(argv: List[str]) -> List[str]:
     return argv
 
 
-if __name__ == "__main__":
+def main_cli() -> int:
+    """CLI entrypoint so we can expose ``hegm-launcher`` via setuptools."""
     if len(sys.argv) < 2:
         print(
-            "Usage: python launcher.py <command> [args ...]\n"
-            "Example: python launcher.py python train.py --epochs 100",
+            "Usage: hegm-launcher <command> [args ...]\n"
+            "Example: hegm-launcher python train.py --epochs 100",
             file=sys.stderr,
         )
-        sys.exit(1)
+        return 1
 
     user_command = _normalize_command(sys.argv[1:])
-    sys.exit(main(user_command))
+    return main(user_command)
+
+
+if __name__ == "__main__":
+    sys.exit(main_cli())

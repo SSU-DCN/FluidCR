@@ -5,6 +5,50 @@ using CRIU (Checkpoint/Restore in Userspace), **without** requiring code
 changes in your training script. It targets PyTorch today and is structured
 to support additional backends (e.g. TensorFlow) in the future.
 
+### Installation
+
+#### Prerequisites
+
+HeGM relies on a CRIU and CRI-O build that understand GPU checkpoint/restore
+and the `/checkpoint/*/lock` convention. Install these first on your nodes:
+
+- **CRIU (GPU migration fork)**  
+  `leehun-criu` branch `2026-01-26/gpu-migration-support`  
+  See the upstream README for build/install instructions:  
+  - Repo: [`lehuannhatrang/leehun-criu`](https://github.com/lehuannhatrang/leehun-criu/tree/2026-01-26/gpu-migration-support)
+
+- **CRI-O (restore-from-file fork)**  
+  `leehun-cri-o` branch `2026-02-03/support-restore-from-file`  
+  Install and configure it as your Kubernetes container runtime:  
+  - Repo: [`lehuannhatrang/leehun-cri-o`](https://github.com/lehuannhatrang/leehun-cri-o/tree/2026-02-03/support-restore-from-file)
+
+In addition you need:
+
+- A Kubernetes cluster with GPU nodes and the NVIDIA drivers/runtime configured.
+- `kubectl` access to the cluster.
+
+#### Deploying HeGM example
+
+From this repository:
+
+1. Create the demo namespace and storage (if not already present):
+   - `examples/dra/ns.yaml`
+   - `examples/dra/storage.yaml`
+2. Create the ConfigMaps:
+   - `examples/dra/hegm-scripts.yaml` (Launcher + HeGM payload)
+   - `examples/dra/training-script.yaml` (your `train.py`)
+3. Create the resource claim(s):
+   - `examples/dra/resource-claim.yaml` (or `resource-claim-restore.yaml`)
+4. Launch a training pod:
+   - Single worker: `examples/dra/training-pod.yaml`
+   - Two workers in one Pod (for PID-isolation testing): `examples/dra/multiple-training-pod.yaml`
+5. Trigger checkpoint from outside the pod:
+   - Find the worker PID(s) with `ps -o pid,ppid,cmd`.
+   - Send `SIGUSR1` to each `/workspace/train.py` PID with `kubectl exec ... -- kill -SIGUSR1 <pid>`.
+6. Use your CRI-O / CRIU integration to checkpoint and restore the container,
+   pointing CRI-O at the CRIU checkpoint tarball and re-using the same
+   `hegm-scripts` and `train-script` ConfigMaps (see `examples/dra/restore-pod.yaml`).
+
 ### High-level architecture
 
 HeGM is split into two main pieces:

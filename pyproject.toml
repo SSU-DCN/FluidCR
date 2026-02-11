@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hegm"
+version = "0.1.2"
+description = "HeGM: Heterogeneous GPU Migration framework for deep learning (PyTorch today, TensorFlow-ready)"
+readme = "README.md"
+requires-python = ">=3.6"
+license = { file = "LICENSE" }
+authors = [
+  { name = "Leehun", email = "lehuannhatrang98@gmail.com" }
+]
+classifiers = [
+  "Programming Language :: Python",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.6",
+  "License :: OSI Approved :: Apache Software License",
+  "Operating System :: POSIX :: Linux",
+  "Intended Audience :: Developers",
+  "Topic :: Software Development :: Libraries",
+  "Topic :: System :: Clustering",
+]
+dependencies = [
+  "torch>=1.10",
+]
+
+[project.urls]
+Homepage = "https://github.com/lehuannhatrang/HeGM"
+
+[project.scripts]
+hegm-launcher = "hegm.launcher:main_cli"
+
+[tool.setuptools]
+py-modules = ["sitecustomize"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["hegm*"]
+

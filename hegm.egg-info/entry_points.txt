@@ -1,0 +1,2 @@
+[console_scripts]
+hegm-launcher = hegm.launcher:main_cli

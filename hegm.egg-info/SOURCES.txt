@@ -1,0 +1,16 @@
+LICENSE
+README.md
+pyproject.toml
+sitecustomize.py
+hegm/__init__.py
+hegm/_config.py
+hegm/_hook.py
+hegm/launcher.py
+hegm.egg-info/PKG-INFO
+hegm.egg-info/SOURCES.txt
+hegm.egg-info/dependency_links.txt
+hegm.egg-info/entry_points.txt
+hegm.egg-info/requires.txt
+hegm.egg-info/top_level.txt
+hegm/backends/__init__.py
+hegm/backends/pytorch.py

@@ -7,7 +7,37 @@ to support additional backends (e.g. TensorFlow) in the future.
 
 ### Installation
 
-#### Prerequisites
+#### Install the Python package
+
+The HeGM Python package (launcher + runtime hooks) is published on PyPI as
+[`hegm`](https://pypi.org/project/hegm/).
+
+On any machine/container where you run training:
+
+```bash
+python -m pip install --upgrade pip
+pip install hegm
+```
+
+This installs:
+
+- the `hegm` package (`hegm.global_step()`, hooks, backends)
+- a `sitecustomize.py` module in site-packages that automatically loads HeGM
+- the `hegm-launcher` CLI
+
+You can then start training under HeGM with:
+
+```bash
+hegm-launcher python -u train.py
+```
+
+In Kubernetes Pods, your command block typically becomes:
+
+```bash
+hegm-launcher python -u /workspace/train.py
+```
+
+#### Runtime prerequisites (cluster)
 
 HeGM relies on a CRIU and CRI-O build that understand GPU checkpoint/restore
 and the `/checkpoint/*/lock` convention. Install these first on your nodes:

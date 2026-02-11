@@ -1,6 +1,9 @@
 # Project HeGM: Heterogeneous GPU Migration Framework
 **Objective:** Build a framework to enable "Live Snapshotting" and migration of PyTorch training jobs across heterogeneous GPUs (e.g., NVIDIA V100 -> A100) using the Kubernetes Kubelet Checkpoint API.
 
+## 0. High Level View
+![High Level Architecture](diagrams/hegm-highlevel-architecture.png)
+
 ## 1. Core Architecture
 The system uses a **Launcher-Worker** pattern combined with **Monkey Patching** and the **Kubelet API**.
 
@@ -39,3 +42,6 @@ The system uses a **Launcher-Worker** pattern combined with **Monkey Patching** 
 * **Language:** Python 3.10+
 * **Libraries:** PyTorch, Dill, Requests (for Kubelet API).
 * **Infrastructure:** Kubernetes (v1.25+ with `ContainerCheckpoint` feature gate enabled).
+
+## 4. Workflow
+![High Level Architecture](diagrams/workflow.png)

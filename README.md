@@ -5,6 +5,8 @@ using CRIU (Checkpoint/Restore in Userspace), **without** requiring code
 changes in your training script. It targets PyTorch today and is structured
 to support additional backends (e.g. TensorFlow) in the future.
 
+![Introduce](docs/diagrams/hegm-introduce.png)
+
 ### Installation
 
 #### Install the Python package

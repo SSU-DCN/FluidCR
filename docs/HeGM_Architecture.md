@@ -44,4 +44,4 @@ The system uses a **Launcher-Worker** pattern combined with **Monkey Patching** 
 * **Infrastructure:** Kubernetes (v1.25+ with `ContainerCheckpoint` feature gate enabled).
 
 ## 4. Workflow
-![High Level Architecture](diagrams/workflow.png)
+![Workflow](diagrams/workflow.png)

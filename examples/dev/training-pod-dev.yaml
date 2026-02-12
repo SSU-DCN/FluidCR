@@ -26,6 +26,10 @@ spec:
         echo "--> Starting HeGM Launcher (dev, local dist)..."
         hegm-launcher python -u /workspace/train.py
     resources:
+      requests:
+        cpu: "4"
+      limits:
+        cpu: "4"
       claims:
         - name: shared-ts-gpu-dev
     env:

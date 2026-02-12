@@ -16,5 +16,5 @@ spec:
               # Use a dev GPU UUID here (different from production) if desired.
               # You can copy the structure from examples/dra/resource-claim.yaml
               # and adjust the UUID for a separate test GPU.
-              expression: device.attributes["gpu.nvidia.com"].uuid == "GPU-8b22cd1c-83b5-d862-1680-c8a9a6b3a3f4"
+              expression: device.attributes["gpu.nvidia.com"].uuid == "GPU-4abb9cb6-dae8-dd06-8b5c-f41d131260fb"
 

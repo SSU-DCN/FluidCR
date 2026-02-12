@@ -7,7 +7,7 @@ metadata:
     # Point this at the CRIU checkpoint tarball you created for the dev pod.
     # Example (adjust timestamp and name as needed):
     # checkpoint-restore.crio.io/trainer: "/var/lib/kubelet/checkpoints/checkpoint-hegm-train-dev_hegm-demo-trainer-2026-02-12T17:07:15+09:00.tar"
-    checkpoint-restore.crio.io/trainer: "/var/lib/kubelet/checkpoints/REPLACE_ME_WITH_DEV_CHECKPOINT.tar"
+    checkpoint-restore.crio.io/trainer: "/var/lib/kubelet/checkpoints/checkpoint-hegm-train-dev_hegm-demo-dev-trainer-2026-02-12T18:55:39+09:00.tar"
 spec:
   runtimeClassName: nvidia-cdi
   restartPolicy: Never
@@ -28,6 +28,10 @@ spec:
         echo "--> Starting HeGM Launcher (dev restore)..."
         hegm-launcher python -u /workspace/train.py
     resources:
+      requests:
+        cpu: "4"
+      limits:
+        cpu: "4"
       claims:
         - name: shared-ts-gpu-dev
     env:
@@ -43,7 +47,7 @@ spec:
   volumes:
     - name: workspace
       configMap:
-        name: train-script-2
+        name: train-script
     - name: hegm-dist
       hostPath:
         path: /home/ubuntu/projects/HeGM/dist

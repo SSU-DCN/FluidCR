@@ -1,6 +1,6 @@
 Metadata-Version: 2.4
 Name: hegm
-Version: 0.1.2
+Version: 0.2.0
 Summary: HeGM: Heterogeneous GPU Migration framework for deep learning (PyTorch today, TensorFlow-ready)
 Author-email: Leehun <lehuannhatrang98@gmail.com>
 License:                                  Apache License
@@ -223,13 +223,49 @@ Dynamic: license-file
 # HeGM - Heterogeneous GPU Migration Framework
 
 HeGM lets you live-migrate long-running deep learning jobs between GPUs
-using CRIU (Checkpoint/Restore in Userspace), **without** requiring code
-changes in your training script. It targets PyTorch today and is structured
-to support additional backends (e.g. TensorFlow) in the future.
+using CRIU (Checkpoint/Restore in Userspace), **without** requiring any code
+changes in your training script. Your existing `for step, batch in
+enumerate(dataloader)` loop works as-is -- HeGM transparently resumes from
+the correct batch and step number after migration.
+
+It targets PyTorch today and is structured to support additional backends
+(e.g. TensorFlow) in the future.
+
+![Introduce](docs/diagrams/hegm-introduce.png)
 
 ### Installation
 
-#### Prerequisites
+#### Install the Python package
+
+The HeGM Python package (launcher + runtime hooks) is published on PyPI as
+[`hegm`](https://pypi.org/project/hegm/).
+
+On any machine/container where you run training:
+
+```bash
+python -m pip install --upgrade pip
+pip install hegm
+```
+
+This installs:
+
+- the `hegm` package (transparent `enumerate()` patching, hooks, backends)
+- a `sitecustomize.py` module in site-packages that automatically loads HeGM
+- the `hegm-launcher` CLI
+
+You can then start training under HeGM with:
+
+```bash
+hegm-launcher python -u train.py
+```
+
+In Kubernetes Pods, your command block typically becomes:
+
+```bash
+hegm-launcher python -u /workspace/train.py
+```
+
+#### Runtime prerequisites (cluster)
 
 HeGM relies on a CRIU and CRI-O build that understand GPU checkpoint/restore
 and the `/checkpoint/*/lock` convention. Install these first on your nodes:
@@ -290,6 +326,8 @@ HeGM is split into two main pieces:
   - installs a PEP‑451 import hook for `torch`
   - monkey-patches `torch.nn.Module` and `torch.optim.Optimizer` to track
     models and optimizers
+  - patches `builtins.enumerate` so `enumerate(DataLoader)` transparently
+    resumes from the correct batch after a checkpoint restore
   - tracks global training steps and RNG state
   - handles `SIGUSR1` by saving a checkpoint and exiting with code `99`
 
@@ -312,8 +350,8 @@ All of this is delivered to your Pods via a ConfigMap (`examples/dra/hegm-script
     `sitecustomize` mechanism can find it.
 
 - `hegm/`
-  - `__init__.py`: public API (`hegm.global_step()`), installs the SIGUSR1
-    handler and import hooks.
+  - `__init__.py`: patches `enumerate()` for transparent DataLoader resume,
+    public API (`hegm.global_step()`), SIGUSR1 handler, import hooks.
   - `_config.py`: env‑driven configuration and lightweight logging.
   - `_hook.py`: generic PEP‑451 import hook logic.
   - `backends/__init__.py`: `AbstractBackend` interface and registry.

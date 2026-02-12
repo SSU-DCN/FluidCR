@@ -1,0 +1,20 @@
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaim
+metadata:
+  name: shared-time-slicing-gpu
+  namespace: hegm-demo-dev
+spec:
+  devices:
+    requests:
+      - name: time-slicing-gpu-dev
+        exactly:
+          allocationMode: ExactCount
+          count: 1
+          deviceClassName: gpu.nvidia.com
+          selectors:
+          - cel:
+              # Use a dev GPU UUID here (different from production) if desired.
+              # You can copy the structure from examples/dra/resource-claim.yaml
+              # and adjust the UUID for a separate test GPU.
+              expression: device.attributes["gpu.nvidia.com"].uuid == "GPU-8b22cd1c-83b5-d862-1680-c8a9a6b3a3f4"
+

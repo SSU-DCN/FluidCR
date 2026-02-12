@@ -1,9 +1,13 @@
 # HeGM - Heterogeneous GPU Migration Framework
 
 HeGM lets you live-migrate long-running deep learning jobs between GPUs
-using CRIU (Checkpoint/Restore in Userspace), **without** requiring code
-changes in your training script. It targets PyTorch today and is structured
-to support additional backends (e.g. TensorFlow) in the future.
+using CRIU (Checkpoint/Restore in Userspace), **without** requiring any code
+changes in your training script. Your existing `for step, batch in
+enumerate(dataloader)` loop works as-is -- HeGM transparently resumes from
+the correct batch and step number after migration.
+
+It targets PyTorch today and is structured to support additional backends
+(e.g. TensorFlow) in the future.
 
 ![Introduce](docs/diagrams/hegm-introduce.png)
 
@@ -23,7 +27,7 @@ pip install hegm
 
 This installs:
 
-- the `hegm` package (`hegm.global_step()`, hooks, backends)
+- the `hegm` package (transparent `enumerate()` patching, hooks, backends)
 - a `sitecustomize.py` module in site-packages that automatically loads HeGM
 - the `hegm-launcher` CLI
 
@@ -100,6 +104,8 @@ HeGM is split into two main pieces:
   - installs a PEP‑451 import hook for `torch`
   - monkey-patches `torch.nn.Module` and `torch.optim.Optimizer` to track
     models and optimizers
+  - patches `builtins.enumerate` so `enumerate(DataLoader)` transparently
+    resumes from the correct batch after a checkpoint restore
   - tracks global training steps and RNG state
   - handles `SIGUSR1` by saving a checkpoint and exiting with code `99`
 
@@ -122,8 +128,8 @@ All of this is delivered to your Pods via a ConfigMap (`examples/dra/hegm-script
     `sitecustomize` mechanism can find it.
 
 - `hegm/`
-  - `__init__.py`: public API (`hegm.global_step()`), installs the SIGUSR1
-    handler and import hooks.
+  - `__init__.py`: patches `enumerate()` for transparent DataLoader resume,
+    public API (`hegm.global_step()`), SIGUSR1 handler, import hooks.
   - `_config.py`: env‑driven configuration and lightweight logging.
   - `_hook.py`: generic PEP‑451 import hook logic.
   - `backends/__init__.py`: `AbstractBackend` interface and registry.

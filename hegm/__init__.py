@@ -2,24 +2,26 @@
 HeGM -- Heterogeneous GPU Migration Framework.
 
 Importing this package:
-    1. Registers the SIGUSR1 signal handler.
-    2. Installs PEP-451 import hooks for every registered backend
+    1. Patches ``builtins.enumerate`` to transparently skip DataLoader
+       batches after a checkpoint restore (zero code changes required).
+    2. Registers the SIGUSR1 signal handler.
+    3. Installs PEP-451 import hooks for every registered backend
        (PyTorch today, TensorFlow in the future).
-    3. Exposes the public API: :func:`global_step`.
+    4. Exposes the public API: :func:`global_step`, :func:`resumable`.
 
-Usage in training scripts::
+Typical training scripts need **no modifications** -- HeGM is injected via
+``sitecustomize.py`` and everything works transparently::
 
-    try:
-        from hegm import global_step
-    except ImportError:
-        global_step = lambda: 0
-
-    step = global_step()   # resumes from checkpoint, or 0
+    # Unchanged user code:
+    for step, batch in enumerate(dataloader):
+        ...   # step resumes from checkpoint automatically
 """
 
+import builtins as _builtins
+import itertools
 import signal
 import sys
-from typing import Any
+from typing import Any, Iterable, Iterator, Tuple
 
 from hegm._config import CHECKPOINT_PATH, EXIT_CODE, log, warn
 from hegm._hook import install_hook
@@ -27,6 +29,45 @@ from hegm.backends import get_active, get_backends
 
 # Re-import all built-in backends so they auto-register.
 import hegm.backends.pytorch  # noqa: F401
+
+# ---------------------------------------------------------------------------
+# Transparent enumerate() patch
+# ---------------------------------------------------------------------------
+
+_original_enumerate = _builtins.enumerate
+
+
+def _patched_enumerate(iterable, start=0):
+    """Checkpoint-aware ``enumerate``.
+
+    Behaves identically to the built-in ``enumerate`` in all cases *except*
+    when the iterable is a ``torch.utils.data.DataLoader`` **and** there is a
+    pending batch-skip count from a restored checkpoint.  In that case it
+    transparently advances the DataLoader iterator and adjusts the start
+    index so the caller sees correct ``(step, batch)`` tuples.
+    """
+    # Import the backend module -- always available because we import it above.
+    from hegm.backends import pytorch as _pt  # type: ignore[attr-defined]
+
+    skip = _pt._dataloader_skip
+    if skip > 0:
+        try:
+            from torch.utils.data import DataLoader
+
+            if isinstance(iterable, DataLoader):
+                _pt._dataloader_skip = 0
+                log("Resuming dataloader -- skipping %d batches." % skip)
+                return _original_enumerate(
+                    itertools.islice(iterable, skip, None),
+                    start=start + skip,
+                )
+        except ImportError:
+            pass
+
+    return _original_enumerate(iterable, start=start)
+
+
+_builtins.enumerate = _patched_enumerate  # type: ignore[assignment]
 
 # ---------------------------------------------------------------------------
 # Public API
@@ -52,6 +93,49 @@ def global_step(optimizer: Any = None) -> int:
     if backend is None:
         return 0
     return backend.global_step(optimizer)
+
+
+def resumable(
+    dataloader: Iterable,
+    optimizer: Any = None,
+) -> Iterator[Tuple[int, Any]]:
+    """Wrap a dataloader so iteration resumes from the last checkpoint.
+
+    .. note::
+
+        Since v0.2.0 HeGM patches ``enumerate()`` transparently, so this
+        helper is no longer required for the common case.  It is kept for
+        backward compatibility and for advanced use cases (e.g. multiple
+        dataloaders or custom skip logic).
+
+    Drop-in replacement for ``enumerate(dataloader)``::
+
+        # Before
+        for step, batch in enumerate(dataloader):
+            ...
+
+        # After (checkpoint-aware)
+        for step, batch in hegm.resumable(dataloader):
+            ...
+
+    On a fresh run this is identical to ``enumerate(dataloader)``.
+    After a checkpoint restore it skips already-processed batches
+    and yields ``(step, batch)`` tuples starting from the saved step.
+
+    Parameters
+    ----------
+    dataloader : Iterable
+        Any iterable (typically a ``torch.utils.data.DataLoader``).
+    optimizer : optional
+        Passed to :func:`global_step` to look up the step count.
+        Omit for the common single-optimizer case.
+    """
+    start = global_step(optimizer)
+    if start > 0:
+        log("Resuming dataloader from step %d (skipping %d batches)." % (start, start))
+    # islice is O(n) for the skipped items but avoids GPU work.
+    it = itertools.islice(dataloader, start, None)
+    yield from _original_enumerate(it, start=start)
 
 
 # ---------------------------------------------------------------------------

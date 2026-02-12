@@ -1,0 +1,81 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: train-script
+  namespace: hegm-demo-dev
+data:
+  train.py: |
+    import torch
+    import torch.nn as nn
+    import torch.optim as optim
+    from torch.utils.data import Dataset, DataLoader
+    from transformers import GPT2Config, GPT2LMHeadModel
+    import sys
+
+    # --- 1. Configuration ---
+    # Single-thread mode (good for debug migration)
+    torch.set_num_threads(1)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Using device: {device}")
+
+    # Config small model for fast/light training
+    config = GPT2Config(
+        vocab_size=50257,
+        n_layer=4,
+        n_head=4,
+        n_embd=256,
+    )
+
+    # --- 2. Define Dataset ---
+    class RandomTextDataset(Dataset):
+        def __init__(self, vocab_size, seq_len, length=100000):
+            """
+            vocab_size: number of tokens in the vocabulary
+            seq_len: length of the sequence
+            length: total number of fake samples (large enough to run long)
+            """
+            self.vocab_size = vocab_size
+            self.seq_len = seq_len
+            self.length = length
+
+        def __len__(self):
+            return self.length
+
+        def __getitem__(self, idx):
+            return torch.randint(0, self.vocab_size, (self.seq_len,))
+
+    # --- 3. Setup Model & Data ---
+    model = GPT2LMHeadModel(config).to(device)
+    optimizer = optim.AdamW(model.parameters(), lr=5e-4)
+
+    # Batch size = 8, Sequence Length = 128
+    dataset = RandomTextDataset(config.vocab_size, 128, length=10000000)
+    dataloader = DataLoader(dataset, batch_size=8, shuffle=True, num_workers=0)
+
+    print(f"Starting training with {len(dataloader)} steps...")
+
+    # --- 4. Training Loop ---
+    model.train()
+
+    for step, batch in enumerate(dataloader):
+        
+        # Move data to GPU
+        inputs = batch.to(device)
+        labels = inputs.clone() # Self-supervised: label is the input
+
+        # Forward pass
+        outputs = model(inputs, labels=labels)
+        loss = outputs.loss
+
+        # Backward pass
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+
+        # Logging
+        if step % 10 == 0:
+            print(f"Step {step} | Loss {loss.item():.4f}")
+            sys.stdout.flush() # Ensure log is printed immediately for debugging
+
+    print("Training completed.")

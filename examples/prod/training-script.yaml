@@ -1,0 +1,84 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: train-script
+  namespace: hegm-demo
+data:
+  train.py: |
+    import torch
+    import torch.nn as nn
+    import torch.optim as optim
+    from torch.utils.data import Dataset, DataLoader
+    from transformers import GPT2Config, GPT2LMHeadModel
+    import sys
+
+    # --- 1. Configuration ---
+    # Single-thread mode (tốt cho debug migration)
+    torch.set_num_threads(1)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Using device: {device}")
+
+    # Config model nhỏ để train nhanh/nhẹ
+    config = GPT2Config(
+        vocab_size=50257,
+        n_layer=4,
+        n_head=4,
+        n_embd=256,
+    )
+
+    # --- 2. Define Dataset ---
+    class RandomTextDataset(Dataset):
+        def __init__(self, vocab_size, seq_len, length=100000):
+            """
+            vocab_size: Số lượng token trong từ điển
+            seq_len: Độ dài câu
+            length: Tổng số mẫu giả lập (đủ lớn để chạy lâu)
+            """
+            self.vocab_size = vocab_size
+            self.seq_len = seq_len
+            self.length = length
+
+        def __len__(self):
+            return self.length
+
+        def __getitem__(self, idx):
+            # Tạo ngẫu nhiên input tokens
+            # Lưu ý: Không cần .to(device) ở đây, DataLoader sẽ lo việc pin_memory
+            return torch.randint(0, self.vocab_size, (self.seq_len,))
+
+    # --- 3. Setup Model & Data ---
+    model = GPT2LMHeadModel(config).to(device)
+    optimizer = optim.AdamW(model.parameters(), lr=5e-4)
+
+    # Tạo Dataset và DataLoader
+    # Batch size = 8, Sequence Length = 128
+    dataset = RandomTextDataset(config.vocab_size, 128, length=10000000)
+    dataloader = DataLoader(dataset, batch_size=8, shuffle=True, num_workers=0)
+
+    print(f"Starting training with {len(dataloader)} steps...")
+
+    # --- 4. Training Loop ---
+    model.train()
+
+    for step, batch in enumerate(dataloader):
+        
+        # Move data to GPU
+        inputs = batch.to(device)
+        labels = inputs.clone() # Tự học (Self-supervised): label chính là input
+
+        # Forward pass
+        outputs = model(inputs, labels=labels)
+        loss = outputs.loss
+
+        # Backward pass
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+
+        # Logging
+        if step % 10 == 0:
+            print(f"Step {step} | Loss {loss.item():.4f}")
+            sys.stdout.flush() # Đảm bảo log in ra ngay lập tức để bạn debug
+
+    print("Training completed.")

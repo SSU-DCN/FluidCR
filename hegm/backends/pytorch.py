@@ -26,6 +26,10 @@ _checkpoint_loaded: bool = False
 _patched: bool = False
 _lock: threading.Lock = threading.Lock()
 
+# Number of batches to skip on the next enumerate(DataLoader) call.
+# Set by _try_load_checkpoint() and consumed by the patched enumerate().
+_dataloader_skip: int = 0
+
 # ---------------------------------------------------------------------------
 # Utility helpers
 # ---------------------------------------------------------------------------
@@ -232,10 +236,16 @@ def _try_load_checkpoint() -> None:
             warn(f"checkpoint has optimizer[{idx}] but only {len(optimizers)} optimizer(s) tracked")
 
     # Restore step counts ---------------------------------------------------
-    for idx, count in enumerate(ckpt.get("step_counts", [])):
+    global _dataloader_skip
+    step_counts = ckpt.get("step_counts", [])
+    for idx, count in enumerate(step_counts):
         if idx < len(optimizers):
             optimizers[idx]._hegm_step = count  # type: ignore[attr-defined]
             log(f"Optimizer[{idx}] resuming from global step {count}")
+
+    # Tell the patched enumerate() how many batches to skip.
+    if step_counts:
+        _dataloader_skip = step_counts[0]
 
     # Restore RNG states ----------------------------------------------------
     rng = ckpt.get("rng_states")

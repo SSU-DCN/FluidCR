@@ -11,6 +11,8 @@ import sys
 import time
 from typing import Dict, List, Optional
 
+from hegm.ctrl import ensure_api_server_started
+
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
@@ -133,6 +135,11 @@ def main(command: List[str]) -> int:
 
     Returns the final exit code to propagate to the caller.
     """
+    # Ensure the in-container REST control API server is running while at least
+    # one Launcher is active. If the port is already in use we assume another
+    # instance has started it.
+    ensure_api_server_started()
+
     env = _build_env()
     iteration = 0
     checkpoint_buffer: Optional[bytes] = None

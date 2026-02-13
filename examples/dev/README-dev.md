@@ -13,7 +13,7 @@ cd /home/ubuntu/projects/HeGM
 python -m pip install --upgrade build
 python -m build
 ls dist/
-# -> hegm-0.2.1-py3-none-any.whl (and a .tar.gz sdist)
+# -> hegm-0.2.2-py3-none-any.whl (and a .tar.gz sdist)
 ```
 
 The dev manifests assume this repo lives at
@@ -42,7 +42,7 @@ Inside the pod, the container will run:
 
 ```bash
 pip install /dist/hegm-*.whl transformers==4.18.0
-hegm-launcher python -u /workspace/train.py
+hegm-launcher --debug python -u /workspace/train.py
 ```
 
 so you are testing the exact wheel built from your working tree.

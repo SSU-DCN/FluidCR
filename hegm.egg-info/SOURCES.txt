@@ -5,6 +5,7 @@ sitecustomize.py
 hegm/__init__.py
 hegm/_config.py
 hegm/_hook.py
+hegm/ctrl.py
 hegm/launcher.py
 hegm.egg-info/PKG-INFO
 hegm.egg-info/SOURCES.txt

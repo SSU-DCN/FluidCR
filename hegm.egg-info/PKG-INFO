@@ -1,6 +1,6 @@
 Metadata-Version: 2.4
 Name: hegm
-Version: 0.2.1
+Version: 0.2.2
 Summary: HeGM: Heterogeneous GPU Migration framework for deep learning (PyTorch today, TensorFlow-ready)
 Author-email: Leehun <lehuannhatrang98@gmail.com>
 License:                                  Apache License
@@ -301,8 +301,102 @@ From this repository:
    - Single worker: `examples/dra/training-pod.yaml`
    - Two workers in one Pod (for PID-isolation testing): `examples/dra/multiple-training-pod.yaml`
 5. Trigger checkpoint from outside the pod:
-   - Find the worker PID(s) with `ps -o pid,ppid,cmd`.
-   - Send `SIGUSR1` to each `/workspace/train.py` PID with `kubectl exec ... -- kill -SIGUSR1 <pid>`.
+   - Prefer using the `hegm-ctrl` CLI, which also exposes a REST API inside the Pod:
+     - All workers using the GPU:  
+       `kubectl exec ... -- hegm-ctrl checkpoint --all`
+     - Specific PID(s):  
+       `kubectl exec ... -- hegm-ctrl checkpoint --pid <pid1> <pid2> ...`
+   - Under the hood this sends `SIGUSR1` to the worker PID(s) and waits until
+     the corresponding `/checkpoint/<PPID>/lock` file(s) appear, indicating
+     that the checkpoint is ready for CRIU/CRI-O to snapshot.
+
+#### Control API (CLI + REST)
+
+When at least one `hegm-launcher` is active, HeGM starts a small HTTP server
+inside the container (default `0.0.0.0:8298`, configurable via
+`HEGM_CTRL_PORT`). It is implemented by the `hegm-ctrl` module.
+
+- **CLI (inside the Pod)**:
+
+  - Trigger checkpoint for all GPU-using or worker processes:
+
+    ```bash
+    hegm-ctrl checkpoint --all
+    ```
+
+  - Trigger checkpoint for specific worker PID(s):
+
+    ```bash
+    hegm-ctrl checkpoint --pid 1234 5678
+    ```
+
+  - Resume from checkpoints:
+
+    ```bash
+    # All pending checkpoints (all /checkpoint/*/lock)
+    hegm-ctrl resume --all
+
+    # Specific parent PID(s)
+    hegm-ctrl resume --ppid 1 2 3
+    ```
+
+  `checkpoint` waits until the corresponding lock file(s)
+  `/checkpoint/<PPID>/lock` appear (or timeout), so when the command returns
+  the checkpoint is ready for CRIU/CRI-O.
+
+- **REST API (from outside the Pod)**:
+
+  Assuming `HEGM_CTRL_PORT=8298` and using the Pod IP:
+
+  - `POST /checkpoint`
+
+    ```json
+    // Signal specific worker PIDs
+    {
+      "pids": [1234, 5678]
+    }
+
+    // Or auto-detect GPU/worker PIDs
+    {
+      "all": true
+    }
+    ```
+
+    Response:
+
+    ```json
+    {
+      "results": {
+        "1234": "checkpoint-ready",
+        "5678": "signalled (timeout-waiting-lock)"
+      }
+    }
+    ```
+
+  - `POST /resume`
+
+    ```json
+    // Resume specific parent PIDs
+    {
+      "ppids": [1, 2, 3]
+    }
+
+    // Or resume all pending checkpoints
+    {
+      "all": true
+    }
+    ```
+
+    Response:
+
+    ```json
+    {
+      "results": {
+        "1": "lock-removed",
+        "2": "no-lock"
+      }
+    }
+    ```
 6. Use your CRI-O / CRIU integration to checkpoint and restore the container,
    pointing CRI-O at the CRIU checkpoint tarball and re-using the same
    `hegm-scripts` and `train-script` ConfigMaps (see `examples/dra/restore-pod.yaml`).
@@ -311,7 +405,7 @@ From this repository:
 
 HeGM is split into two main pieces:
 
-- **Launcher (`launcher.py`)**: a small supervisor process that:
+- **Launcher (`launcher.py` / `hegm-launcher`)**: a small supervisor process that:
   - spawns your training script as a child process (the *Worker*)
   - injects `sitecustomize.py` via `PYTHONPATH`
   - watches the Worker's exit code:
@@ -320,6 +414,8 @@ HeGM is split into two main pieces:
   - buffers the checkpoint file into RAM so CRIU can carry it across nodes
   - creates a per-process lock file so an external controller knows when it
     is safe to snapshot
+  - starts a lightweight in-container REST API (via the `hegm-ctrl` module)
+    so external controllers can trigger checkpoint/resume over HTTP
 
 - **Payload (`sitecustomize.py` + `hegm/` package)**: automatically loaded
   into the Worker by Python. It:
@@ -357,6 +453,7 @@ All of this is delivered to your Pods via a ConfigMap (`examples/dra/hegm-script
   - `backends/__init__.py`: `AbstractBackend` interface and registry.
   - `backends/pytorch.py`: PyTorch backend (tracking, checkpointing, RNG,
     GPU teardown).
+  - `ctrl.py`: external control helpers (`hegm-ctrl` CLI and REST API).
 
 ### Why `launcher.py` and `sitecustomize.py` live at the top level
 

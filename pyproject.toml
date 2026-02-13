@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hegm"
-version = "0.2.1"
+version = "0.2.2"
 description = "HeGM: Heterogeneous GPU Migration framework for deep learning (PyTorch today, TensorFlow-ready)"
 readme = "README.md"
 requires-python = ">=3.6"
@@ -32,6 +32,7 @@ Homepage = "https://github.com/lehuannhatrang/HeGM"
 
 [project.scripts]
 hegm-launcher = "hegm.launcher:main_cli"
+hegm-ctrl = "hegm.ctrl:main_cli"
 
 [tool.setuptools]
 py-modules = ["sitecustomize"]

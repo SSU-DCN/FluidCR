@@ -23,13 +23,13 @@ spec:
         # instead of pulling from PyPI.
         pip install /dist/hegm-*.whl transformers==4.18.0;
 
-        echo "--> Starting HeGM Launcher (dev, local dist)..."
-        hegm-launcher --debug python -u /workspace/train.py
+        echo "--> Starting Multiple HeGM Launcher (dev, local dist)..."
+        # hegm-launcher --debug python -u /workspace/train.py
+        hegm-launcher --debug python -u /workspace/train.py &
+        hegm-launcher --debug python -u /workspace/train.py &
+        wait
+
     resources:
-      requests:
-        cpu: "4"
-      limits:
-        cpu: "4"
       claims:
         - name: shared-ts-gpu-dev
     env:

@@ -18,7 +18,7 @@ spec:
       - |
         echo "--> Installing dependencies..."
         python -m pip install --upgrade pip;
-        pip install hegm==0.2.1 transformers==4.18.0;
+        pip install hegm transformers==4.18.0;
 
         echo "--> Starting HeGM Launcher (PyPI)..."
         hegm-launcher python -u /workspace/train.py

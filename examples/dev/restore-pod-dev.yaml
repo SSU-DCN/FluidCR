@@ -7,13 +7,13 @@ metadata:
     # Point this at the CRIU checkpoint tarball you created for the dev pod.
     # Example (adjust timestamp and name as needed):
     # checkpoint-restore.crio.io/trainer: "/var/lib/kubelet/checkpoints/checkpoint-hegm-train-dev_hegm-demo-trainer-2026-02-12T17:07:15+09:00.tar"
-    checkpoint-restore.crio.io/trainer: "/var/lib/kubelet/checkpoints/checkpoint-hegm-train-dev_hegm-demo-dev-trainer-2026-02-12T18:55:39+09:00.tar"
+    checkpoint-restore.crio.io/trainer: "/var/lib/kubelet/checkpoints/checkpoint-hegm-train-dev_hegm-demo-dev-trainer-2026-02-13T17:41:16+09:00.tar"
 spec:
   runtimeClassName: nvidia-cdi
   restartPolicy: Never
   resourceClaims:
     - name: shared-ts-gpu-dev
-      resourceClaimName: shared-time-slicing-gpu-restore
+      resourceClaimName: shared-time-slicing-gpu
   containers:
   - name: trainer
     image: 192.168.40.246:30080/gpu-images/deepspeed:v072_torch112_cu117

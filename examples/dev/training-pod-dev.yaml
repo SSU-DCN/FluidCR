@@ -8,7 +8,7 @@ spec:
   restartPolicy: Never
   resourceClaims:
     - name: shared-ts-gpu-dev
-      resourceClaimName: shared-time-slicing-gpu
+      resourceClaimName: shared-time-slicing-gpu-restore
   containers:
   - name: trainer
     # Same base image as production examples.
@@ -24,7 +24,7 @@ spec:
         pip install /dist/hegm-*.whl transformers==4.18.0;
 
         echo "--> Starting HeGM Launcher (dev, local dist)..."
-        hegm-launcher python -u /workspace/train.py
+        hegm-launcher --debug python -u /workspace/train.py
     resources:
       requests:
         cpu: "4"

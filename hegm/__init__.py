@@ -19,6 +19,7 @@ Typical training scripts need **no modifications** -- HeGM is injected via
 
 import builtins as _builtins
 import itertools
+import os
 import signal
 import sys
 from typing import Any, Iterable, Iterator, Tuple
@@ -67,7 +68,47 @@ def _patched_enumerate(iterable, start=0):
     return _original_enumerate(iterable, start=start)
 
 
-_builtins.enumerate = _patched_enumerate  # type: ignore[assignment]
+def _should_patch_enumerate() -> bool:
+    """Return True if we should patch ``builtins.enumerate``.
+
+    Newer PyTorch/torch._dynamo stacks expect ``builtins.enumerate`` to remain
+    a class and may wrap it internally. On those setups we skip the global
+    patch and require users to call :func:`hegm.resumable` explicitly.
+
+    You can also force-disable the patch by setting
+    ``HEGM_DISABLE_ENUMERATE_PATCH=1`` in the environment.
+    """
+    disable_env = os.environ.get("HEGM_DISABLE_ENUMERATE_PATCH", "").strip().lower()
+    if disable_env in {"1", "true", "yes"}:
+        log(
+            "HEGM_DISABLE_ENUMERATE_PATCH set; leaving enumerate() unmodified. "
+            "Use hegm.resumable(dataloader) for checkpoint-aware iteration.",
+            level="INFO",
+        )
+        return False
+
+    # If torch._dynamo is present in this environment, avoid patching enumerate()
+    # to stay compatible with its polyfills.
+    try:
+        import importlib.util
+
+        spec = importlib.util.find_spec("torch._dynamo")
+    except Exception:
+        spec = None
+
+    if spec is not None:
+        log(
+            "Detected torch._dynamo; leaving enumerate() unpatched. "
+            "Use hegm.resumable(dataloader) for checkpoint-aware iteration.",
+            level="INFO",
+        )
+        return False
+
+    return True
+
+
+if _should_patch_enumerate():
+    _builtins.enumerate = _patched_enumerate  # type: ignore[assignment]
 
 # ---------------------------------------------------------------------------
 # Public API

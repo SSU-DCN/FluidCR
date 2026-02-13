@@ -38,44 +38,43 @@ import hegm.backends.pytorch  # noqa: F401
 _original_enumerate = _builtins.enumerate
 
 
-def _patched_enumerate(iterable, start=0):
-    """Checkpoint-aware ``enumerate``.
-
-    Behaves identically to the built-in ``enumerate`` in all cases *except*
-    when the iterable is a ``torch.utils.data.DataLoader`` **and** there is a
-    pending batch-skip count from a restored checkpoint.  In that case it
-    transparently advances the DataLoader iterator and adjusts the start
-    index so the caller sees correct ``(step, batch)`` tuples.
+def _make_enumerate_proxy():
+    """Create a class-like proxy for ``enumerate`` that stays compatible with
+    torch._dynamo while still injecting HeGM's DataLoader skip behavior.
     """
-    # Import the backend module -- always available because we import it above.
-    from hegm.backends import pytorch as _pt  # type: ignore[attr-defined]
+    original = _original_enumerate
 
-    skip = _pt._dataloader_skip
-    if skip > 0:
-        try:
-            from torch.utils.data import DataLoader
+    class _EnumerateMeta(type):
+        def __call__(self, iterable, start=0):  # type: ignore[override]
+            # Import the backend module -- always available because we import it above.
+            from hegm.backends import pytorch as _pt  # type: ignore[attr-defined]
 
-            if isinstance(iterable, DataLoader):
-                _pt._dataloader_skip = 0
-                log("Resuming dataloader -- skipping %d batches." % skip)
-                return _original_enumerate(
-                    itertools.islice(iterable, skip, None),
-                    start=start + skip,
-                )
-        except ImportError:
-            pass
+            skip = _pt._dataloader_skip
+            if skip > 0:
+                try:
+                    from torch.utils.data import DataLoader
 
-    return _original_enumerate(iterable, start=start)
+                    if isinstance(iterable, DataLoader):
+                        _pt._dataloader_skip = 0
+                        log("Resuming dataloader -- skipping %d batches." % skip)
+                        return original(
+                            itertools.islice(iterable, skip, None),
+                            start=start + skip,
+                        )
+                except ImportError:
+                    pass
+
+            return original(iterable, start)
+
+    # Create a dummy class object whose metaclass controls the call behavior.
+    EnumerateProxy = _EnumerateMeta("enumerate", (), {})
+    return EnumerateProxy
 
 
 def _should_patch_enumerate() -> bool:
     """Return True if we should patch ``builtins.enumerate``.
 
-    Newer PyTorch / `torch._dynamo` stacks expect ``builtins.enumerate`` to
-    remain a class and may wrap it internally. On those setups we skip the
-    global patch and require users to call :func:`hegm.resumable` explicitly.
-
-    You can also force-disable the patch by setting
+    You can force-disable the patch by setting
     ``HEGM_DISABLE_ENUMERATE_PATCH=1`` in the environment.
     """
     disable_env = os.environ.get("HEGM_DISABLE_ENUMERATE_PATCH", "").strip().lower()
@@ -87,27 +86,11 @@ def _should_patch_enumerate() -> bool:
         )
         return False
 
-    # If torch exposes a _dynamo attribute, it's a recent stack that ships
-    # polyfills expecting enumerate() to be a class; avoid patching globally.
-    try:
-        import torch  # type: ignore[import-not-found]
-
-        if hasattr(torch, "_dynamo"):  # pragma: no cover - env dependent
-            log(
-                "Detected torch._dynamo; leaving enumerate() unpatched. "
-                "Use hegm.resumable(dataloader) for checkpoint-aware iteration.",
-                level="INFO",
-            )
-            return False
-    except Exception:
-        # If torch is not importable yet, fall back to the safe default below.
-        pass
-
     return True
 
 
 if _should_patch_enumerate():
-    _builtins.enumerate = _patched_enumerate  # type: ignore[assignment]
+    _builtins.enumerate = _make_enumerate_proxy()  # type: ignore[assignment]
 
 # ---------------------------------------------------------------------------
 # Public API

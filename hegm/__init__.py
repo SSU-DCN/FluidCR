@@ -71,9 +71,9 @@ def _patched_enumerate(iterable, start=0):
 def _should_patch_enumerate() -> bool:
     """Return True if we should patch ``builtins.enumerate``.
 
-    Newer PyTorch/torch._dynamo stacks expect ``builtins.enumerate`` to remain
-    a class and may wrap it internally. On those setups we skip the global
-    patch and require users to call :func:`hegm.resumable` explicitly.
+    Newer PyTorch / `torch._dynamo` stacks expect ``builtins.enumerate`` to
+    remain a class and may wrap it internally. On those setups we skip the
+    global patch and require users to call :func:`hegm.resumable` explicitly.
 
     You can also force-disable the patch by setting
     ``HEGM_DISABLE_ENUMERATE_PATCH=1`` in the environment.
@@ -87,22 +87,21 @@ def _should_patch_enumerate() -> bool:
         )
         return False
 
-    # If torch._dynamo is present in this environment, avoid patching enumerate()
-    # to stay compatible with its polyfills.
+    # If torch exposes a _dynamo attribute, it's a recent stack that ships
+    # polyfills expecting enumerate() to be a class; avoid patching globally.
     try:
-        import importlib.util
+        import torch  # type: ignore[import-not-found]
 
-        spec = importlib.util.find_spec("torch._dynamo")
+        if hasattr(torch, "_dynamo"):  # pragma: no cover - env dependent
+            log(
+                "Detected torch._dynamo; leaving enumerate() unpatched. "
+                "Use hegm.resumable(dataloader) for checkpoint-aware iteration.",
+                level="INFO",
+            )
+            return False
     except Exception:
-        spec = None
-
-    if spec is not None:
-        log(
-            "Detected torch._dynamo; leaving enumerate() unpatched. "
-            "Use hegm.resumable(dataloader) for checkpoint-aware iteration.",
-            level="INFO",
-        )
-        return False
+        # If torch is not importable yet, fall back to the safe default below.
+        pass
 
     return True
 

@@ -13,7 +13,7 @@ spec:
   restartPolicy: Never
   resourceClaims:
     - name: shared-ts-gpu-dev
-      resourceClaimName: shared-time-slicing-gpu
+      resourceClaimName: shared-time-slicing-gpu-restore
   containers:
   - name: trainer
     image: 192.168.40.246:30080/gpu-images/deepspeed:v072_torch112_cu117

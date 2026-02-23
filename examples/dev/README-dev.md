@@ -13,7 +13,7 @@ cd /home/ubuntu/projects/HeGM
 python -m pip install --upgrade build
 python -m build
 ls dist/
-# -> hegm-0.2.2-py3-none-any.whl (and a .tar.gz sdist)
+# -> hegm-0.2.3-py3-none-any.whl (and a .tar.gz sdist)
 ```
 
 The dev manifests assume this repo lives at

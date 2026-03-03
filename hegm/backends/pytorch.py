@@ -10,7 +10,7 @@ import os
 import sys
 import threading
 import weakref
-from typing import Any, Dict, List, Set
+from typing import Any, Dict, List, Optional, Set
 
 from hegm._config import CHECKPOINT_PATH, log, warn
 from hegm.backends import AbstractBackend, register
@@ -29,6 +29,17 @@ _lock: threading.Lock = threading.Lock()
 # Number of batches to skip on the next enumerate(DataLoader) call.
 # Set by _try_load_checkpoint() and consumed by the patched enumerate().
 _dataloader_skip: int = 0
+
+# Epoch-mode: when set, checkpoint saves (epoch, step_in_epoch) and _dataloader_skip
+# uses step_in_epoch (skip within current epoch only) instead of full global_step.
+_steps_per_epoch: Optional[int] = None
+_saved_epoch: int = 0
+
+# range() patch: only patch the first matching range(stop) call (see option 3).
+_epoch_range_patch_consumed: bool = False
+
+# For Hugging Face Trainer: optimizer steps -> batches (step_count * gradient_accumulation_steps).
+_gradient_accumulation_steps: int = 1
 
 # ---------------------------------------------------------------------------
 # Utility helpers
@@ -83,6 +94,71 @@ def _root_models() -> List[Any]:
 
 
 # ---------------------------------------------------------------------------
+# Epoch-mode API
+# ---------------------------------------------------------------------------
+
+
+def set_gradient_accumulation_steps(n: int) -> None:
+    """Set batches per optimizer step for Hugging Face Trainer.
+
+    HeGM counts optimizer steps; the Trainer consumes
+    gradient_accumulation_steps batches per step. Call before trainer.train()::
+
+        hegm.set_gradient_accumulation_steps(training_args.gradient_accumulation_steps)
+        trainer.train()
+    """
+    global _gradient_accumulation_steps
+    _gradient_accumulation_steps = max(1, int(n))
+
+
+def set_steps_per_epoch(n: int) -> None:
+    """Enable epoch-mode checkpointing.
+
+    When set, the checkpoint stores (epoch, step_in_epoch) instead of
+    only global_step. On resume, ``enumerate(DataLoader)`` skips only
+    batches within the current epoch, and ``start_epoch()`` returns
+    the epoch to resume from.
+
+    Call before the epoch loop, e.g. after creating the dataloader::
+
+        hegm.set_steps_per_epoch(len(dataloader))
+        for epoch in range(hegm.start_epoch(), num_epochs):
+            for step, batch in enumerate(dataloader):
+                ...
+    """
+    global _steps_per_epoch
+    _steps_per_epoch = n
+
+
+def start_epoch() -> int:
+    """Return the epoch index to start (or resume) from.
+
+    On a fresh run returns 0. After checkpoint restore returns the
+    saved epoch so the epoch loop can resume transparently.
+    """
+    return _saved_epoch
+
+
+def _maybe_patch_range(stop: int) -> Optional[object]:
+    """If epoch-resume mode and range(stop) matches, return range(saved_epoch, stop).
+
+    Used by the transparent range() patch. Returns None if no patch applied.
+    """
+    global _epoch_range_patch_consumed
+    if _epoch_range_patch_consumed:
+        return None
+    if _saved_epoch <= 0:
+        return None
+    if _steps_per_epoch is None:
+        return None
+    if stop <= _saved_epoch:
+        return None
+    _epoch_range_patch_consumed = True
+    log("Patching epoch range: range(%d) -> range(%d, %d)" % (stop, _saved_epoch, stop))
+    return range(_saved_epoch, stop)
+
+
+# ---------------------------------------------------------------------------
 # RNG state helpers
 # ---------------------------------------------------------------------------
 
@@ -132,12 +208,23 @@ def _save_checkpoint(path: str) -> None:
     models = _root_models()
     optimizers = _live_refs(_tracked_optimizers)
 
+    step_counts = [getattr(opt, "_hegm_step", 0) for opt in optimizers]
+    global_step = step_counts[0] if step_counts else 0
+
     payload: Dict[str, Any] = {
         "models": [],
         "optimizers": [],
-        "step_counts": [getattr(opt, "_hegm_step", 0) for opt in optimizers],
+        "step_counts": step_counts,
         "rng_states": _collect_rng_states(),
     }
+
+    # Epoch-mode: save epoch and step_in_epoch for transparent resume
+    if _steps_per_epoch and _steps_per_epoch > 0:
+        epoch = global_step // _steps_per_epoch
+        step_in_epoch = global_step % _steps_per_epoch
+        payload["epoch"] = epoch
+        payload["step_in_epoch"] = step_in_epoch
+        payload["steps_per_epoch"] = _steps_per_epoch
 
     for idx, mdl in enumerate(models):
         inner = _unwrap_model(mdl)
@@ -236,16 +323,30 @@ def _try_load_checkpoint() -> None:
             warn(f"checkpoint has optimizer[{idx}] but only {len(optimizers)} optimizer(s) tracked")
 
     # Restore step counts ---------------------------------------------------
-    global _dataloader_skip
+    global _dataloader_skip, _steps_per_epoch, _saved_epoch
     step_counts = ckpt.get("step_counts", [])
     for idx, count in enumerate(step_counts):
         if idx < len(optimizers):
             optimizers[idx]._hegm_step = count  # type: ignore[attr-defined]
             log(f"Optimizer[{idx}] resuming from global step {count}")
 
-    # Tell the patched enumerate() how many batches to skip.
-    if step_counts:
-        _dataloader_skip = step_counts[0]
+    # Epoch-mode: use step_in_epoch for skip (skip within current epoch only)
+    epoch = ckpt.get("epoch")
+    step_in_epoch = ckpt.get("step_in_epoch")
+    steps_per_epoch = ckpt.get("steps_per_epoch")
+    if (
+        epoch is not None
+        and step_in_epoch is not None
+        and steps_per_epoch is not None
+    ):
+        _saved_epoch = int(epoch)
+        _steps_per_epoch = int(steps_per_epoch)
+        _dataloader_skip = int(step_in_epoch)
+        log(f"Resuming from epoch {_saved_epoch} (step {step_in_epoch}/{steps_per_epoch})")
+    elif step_counts:
+        # step_counts are optimizer steps; multiply by gradient_accumulation_steps
+        # to get batch count (for Hugging Face Trainer).
+        _dataloader_skip = step_counts[0] * _gradient_accumulation_steps
 
     # Restore RNG states ----------------------------------------------------
     rng = ckpt.get("rng_states")
@@ -386,6 +487,12 @@ class PyTorchBackend(AbstractBackend):
             return getattr(optimizer, "_hegm_step", 0)
         live = _live_refs(_tracked_optimizers)
         return getattr(live[0], "_hegm_step", 0) if live else 0
+
+    def set_steps_per_epoch(self, n: int) -> None:
+        set_steps_per_epoch(n)
+
+    def start_epoch(self) -> int:
+        return start_epoch()
 
     def is_active(self) -> bool:
         return "torch" in sys.modules

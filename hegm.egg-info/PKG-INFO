@@ -1,6 +1,6 @@
 Metadata-Version: 2.4
 Name: hegm
-Version: 0.2.3
+Version: 0.3.0
 Summary: HeGM: Heterogeneous GPU Migration framework for deep learning (PyTorch today, TensorFlow-ready)
 Author-email: Leehun <lehuannhatrang98@gmail.com>
 License:                                  Apache License
@@ -217,7 +217,6 @@ Classifier: Topic :: System :: Clustering
 Requires-Python: >=3.6
 Description-Content-Type: text/markdown
 License-File: LICENSE
-Requires-Dist: torch>=1.10
 Dynamic: license-file
 
 # HeGM - Heterogeneous GPU Migration Framework

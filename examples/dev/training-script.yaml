@@ -53,29 +53,32 @@ data:
     dataset = RandomTextDataset(config.vocab_size, 128, length=10000000)
     dataloader = DataLoader(dataset, batch_size=8, shuffle=True, num_workers=0)
 
-    print(f"Starting training with {len(dataloader)} steps...")
+    num_epochs = 3
 
-    # --- 4. Training Loop ---
+    print(f"Starting training: {num_epochs} epochs, {len(dataloader)} steps/epoch")
+
+    # --- 4. Training Loop (epoch + step resume transparent via HeGM) ---
     model.train()
 
-    for step, batch in enumerate(dataloader):
-        
-        # Move data to GPU
-        inputs = batch.to(device)
-        labels = inputs.clone() # Self-supervised: label is the input
+    for epoch in range(num_epochs):
+        for step, batch in enumerate(dataloader):
 
-        # Forward pass
-        outputs = model(inputs, labels=labels)
-        loss = outputs.loss
+            # Move data to GPU
+            inputs = batch.to(device)
+            labels = inputs.clone()  # Self-supervised: label is the input
 
-        # Backward pass
-        optimizer.zero_grad()
-        loss.backward()
-        optimizer.step()
+            # Forward pass
+            outputs = model(inputs, labels=labels)
+            loss = outputs.loss
 
-        # Logging
-        if step % 10 == 0:
-            print(f"Step {step} | Loss {loss.item():.4f}")
-            sys.stdout.flush() # Ensure log is printed immediately for debugging
+            # Backward pass
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+
+            # Logging
+            if step % 10 == 0:
+                print(f"Epoch {epoch} | Step {step} | Loss {loss.item():.4f}")
+                sys.stdout.flush()  # Ensure log is printed immediately for debugging
 
     print("Training completed.")

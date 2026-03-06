@@ -1,0 +1,99 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: llm-gpt2-finetunning-script
+  namespace: hegm-benchmark
+data:
+  train.py: |
+    import torch
+    from datasets import load_dataset
+    from transformers import AutoTokenizer, AutoModelForCausalLM
+    from peft import LoraConfig
+    from trl import SFTTrainer, SFTConfig
+    from datetime import datetime
+    # ---------------------------------------------------------
+    # 1. Load Dataset
+    # ---------------------------------------------------------
+    print("Loading dataset...")
+    dataset_name = "databricks/databricks-dolly-15k"
+    dataset = load_dataset(dataset_name, split="train")
+
+    def formatting_prompts_func(example):
+        text = f"### Instruction: {example['instruction']}\n"
+        
+        # Kiểm tra xem context có dữ liệu không (tránh chuỗi rỗng hoặc None)
+        if example.get('context'):
+            text += f"### Context: {example['context']}\n"
+            
+        text += f"### Response: {example['response']}"
+        
+        # Chỉ trả về một chuỗi văn bản duy nhất
+        return text
+
+    # ---------------------------------------------------------
+    # 2. Load Base Model and Tokenizer
+    # ---------------------------------------------------------
+    print("Loading model and tokenizer...")
+    model_id = "gpt2-xl"
+
+    tokenizer = AutoTokenizer.from_pretrained(model_id)
+    tokenizer.pad_token = tokenizer.eos_token 
+
+    model = AutoModelForCausalLM.from_pretrained(
+        model_id,
+        device_map="auto",         
+        dtype=torch.float16         # Updated: Used dtype instead of torch_dtype
+    )
+
+    # ---------------------------------------------------------
+    # 3. LoRA Configuration
+    # ---------------------------------------------------------
+    peft_config = LoraConfig(
+        r=16, 
+        lora_alpha=32, 
+        lora_dropout=0.05,
+        bias="none",
+        task_type="CAUSAL_LM",
+        target_modules=["c_attn"] 
+    )
+    # NOTE: Removed get_peft_model(). SFTTrainer will handle it automatically.
+
+    # ---------------------------------------------------------
+    # 4. Training Arguments
+    # ---------------------------------------------------------
+    training_args = SFTConfig(      # Updated: Using SFTConfig
+        output_dir="/output/gpt2-xl-dolly-lora",
+        per_device_train_batch_size=2,      
+        gradient_accumulation_steps=4,      
+        learning_rate=2e-4,
+        logging_steps=10,
+        max_steps=300,                      
+        save_steps=100,
+        fp16=True,                          
+        optim="adamw_torch",
+        report_to="none"
+    )
+
+    # ---------------------------------------------------------
+    # 5. Initialize Trainer
+    # ---------------------------------------------------------
+    trainer = SFTTrainer(
+        model=model,                        # Pass the raw base model
+        train_dataset=dataset,
+        peft_config=peft_config,            # Trainer will apply LoRA automatically
+        formatting_func=formatting_prompts_func,
+        processing_class=tokenizer,         # Updated: processing_class instead of tokenizer
+        args=training_args
+    )
+
+    # ---------------------------------------------------------
+    # 6. Start Training and Save Model
+    # ---------------------------------------------------------
+    print("Starting training...")
+    print(f"Current Time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+    trainer.train()
+
+    print("Saving the model...")
+    trainer.model.save_pretrained("/output/gpt2-xl-dolly-lora-final")
+    tokenizer.save_pretrained("/output/gpt2-xl-dolly-lora-final")
+    print("Done! Model saved to 'gpt2-xl-dolly-lora-final'.")

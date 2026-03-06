@@ -1,0 +1,60 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: vit-resnet-50-finetunning-restore-baseline
+  namespace: hegm-benchmark
+  annotations:
+    checkpoint-restore.crio.io/trainer: "/var/lib/kubelet/checkpoints/checkpoint-vit-resnet-50-finetunning-baseline_hegm-benchmark-trainer-2026-03-04T17:39:45+09:00.tar"
+spec:
+  runtimeClassName: nvidia-cdi
+  restartPolicy: Never
+  resourceClaims:
+    - name: shared-ts-gpu
+      resourceClaimName: hegm-benchmark-gpu-1
+  containers:
+  - name: trainer
+    image: docker.io/pytorch/pytorch:2.4.1-cuda12.1-cudnn9-runtime
+    imagePullPolicy: IfNotPresent
+    command: ["/bin/bash", "-c"]
+    args:
+      - |
+        python -m pip install --upgrade pip;
+        pip install transformers datasets accelerate pillow;
+
+        python -u /workspace/train.py
+    resources:
+      claims:
+        - name: shared-ts-gpu
+    env:
+      - name: OMP_NUM_THREADS
+        value: "1"
+      - name: HF_HOME
+        value: "/hf_cache"
+      - name: HEGM_DISABLE_EPOCH_RANGE_PATCH
+        value: "1"
+    volumeMounts:
+      - name: workspace
+        mountPath: /workspace
+      - name: checkpoint-storage
+        mountPath: /checkpoint
+      - name: hf-cache-storage
+        mountPath: /hf_cache
+      - name: output-dir
+        mountPath: /output
+      - name: hegm-dist
+        mountPath: /dist
+  volumes:
+    - name: workspace
+      configMap:
+        name: vit-resnet-50-script
+    - name: hf-cache-storage
+      persistentVolumeClaim:
+        claimName: hf-cache-vit-resnet50
+    - name: checkpoint-storage
+      emptyDir: {}
+    - name: output-dir
+      emptyDir: {}
+    - name: hegm-dist
+      hostPath:
+        path: /home/ubuntu/projects/HeGM/dist
+        type: Directory

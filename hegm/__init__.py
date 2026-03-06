@@ -144,6 +144,12 @@ def _iter_proxy(obj, *args, **kwargs):
     if is_dataloader:
         try:
             from hegm.backends import pytorch as _pt
+            # Capture steps_per_epoch on first DataLoader for epoch-mode checkpoint (Trainer)
+            if _pt._steps_per_epoch is None and hasattr(obj, "__len__"):
+                try:
+                    _pt._steps_per_epoch = len(obj)
+                except (TypeError, NotImplementedError):
+                    pass
             if _pt._dataloader_skip > 0:
                 skip = _pt._dataloader_skip
                 _pt._dataloader_skip = 0

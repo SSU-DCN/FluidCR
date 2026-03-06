@@ -1,10 +1,10 @@
 apiVersion: v1
 kind: Pod
 metadata:
-  name: llm-gpt2-finetunning-original-restore
+  name: vit-resnet-50-finetunning-hegm-restore
   namespace: hegm-benchmark
   annotations:
-    checkpoint-restore.crio.io/trainer: "/var/lib/kubelet/checkpoint/checkpoint-llm-gpt2-finetunning-original_hegm-benchmark-trainer-2026-03-03T18:52:09+09:00.tar"
+    checkpoint-restore.crio.io/trainer: "/var/lib/kubelet/checkpoints/checkpoint-vit-resnet-50-finetunning_hegm-benchmark-trainer-2026-03-04T17:47:28+09:00.tar"
 spec:
   runtimeClassName: nvidia-cdi
   restartPolicy: Never
@@ -18,11 +18,10 @@ spec:
     command: ["/bin/bash", "-c"]
     args:
       - |
-        echo "--> Installing dependencies..."
-        # python -m pip install --upgrade pip;
-        pip install transformers datasets peft trl;
+        python -m pip install --upgrade pip;
+        pip install /dist/hegm-*.whl transformers datasets accelerate pillow;
 
-        python -u /workspace/train.py
+        hegm-launcher --debug python -u /workspace/train.py
     resources:
       claims:
         - name: shared-ts-gpu
@@ -33,6 +32,8 @@ spec:
         value: "/hf_cache"
       - name: HEGM_DISABLE_EPOCH_RANGE_PATCH
         value: "1"
+      - name: HEGM_LOG_LEVEL
+        value: "INFO"
     volumeMounts:
       - name: workspace
         mountPath: /workspace
@@ -47,10 +48,10 @@ spec:
   volumes:
     - name: workspace
       configMap:
-        name: llm-gpt2-finetunning-script
+        name: vit-resnet-50-script
     - name: hf-cache-storage
       persistentVolumeClaim:
-        claimName: hf-cache-llm-gpt2-finetunning
+        claimName: hf-cache-vit-resnet50
     - name: checkpoint-storage
       emptyDir: {}
     - name: output-dir

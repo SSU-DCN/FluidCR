@@ -10,7 +10,7 @@ data:
     from transformers import AutoTokenizer, AutoModelForCausalLM
     from peft import LoraConfig
     from trl import SFTTrainer, SFTConfig
-
+    from datetime import datetime
     # ---------------------------------------------------------
     # 1. Load Dataset
     # ---------------------------------------------------------
@@ -90,6 +90,7 @@ data:
     # 6. Start Training and Save Model
     # ---------------------------------------------------------
     print("Starting training...")
+    print(f"Current Time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     trainer.train()
 
     print("Saving the model...")

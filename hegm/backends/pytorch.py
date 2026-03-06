@@ -218,10 +218,19 @@ def _save_checkpoint(path: str) -> None:
         "rng_states": _collect_rng_states(),
     }
 
-    # Epoch-mode: save epoch and step_in_epoch for transparent resume
+    # Epoch-mode: save epoch and step_in_epoch for transparent resume.
+    #
+    # IMPORTANT:
+    # - For "classic" training loops (optimizer.step() once per batch),
+    #   global_step == batch_step so this matches the intuitive definition.
+    # - For Hugging Face Trainer, global_step counts *optimizer* steps, while the
+    #   dataloader is consumed in *batches*. Convert optimizer steps -> batches
+    #   using gradient_accumulation_steps so resume skips the correct number of
+    #   batches within the epoch.
     if _steps_per_epoch and _steps_per_epoch > 0:
-        epoch = global_step // _steps_per_epoch
-        step_in_epoch = global_step % _steps_per_epoch
+        batch_step = int(global_step) * int(_gradient_accumulation_steps)
+        epoch = batch_step // _steps_per_epoch
+        step_in_epoch = batch_step % _steps_per_epoch
         payload["epoch"] = epoch
         payload["step_in_epoch"] = step_in_epoch
         payload["steps_per_epoch"] = _steps_per_epoch
@@ -267,6 +276,39 @@ def _move_optimizer_state_to_device(optimizer: Any) -> None:
             for key, val in state.items():
                 if isinstance(val, torch.Tensor) and val.device != p.device:
                     state[key] = val.to(p.device)
+
+
+def peek_checkpoint_epoch_resume() -> Optional[tuple]:
+    """Peek at checkpoint for epoch/step_in_epoch (no model/optimizer restore).
+
+    Returns (epoch, steps_trained_in_current_epoch) if epoch-mode data exists,
+    else None. Used by HF Trainer before optimizer exists.
+    """
+    if not os.path.isfile(CHECKPOINT_PATH):
+        return None
+    try:
+        import torch
+
+        ckpt = torch.load(
+            CHECKPOINT_PATH, map_location="cpu", weights_only=False
+        )
+    except (TypeError, Exception):
+        try:
+            import torch
+
+            ckpt = torch.load(CHECKPOINT_PATH, map_location="cpu")
+        except Exception:
+            return None
+    epoch = ckpt.get("epoch")
+    step_in_epoch = ckpt.get("step_in_epoch")
+    steps_per_epoch = ckpt.get("steps_per_epoch")
+    if (
+        epoch is not None
+        and step_in_epoch is not None
+        and steps_per_epoch is not None
+    ):
+        return (int(epoch), int(step_in_epoch))
+    return None
 
 
 def _try_load_checkpoint() -> None:

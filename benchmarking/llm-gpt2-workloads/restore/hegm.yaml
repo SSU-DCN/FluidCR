@@ -34,6 +34,8 @@ spec:
         value: "/hf_cache"
       - name: HEGM_DISABLE_EPOCH_RANGE_PATCH
         value: "1"
+      - name: HEGM_POLL_INTERVAL
+        value: "0.5"
     volumeMounts:
       - name: workspace
         mountPath: /workspace

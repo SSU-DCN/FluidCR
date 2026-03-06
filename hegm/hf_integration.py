@@ -26,15 +26,44 @@ def _get_hegm_progress_callback():
         return None
 
     class HeGMProgressCallback(ProgressCallback):
-        """ProgressCallback that initializes bar at HeGM-restored step."""
+        """ProgressCallback that initializes bar and HF state at HeGM-restored step."""
 
         def on_train_begin(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
             from hegm import global_step
 
             step = global_step()
             if step > 0:
+                # Sync Trainer global_step with HeGM optimizer step
                 state.global_step = step
+
+                # Try to set state.epoch and LR scheduler to match the resumed step
+                try:
+                    from hegm.backends import pytorch as _pt
+
+                    steps_per_epoch = getattr(_pt, "_steps_per_epoch", None) or 0
+                    grad_accum = getattr(_pt, "_gradient_accumulation_steps", 1) or 1
+                    if steps_per_epoch > 0:
+                        total_batches = step * grad_accum
+                        # HF's TrainerState.epoch is a float like 3.4
+                        state.epoch = total_batches / steps_per_epoch
+
+                    # Fast-forward LR scheduler if available
+                    trainer = getattr(self, "trainer", None)
+                    sched = getattr(trainer, "lr_scheduler", None) if trainer is not None else None
+                    if sched is not None and hasattr(sched, "last_epoch"):
+                        try:
+                            sched.last_epoch = step - 1
+                            sched.step()
+                        except Exception:
+                            pass
+                except Exception:
+                    # Best-effort only; never break training if this fails.
+                    pass
+
                 log("Restored Trainer state.global_step = %d" % step)
+            else:
+                log("HeGMProgressCallback: fresh run (global_step=0)", level="DEBUG")
+
             if state.is_world_process_zero:
                 self.training_bar = tqdm(
                     total=state.max_steps,
@@ -48,12 +77,15 @@ def _get_hegm_progress_callback():
 
 
 def _apply_trainer_patches(trainer_module: Any) -> None:
-    """Patch Trainer.__init__ to inject HeGM callback and set gradient accumulation."""
+    """Patch Trainer for HeGM: callback, gradient accumulation, epoch-mode resume."""
     Trainer = getattr(trainer_module, "Trainer", None)
     if Trainer is None:
         return
 
     _original_init = Trainer.__init__
+    _original_init_training_state = getattr(Trainer, "_init_training_state", None)
+    if _original_init_training_state is None:
+        return
 
     @functools.wraps(_original_init)
     def _patched_init(self: Any, *args: Any, **kwargs: Any) -> None:
@@ -75,10 +107,56 @@ def _apply_trainer_patches(trainer_module: Any) -> None:
                 ]
                 new_callbacks.append(hegm_cb())
                 self.callback_handler.callbacks = new_callbacks
+
+                # Give callbacks a back-reference to the Trainer.
+                # Transformers' callbacks don't always store this themselves,
+                # but we need it to fast-forward lr_scheduler on resume.
+                for cb in self.callback_handler.callbacks:
+                    try:
+                        setattr(cb, "trainer", self)
+                    except Exception:
+                        pass
         except Exception as exc:
             log("HeGM HF integration skipped: %s" % exc, level="DEBUG")
 
+    @functools.wraps(_original_init_training_state)
+    def _patched_init_training_state(
+        self: Any, max_steps: Any, num_update_steps_per_epoch: Any,
+        num_train_epochs: Any, resume_from_checkpoint: Any, trial: Any
+    ) -> tuple:
+        # Ensure steps_per_epoch is set for epoch-mode checkpoint (Trainer uses iter(), not enumerate)
+        try:
+            from hegm.backends import pytorch as _pt
+            if _pt._steps_per_epoch is None:
+                try:
+                    dl = self.get_train_dataloader()
+                    if hasattr(dl, "__len__"):
+                        _pt.set_steps_per_epoch(len(dl))
+                        log("HeGM: set steps_per_epoch=%d from train dataloader" % len(dl), level="DEBUG")
+                except Exception:
+                    pass
+        except ImportError:
+            pass
+
+        result = _original_init_training_state(
+            self, max_steps, num_update_steps_per_epoch,
+            num_train_epochs, resume_from_checkpoint, trial
+        )
+        epochs_trained, steps_trained_in_current_epoch = result
+        # When not using HF resume, peek HeGM checkpoint for epoch-mode (e.g. vit-resnet)
+        if resume_from_checkpoint is None:
+            try:
+                from hegm.backends import pytorch as _pt
+                peeked = _pt.peek_checkpoint_epoch_resume()
+                if peeked is not None:
+                    epochs_trained, steps_trained_in_current_epoch = peeked
+                    log("HeGM epoch-mode resume: epochs_trained=%d, steps_in_epoch=%d" % (epochs_trained, steps_trained_in_current_epoch))
+            except ImportError:
+                pass
+        return (epochs_trained, steps_trained_in_current_epoch)
+
     Trainer.__init__ = _patched_init  # type: ignore[method-assign]
+    Trainer._init_training_state = _patched_init_training_state  # type: ignore[method-assign]
     log("HeGM: Trainer patched for transparent checkpoint resume", level="DEBUG")
 
 

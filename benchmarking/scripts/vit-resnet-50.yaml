@@ -6,6 +6,7 @@ metadata:
 data:
   train.py: |
     import torch
+    import time
     import numpy as np
     from datasets import load_dataset
     from transformers import (
@@ -89,7 +90,7 @@ data:
         learning_rate=5e-5,                 # Standard LR for fine-tuning CV models
         per_device_train_batch_size=32,     # V100 (16GB/32GB) can easily handle batch size 32 or 64
         per_device_eval_batch_size=32,
-        max_steps=1650,                     # Step-based training like llm-gpt2-finetunning
+        max_steps=300,                     # Step-based training like llm-gpt2-finetunning
         fp16=True,                          # Enable mixed precision for faster training on V100
         logging_steps=10,
         load_best_model_at_end=True,
@@ -114,7 +115,19 @@ data:
     # 8. Start Training & Save
     # ==========================================
     print("Starting fine-tuning...")
+    start_time = time.perf_counter()
     trainer.train()
+    elapsed_sec = time.perf_counter() - start_time
+
+    # Throughput metrics (parseable for benchmarking)
+    total_steps = training_args.max_steps
+    total_samples = training_args.per_device_train_batch_size * total_steps
+    print(f"THROUGHPUT: elapsed_sec={elapsed_sec:.2f} samples_per_sec={total_samples/elapsed_sec:.2f} steps_per_sec={total_steps/elapsed_sec:.2f}")
+    final_log = next((d for d in reversed(trainer.state.log_history) if isinstance(d, dict)), {})
+    sps = final_log.get("train_samples_per_second")
+    stps = final_log.get("train_steps_per_second")
+    if sps is not None and stps is not None:
+        print(f"THROUGHPUT_TRAINER: train_samples_per_second={sps:.2f} train_steps_per_second={stps:.2f}")
 
     print("Saving the best model...")
     trainer.save_model(output_dir)

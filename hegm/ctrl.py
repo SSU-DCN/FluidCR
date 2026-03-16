@@ -5,12 +5,15 @@ This module provides:
 
 - ``hegm-ctrl`` CLI with:
   - ``checkpoint`` subcommand to send SIGUSR1 to target PIDs or all
-    GPU-using PIDs.
+    GPU-using worker PIDs registered by running Launcher instances.
   - ``resume`` subcommand to remove lock files under ``/checkpoint/<PPID>/lock``
     for specific PPIDs or for all pending checkpoints.
 - A lightweight HTTP server that exposes the same actions for external
   controllers to call via REST. The server is intended to run *inside* the
   training container; the controller talks to it over the Pod IP.
+- A worker PID registry that Launcher instances use to advertise their
+  current worker PID. The registry is stored as individual files under
+  ``<HEGM_CHECKPOINT_DIR>/.workers/<launcher_pid>``.
 """
 
 import argparse
@@ -18,7 +21,6 @@ import glob
 import json
 import os
 import signal
-import subprocess
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -49,127 +51,93 @@ _api_lock = threading.Lock()
 
 
 # ---------------------------------------------------------------------------
-# GPU PID discovery
+# Worker PID registry
+# ---------------------------------------------------------------------------
+
+_WORKER_REGISTRY_DIR: str = os.path.join(_BASE_DIR, ".workers")
+
+
+def register_worker_pid(launcher_pid: int, worker_pid: int) -> None:
+    """Record that *launcher_pid* is currently supervising *worker_pid*.
+
+    Called by the Launcher each time it spawns (or respawns) a worker so
+    that ``hegm-ctrl checkpoint --all`` can discover active workers without
+    relying on external tools like ``nvidia-smi`` or ``lsof``.
+    """
+    os.makedirs(_WORKER_REGISTRY_DIR, exist_ok=True)
+    path = os.path.join(_WORKER_REGISTRY_DIR, str(launcher_pid))
+    with open(path, "w") as fh:
+        fh.write(str(worker_pid))
+
+
+def unregister_worker_pid(launcher_pid: int) -> None:
+    """Remove the registry entry for *launcher_pid*.
+
+    Called when the worker exits (regardless of exit code) so stale PIDs
+    are never left behind.
+    """
+    path = os.path.join(_WORKER_REGISTRY_DIR, str(launcher_pid))
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+
+
+def registered_worker_pids() -> Dict[int, int]:
+    """Return ``{launcher_pid: worker_pid}`` for every live registration.
+
+    Stale entries (launcher no longer running) are cleaned up automatically.
+    """
+    result: Dict[int, int] = {}
+    try:
+        entries = os.listdir(_WORKER_REGISTRY_DIR)
+    except FileNotFoundError:
+        return result
+    for name in entries:
+        try:
+            launcher_pid = int(name)
+        except ValueError:
+            continue
+        # Prune if the launcher itself is gone.
+        if not os.path.exists(os.path.join("/proc", str(launcher_pid))):
+            unregister_worker_pid(launcher_pid)
+            continue
+        path = os.path.join(_WORKER_REGISTRY_DIR, name)
+        try:
+            with open(path, "r") as fh:
+                worker_pid = int(fh.read().strip())
+        except (FileNotFoundError, ValueError):
+            continue
+        # Prune if the worker itself is gone.
+        if not os.path.exists(os.path.join("/proc", str(worker_pid))):
+            continue
+        result[launcher_pid] = worker_pid
+    return result
+
+
+# ---------------------------------------------------------------------------
+# GPU usage check via /proc/<pid>/fd
 # ---------------------------------------------------------------------------
 
 
-def _gpu_pids_via_nvidia_smi() -> List[int]:
-    """Best-effort discovery of GPU-using PIDs via ``nvidia-smi``.
+def _pid_uses_gpu(pid: int) -> bool:
+    """Check whether *pid* has any open file descriptor pointing to ``/dev/nvidia*``.
 
-    ``nvidia-smi`` reports **host** PIDs, which do not match container PIDs
-    inside PID namespaces. We translate host PIDs to the current namespace
-    using the ``NSpid`` field in ``/proc/<pid>/status`` when available.
-
-    Returns an empty list if ``nvidia-smi`` is unavailable or fails.
+    Pure-Python, requires no external tools -- only reads ``/proc/<pid>/fd/``.
     """
+    fd_dir = os.path.join("/proc", str(pid), "fd")
     try:
-        out = subprocess.check_output(
-            [
-                "nvidia-smi",
-                "--query-compute-apps=pid",
-                "--format=csv,noheader,nounits",
-            ],
-            stderr=subprocess.DEVNULL,
-            text=True,
-        )
-    except FileNotFoundError:
-        warn("nvidia-smi not found in PATH; hegm-ctrl checkpoint --all requires it")
-        return []
-    except Exception:
-        return []
-
-    host_pids: List[int] = []
-    for line in out.splitlines():
-        line = line.strip()
-        if not line:
-            continue
+        fds = os.listdir(fd_dir)
+    except (FileNotFoundError, PermissionError):
+        return False
+    for fd in fds:
         try:
-            host_pids.append(int(line))
-        except ValueError:
+            target = os.readlink(os.path.join(fd_dir, fd))
+        except (FileNotFoundError, PermissionError, OSError):
             continue
-
-    # Build a mapping from host PID -> PID in this namespace using NSpid.
-    host_to_local: Dict[int, int] = {}
-    for entry in os.listdir("/proc"):
-        if not entry.isdigit():
-            continue
-        status_path = os.path.join("/proc", entry, "status")
-        try:
-            with open(status_path, "r", encoding="utf-8") as fh:
-                for line in fh:
-                    if line.startswith("NSpid:"):
-                        parts = line.split()
-                        # Format: "NSpid:\t<host> <...> <local>"
-                        try:
-                            ids = [int(p) for p in parts[1:]]
-                        except ValueError:
-                            break
-                        if len(ids) >= 2:
-                            host_pid = ids[0]
-                            local_pid = ids[-1]
-                            host_to_local[host_pid] = local_pid
-                        break
-        except FileNotFoundError:
-            # Process exited between listing and open.
-            continue
-        except Exception:
-            continue
-
-    local_pids: List[int] = []
-    for hpid in host_pids:
-        lpid = host_to_local.get(hpid, hpid)
-        # Only keep if it looks alive in this namespace.
-        if os.path.exists(os.path.join("/proc", str(lpid))):
-            local_pids.append(lpid)
-
-    return sorted(set(local_pids))
-
-
-def _worker_pids_fallback() -> List[int]:
-    """Fallback discovery of candidate worker PIDs inside the container.
-
-    When ``nvidia-smi`` is unavailable or reports no GPU PIDs, we approximate
-    "GPU-using PIDs" as the long-lived training workers inside the container.
-    In our examples these are the ``python -u /workspace/train.py`` processes.
-
-    We look for any process whose cmdline contains both ``python`` and
-    ``train.py``, skipping obvious utilities.
-    """
-    candidates: List[int] = []
-    for entry in os.listdir("/proc"):
-        if not entry.isdigit():
-            continue
-        pid = int(entry)
-        # Skip special/system PIDs.
-        if pid <= 1:
-            continue
-        cmdline_path = os.path.join("/proc", entry, "cmdline")
-        try:
-            with open(cmdline_path, "rb") as fh:
-                raw = fh.read()
-        except FileNotFoundError:
-            # Process exited.
-            continue
-        except Exception:
-            continue
-
-        # /proc/<pid>/cmdline is NUL-separated.
-        parts = [p.decode("utf-8", "ignore") for p in raw.split(b"\0") if p]
-        if not parts:
-            continue
-        cmd = " ".join(parts)
-
-        # Heuristics: skip the launcher itself and common trivial tools.
-        if "hegm-launcher" in cmd:
-            continue
-        if cmd.startswith("ps "):
-            continue
-
-        # Treat python train scripts as workers.
-        if "python" in cmd and "train.py" in cmd:
-            candidates.append(pid)
-
-    return sorted(set(candidates))
+        if target.startswith("/dev/nvidia"):
+            return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -279,14 +247,31 @@ def checkpoint_pids(pids: List[int]) -> Dict[int, str]:
 
 
 def checkpoint_all_gpu() -> Dict[int, str]:
-    """Discover all GPU-using PIDs and send SIGUSR1 to each."""
-    pids = _gpu_pids_via_nvidia_smi()
-    if not pids:
-        # Fallback: approximate workers as children of the Launcher (PID 1).
-        pids = _worker_pids_fallback()
-    if not pids:
+    """Discover all GPU-using worker PIDs from the registry and checkpoint them.
+
+    Only workers that currently hold an open ``/dev/nvidia*`` file descriptor
+    are signalled.  Workers that are registered but not using a GPU are
+    reported as ``"skipped-no-gpu"`` so the caller can see they were
+    considered but intentionally excluded.
+    """
+    workers = registered_worker_pids()
+    if not workers:
         return {}
-    return checkpoint_pids(pids)
+
+    gpu_pids: List[int] = []
+    skipped: Dict[int, str] = {}
+    for _launcher_pid, worker_pid in workers.items():
+        if _pid_uses_gpu(worker_pid):
+            gpu_pids.append(worker_pid)
+        else:
+            skipped[worker_pid] = "skipped-no-gpu"
+
+    if not gpu_pids:
+        return skipped
+
+    results = checkpoint_pids(gpu_pids)
+    results.update(skipped)
+    return results
 
 
 def pending_ppids() -> List[int]:
@@ -528,8 +513,8 @@ def main_cli(argv: Optional[List[str]] = None) -> int:
             results = checkpoint_all_gpu()
             if not results:
                 print(
-                    "No GPU-using PIDs detected (either no active GPU jobs or "
-                    "nvidia-smi is unavailable in this container)."
+                    "No GPU-using workers detected (no Launcher instances "
+                    "have registered a worker, or none hold /dev/nvidia* open)."
                 )
                 return 1
         elif args.pids:

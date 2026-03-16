@@ -11,7 +11,7 @@ import sys
 import time
 from typing import Dict, List, Optional
 
-from hegm.ctrl import ensure_api_server_started
+from hegm.ctrl import ensure_api_server_started, register_worker_pid, unregister_worker_pid
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -121,8 +121,13 @@ def _flush_checkpoint(buf: bytes) -> None:
 def _spawn_worker(command: List[str], env: Dict[str, str]) -> int:
     """Spawn the user command and return its exit code."""
     _log(f"[Launcher] Spawning: {' '.join(command)}")
+    launcher_pid = os.getpid()
     proc = subprocess.Popen(command, env=env)
-    proc.wait()
+    register_worker_pid(launcher_pid, proc.pid)
+    try:
+        proc.wait()
+    finally:
+        unregister_worker_pid(launcher_pid)
     return proc.returncode
 
 

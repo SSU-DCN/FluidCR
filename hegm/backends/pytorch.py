@@ -9,6 +9,7 @@ import functools
 import os
 import sys
 import threading
+import types
 import weakref
 from typing import Any, Dict, List, Optional, Set
 
@@ -481,12 +482,15 @@ def _apply_patches(_module: Any) -> None:
         self._hegm_step = 0  # type: ignore[attr-defined]
         _orig_step = self.step
 
-        def _counted_step(*a: Any, **kw: Any) -> Any:
+        # Must remain a bound method: PyTorch LRScheduler (LambdaLR, etc.) uses
+        # optimizer.step.__func__ when wrapping step; assigning a plain function
+        # breaks with AttributeError on newer torch.
+        def _counted_step(opt: optim.Optimizer, *a: Any, **kw: Any) -> Any:
             result = _orig_step(*a, **kw)
-            self._hegm_step += 1  # type: ignore[attr-defined]
+            opt._hegm_step += 1  # type: ignore[attr-defined]
             return result
 
-        self.step = _counted_step  # type: ignore[assignment]
+        self.step = types.MethodType(_counted_step, self)  # type: ignore[assignment]
 
         # Auto-resume on first optimizer creation
         _try_load_checkpoint()

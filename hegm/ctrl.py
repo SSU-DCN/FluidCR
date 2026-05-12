@@ -207,8 +207,18 @@ def _lock_path_for_ppid(ppid: int) -> str:
     return os.path.join(_BASE_DIR, str(ppid), "lock")
 
 
-def checkpoint_pids(pids: List[int]) -> Dict[int, str]:
-    """Send SIGUSR1 to each target PID and wait for checkpoints."""
+def checkpoint_pids(
+    pids: List[int],
+    worker_to_launcher: Optional[Dict[int, int]] = None,
+) -> Dict[int, str]:
+    """Send SIGUSR1 to each target PID and wait for checkpoints.
+
+    *worker_to_launcher* is an optional pre-computed mapping of worker PID to
+    its Launcher PID (as recorded in the worker registry).  When provided it
+    takes precedence over the ``/proc`` parent-walk so that intermediate
+    processes injected by virtual-GPU layers (e.g. HAMi) do not cause the
+    wrong lock path to be polled.
+    """
     results: Dict[int, str] = {}
     for pid in pids:
         try:
@@ -221,13 +231,14 @@ def checkpoint_pids(pids: List[int]) -> Dict[int, str]:
         except Exception as exc:  # pragma: no cover - defensive
             results[pid] = f"error: {exc}"
 
-    # Derive the parent (Launcher) PIDs for all successfully signalled workers.
+    # Resolve the Launcher PID for each successfully signalled worker.
+    # Prefer the registry mapping when available; fall back to /proc walk.
     parent_pids: List[int] = []
     pid_to_parent: Dict[int, int] = {}
     for pid, status in results.items():
         if status != "signalled":
             continue
-        ppid = _launcher_pid_for_worker(pid)
+        ppid = (worker_to_launcher or {}).get(pid) or _launcher_pid_for_worker(pid)
         if ppid is None:
             continue
         parent_pids.append(ppid)
@@ -260,16 +271,18 @@ def checkpoint_all_gpu() -> Dict[int, str]:
 
     gpu_pids: List[int] = []
     skipped: Dict[int, str] = {}
-    for _launcher_pid, worker_pid in workers.items():
+    worker_to_launcher: Dict[int, int] = {}
+    for launcher_pid, worker_pid in workers.items():
         if _pid_uses_gpu(worker_pid):
             gpu_pids.append(worker_pid)
+            worker_to_launcher[worker_pid] = launcher_pid
         else:
             skipped[worker_pid] = "skipped-no-gpu"
 
     if not gpu_pids:
         return skipped
 
-    results = checkpoint_pids(gpu_pids)
+    results = checkpoint_pids(gpu_pids, worker_to_launcher=worker_to_launcher)
     results.update(skipped)
     return results
 

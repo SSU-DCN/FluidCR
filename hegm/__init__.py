@@ -35,6 +35,7 @@ import itertools
 import os
 import signal
 import sys
+import threading
 from typing import Any, Iterable, Iterator, Tuple
 
 from hegm._config import CHECKPOINT_PATH, EXIT_CODE, log, warn
@@ -388,28 +389,82 @@ def resumable(
 # ---------------------------------------------------------------------------
 
 
-def _sigusr1_handler(signum: int, frame: Any) -> None:
-    """Save checkpoint via the active backend, then ``sys.exit(EXIT_CODE)``."""
-    backend = get_active()
-
-    if backend is None:
-        log("SIGUSR1 received but no ML framework imported -- nothing to save.")
-        sys.exit(EXIT_CODE)
-
-    log("SIGUSR1 received. Saving checkpoint...")
-    try:
-        backend.save_checkpoint(CHECKPOINT_PATH)
-    except Exception as exc:
-        warn(f"Error saving checkpoint: {exc}")
-
-    log("Checkpoint saved. Exiting for migration.")
-
+def _release_gpu_best_effort(backend: Any) -> None:
     try:
         backend.release_gpu()
     except Exception:
         pass
 
-    sys.exit(EXIT_CODE)
+
+# Hard upper bound on how long the SIGUSR1 handler is allowed to run before we
+# forcibly terminate the process.  Anything stuck inside HAMi's libvgpu.so
+# (CUDA copies during ``save_checkpoint`` or ``release_gpu``, DataLoader
+# worker cleanup in ``sys.exit``, etc.) is bypassed by this watchdog so the
+# Launcher always observes the checkpoint exit code.
+_SIGUSR1_WATCHDOG_TIMEOUT: int = int(
+    os.environ.get("HEGM_CHECKPOINT_WATCHDOG_TIMEOUT", "60")
+)
+
+
+def _sigusr1_watchdog(_signum: int, _frame: Any) -> None:
+    """SIGALRM handler: forcibly exit if the checkpoint handler stalls."""
+    warn(
+        f"Checkpoint watchdog fired after {_SIGUSR1_WATCHDOG_TIMEOUT}s -- "
+        "forcing exit."
+    )
+    os._exit(EXIT_CODE)
+
+
+def _sigusr1_handler(signum: int, frame: Any) -> None:
+    """Save checkpoint via the active backend, then ``sys.exit(EXIT_CODE)``."""
+    # Arm a watchdog first so the process is guaranteed to exit even if any
+    # CUDA call below deadlocks inside a virtual-GPU interceptor (HAMi etc.).
+    if hasattr(signal, "SIGALRM"):
+        try:
+            signal.signal(signal.SIGALRM, _sigusr1_watchdog)
+            signal.alarm(_SIGUSR1_WATCHDOG_TIMEOUT)
+        except Exception:
+            pass
+
+    backend = get_active()
+
+    if backend is None:
+        log("SIGUSR1 received but no ML framework imported -- nothing to save.")
+        os._exit(EXIT_CODE)
+
+    log("SIGUSR1 received. Saving checkpoint...")
+    try:
+        backend.save_checkpoint(CHECKPOINT_PATH)
+        log("Checkpoint saved.")
+    except Exception as exc:
+        warn(f"Error saving checkpoint: {exc}")
+
+    # Run GPU release in a background thread with a timeout so that CUDA
+    # operations hung inside a virtual-GPU interceptor (e.g. HAMi libvgpu.so)
+    # never block exit.  The checkpoint is already on disk; cleanup is
+    # best-effort only.
+    log("Releasing GPU resources...")
+    _GPU_RELEASE_TIMEOUT = 30
+    t = threading.Thread(target=_release_gpu_best_effort, args=(backend,), daemon=True)
+    t.start()
+    t.join(timeout=_GPU_RELEASE_TIMEOUT)
+    if t.is_alive():
+        warn("GPU release timed out; proceeding with exit.")
+
+    log("Exiting for migration.")
+
+    # Cancel the watchdog now that we are about to exit cleanly.
+    if hasattr(signal, "SIGALRM"):
+        try:
+            signal.alarm(0)
+        except Exception:
+            pass
+
+    # ``os._exit`` avoids running atexit hooks (which can themselves deadlock
+    # inside a virtual-GPU interceptor when shutting down DataLoader workers
+    # or freeing CUDA caching allocator state).  The Launcher only needs the
+    # exit code; nothing else is required for migration.
+    os._exit(EXIT_CODE)
 
 
 if hasattr(signal, "SIGUSR1"):

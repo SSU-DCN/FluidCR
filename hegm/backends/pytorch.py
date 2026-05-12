@@ -458,6 +458,19 @@ def _apply_patches(_module: Any) -> None:
     import torch.nn as nn
     import torch.optim as optim
 
+    # Some virtual-GPU shims (e.g. HAMi's libvgpu.so loaded via LD_PRELOAD)
+    # install their own SIGUSR1 handler when CUDA initialises, which silently
+    # overrides the one HeGM registered before ``import torch``.  Re-install
+    # the HeGM handler after torch has been imported so it always wins.
+    try:
+        import signal as _signal
+        from hegm import _sigusr1_handler as _hegm_handler  # noqa: WPS433
+
+        if hasattr(_signal, "SIGUSR1"):
+            _signal.signal(_signal.SIGUSR1, _hegm_handler)
+    except Exception as exc:  # pragma: no cover - defensive
+        log(f"Could not re-install SIGUSR1 handler: {exc}", level="DEBUG")
+
     # -- nn.Module.__init__ -------------------------------------------------
     _original_module_init = nn.Module.__init__
 

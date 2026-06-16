@@ -1,0 +1,21 @@
+# DRA template: K8s creates one unique ResourceClaim per pod that references
+# this template, so multiple replicas (rank-0, rank-1) each get their own GPU
+# without HAMi's webhook complaining about duplicate claim names.
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: hegm-ddp-gpu-template
+  namespace: hegm-demo
+spec:
+  spec:
+    devices:
+      requests:
+        - name: gpu
+          exactly:
+            allocationMode: ExactCount
+            count: 1
+            deviceClassName: gpu.nvidia.com
+            selectors:
+              - cel:
+                  expression: >
+                    device.attributes["gpu.nvidia.com"].productName.contains("V100")

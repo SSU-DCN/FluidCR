@@ -1,0 +1,21 @@
+sequenceDiagram
+    autonumber
+    participant Orchestrator as DL Platform
+    participant CRD as FluidCR CRD
+    participant Controller as FluidCR Controller
+    participant Wrapper as Workload Layer
+
+    Note over Orchestrator, Wrapper: C/R Controller continuously watches the CRD State
+    Controller->>CRD: Watch CRD Events
+    
+    Orchestrator->>CRD: Issue C/R Request (Create / Update CRD Specification)
+    CRD->>Controller: Trigger Reconcile (CRD State Changed)
+    
+    Controller->>Wrapper: Send C/R Signals (IPC / Network Signal)
+    activate Wrapper
+    Note over Wrapper: Wait for Safe Boundary (End of Batch)
+    Wrapper->>Wrapper: Intercept and Serialize Model Weights & States
+    Wrapper-->>Controller: Acknowledge Signal Completion
+    deactivate Wrapper
+    
+    Controller-->>CRD: 7. Update CRD Status to Succeeded

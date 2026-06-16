@@ -36,6 +36,7 @@ import os
 import signal
 import sys
 import threading
+import time
 from typing import Any, Iterable, Iterator, Tuple
 
 from hegm._config import CHECKPOINT_PATH, EXIT_CODE, log, warn
@@ -406,43 +407,144 @@ _SIGUSR1_WATCHDOG_TIMEOUT: int = int(
 )
 
 
-def _sigusr1_watchdog(_signum: int, _frame: Any) -> None:
-    """SIGALRM handler: forcibly exit if the checkpoint handler stalls."""
-    warn(
-        f"Checkpoint watchdog fired after {_SIGUSR1_WATCHDOG_TIMEOUT}s -- "
-        "forcing exit."
-    )
-    os._exit(EXIT_CODE)
+def _start_watchdog_thread() -> None:
+    """Spawn a daemon thread that forcibly exits after the watchdog timeout.
+
+    Why thread-based and not ``signal.alarm`` (SIGALRM):
+      Python signal handlers only run between bytecode instructions in the
+      MAIN thread.  If the main thread is stuck inside a C extension
+      (e.g. a hung CUDA copy after a corrupted NCCL communicator), the
+      kernel delivers SIGALRM but Python's handler never runs because no
+      bytecode boundary is reached.  ``os._exit`` is therefore never called
+      and the process hangs forever.
+
+      A daemon thread calling ``time.sleep`` releases the GIL during the
+      sleep; CUDA C calls also release the GIL while waiting on streams,
+      so the watchdog thread CAN reacquire the GIL when its timer
+      expires and call ``os._exit`` directly -- bypassing Python's
+      signal-handler machinery entirely.
+    """
+    def _watchdog() -> None:
+        time.sleep(_SIGUSR1_WATCHDOG_TIMEOUT)
+        warn(
+            f"Checkpoint watchdog fired after {_SIGUSR1_WATCHDOG_TIMEOUT}s -- "
+            "forcing exit."
+        )
+        os._exit(EXIT_CODE)
+
+    threading.Thread(target=_watchdog, daemon=True).start()
+
+
+# How long to wait for ``dist.destroy_process_group()`` before falling back to
+# ``ProcessGroup._abort()``.  NCCL's stream-sync inside destroy can hang when a
+# peer rank has already crashed; the abort path bypasses the sync.
+_NCCL_DRAIN_TIMEOUT: int = int(os.environ.get("HEGM_NCCL_DRAIN_TIMEOUT", "30"))
+
+
+def _drain_distributed_for_checkpoint() -> bool:
+    """Drain NCCL collectives and destroy the process group before saving.
+
+    Returns ``True`` if the drain completed cleanly (so CUDA streams are
+    safe to use afterwards), ``False`` if it timed out / aborted (so any
+    further CUDA op will likely deadlock).
+
+    Required for distributed training: a checkpointing rank must release its
+    NCCL communicator handle before exiting, otherwise survivor ranks deadlock
+    at the next collective (NCCL is a lockstep protocol -- see
+    docs/distributed_training.md §2).
+
+    Activated only when ``HEGM_DISTRIBUTED=1`` is set in the environment.
+    Single-GPU jobs are unaffected; this returns ``True`` for them.
+    """
+    if os.environ.get("HEGM_DISTRIBUTED", "0").strip().lower() not in ("1", "true", "yes"):
+        return True
+
+    try:
+        import torch.distributed as dist
+    except ImportError:
+        return True
+
+    if not dist.is_available() or not dist.is_initialized():
+        return True
+
+    log("Distributed mode: draining NCCL communicator before checkpoint...")
+
+    drained_cleanly = {"value": False}
+
+    def _do_drain() -> None:
+        try:
+            dist.barrier()
+        except Exception as exc:
+            warn(f"NCCL barrier failed: {exc} (continuing to destroy)")
+        try:
+            dist.destroy_process_group()
+            log("NCCL communicator destroyed cleanly.")
+            drained_cleanly["value"] = True
+        except Exception as exc:
+            warn(f"destroy_process_group failed: {exc} -- attempting abort")
+            try:
+                pg = dist.distributed_c10d._get_default_group()
+                if hasattr(pg, "_abort"):
+                    pg._abort()
+                    log("NCCL aborted via ProcessGroup._abort().")
+                elif hasattr(pg, "shutdown"):
+                    pg.shutdown()
+                    log("NCCL aborted via ProcessGroup.shutdown().")
+            except Exception as inner_exc:
+                warn(f"NCCL abort also failed: {inner_exc} (best-effort)")
+
+    t = threading.Thread(target=_do_drain, daemon=True)
+    t.start()
+    t.join(timeout=_NCCL_DRAIN_TIMEOUT)
+    if t.is_alive():
+        warn(
+            f"NCCL drain timed out after {_NCCL_DRAIN_TIMEOUT}s; "
+            "CUDA streams are in an undefined state."
+        )
+        return False
+    return drained_cleanly["value"]
 
 
 def _sigusr1_handler(signum: int, frame: Any) -> None:
-    """Save checkpoint via the active backend, then ``sys.exit(EXIT_CODE)``."""
-    # Arm a watchdog first so the process is guaranteed to exit even if any
-    # CUDA call below deadlocks inside a virtual-GPU interceptor (HAMi etc.).
-    if hasattr(signal, "SIGALRM"):
-        try:
-            signal.signal(signal.SIGALRM, _sigusr1_watchdog)
-            signal.alarm(_SIGUSR1_WATCHDOG_TIMEOUT)
-        except Exception:
-            pass
+    """Save checkpoint via the active backend, then ``os._exit(EXIT_CODE)``."""
+    # Thread-based watchdog: GUARANTEED to fire even if the main thread is
+    # stuck in a hung CUDA C call (which the SIGALRM approach cannot escape).
+    _start_watchdog_thread()
 
     backend = get_active()
-
     if backend is None:
         log("SIGUSR1 received but no ML framework imported -- nothing to save.")
         os._exit(EXIT_CODE)
 
-    log("SIGUSR1 received. Saving checkpoint...")
+    log("SIGUSR1 received.")
+
+    # Tear down the NCCL communicator before any CUDA-heavy work so survivor
+    # ranks aren't blocked on a peer that's about to exit.  If the drain
+    # fails (NCCL barrier deadlock from out-of-order collectives, etc.),
+    # the CUDA streams are corrupted and any further CUDA op -- including
+    # save_checkpoint -- will hang.  In that case we MUST skip the save and
+    # exit so the Launcher can create the lock; the alternative is an
+    # infinite hang inside save_checkpoint that the coordinator interprets
+    # as "checkpoint never ready".
+    nccl_ok = _drain_distributed_for_checkpoint()
+
+    if not nccl_ok:
+        warn(
+            "Skipping save_checkpoint and release_gpu: NCCL drain failed, "
+            "CUDA streams are in an undefined state.  Worker will exit so "
+            "the Launcher can create the lock anyway."
+        )
+        os._exit(EXIT_CODE)
+
+    log("Saving checkpoint...")
     try:
         backend.save_checkpoint(CHECKPOINT_PATH)
         log("Checkpoint saved.")
     except Exception as exc:
         warn(f"Error saving checkpoint: {exc}")
 
-    # Run GPU release in a background thread with a timeout so that CUDA
-    # operations hung inside a virtual-GPU interceptor (e.g. HAMi libvgpu.so)
-    # never block exit.  The checkpoint is already on disk; cleanup is
-    # best-effort only.
+    # Best-effort GPU release in a background thread with a timeout.  The
+    # checkpoint is already on disk; cleanup is best-effort only.
     log("Releasing GPU resources...")
     _GPU_RELEASE_TIMEOUT = 30
     t = threading.Thread(target=_release_gpu_best_effort, args=(backend,), daemon=True)
@@ -453,17 +555,9 @@ def _sigusr1_handler(signum: int, frame: Any) -> None:
 
     log("Exiting for migration.")
 
-    # Cancel the watchdog now that we are about to exit cleanly.
-    if hasattr(signal, "SIGALRM"):
-        try:
-            signal.alarm(0)
-        except Exception:
-            pass
-
-    # ``os._exit`` avoids running atexit hooks (which can themselves deadlock
-    # inside a virtual-GPU interceptor when shutting down DataLoader workers
-    # or freeing CUDA caching allocator state).  The Launcher only needs the
-    # exit code; nothing else is required for migration.
+    # ``os._exit`` skips atexit hooks (which can deadlock inside a virtual-GPU
+    # interceptor when shutting down DataLoader workers or freeing the CUDA
+    # caching allocator).  The Launcher only needs the exit code.
     os._exit(EXIT_CODE)
 
 

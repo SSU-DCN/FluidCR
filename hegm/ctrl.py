@@ -53,8 +53,24 @@ _api_lock = threading.Lock()
 # ---------------------------------------------------------------------------
 # Worker PID registry
 # ---------------------------------------------------------------------------
+#
+# The registry must be POD-LOCAL.  The default path lives under
+# ``HEGM_CHECKPOINT_DIR`` for backwards compatibility with single-pod setups
+# where ``/checkpoint`` is an emptyDir.  In distributed setups where
+# ``/checkpoint`` is a shared NFS volume, all pods would share the same
+# registry directory -- and because container entrypoints commonly all run as
+# PID 1, registry entries collide across pods (each pod overwrites the
+# other's entry and then prunes it as "stale" because the foreign PID isn't
+# in its own ``/proc``).
+#
+# Set ``HEGM_REGISTRY_DIR`` to a pod-local path (e.g. ``/tmp/hegm-workers``
+# or an emptyDir mount) whenever ``HEGM_CHECKPOINT_DIR`` points at shared
+# storage.
 
-_WORKER_REGISTRY_DIR: str = os.path.join(_BASE_DIR, ".workers")
+_WORKER_REGISTRY_DIR: str = os.environ.get(
+    "HEGM_REGISTRY_DIR",
+    os.path.join(_BASE_DIR, ".workers"),
+)
 
 
 def register_worker_pid(launcher_pid: int, worker_pid: int) -> None:
@@ -124,6 +140,9 @@ def _pid_uses_gpu(pid: int) -> bool:
     """Check whether *pid* has any open file descriptor pointing to ``/dev/nvidia*``.
 
     Pure-Python, requires no external tools -- only reads ``/proc/<pid>/fd/``.
+    Covers all standard NVIDIA device files (``nvidia0``, ``nvidiactl``,
+    ``nvidia-uvm``, ``nvidia-modeset``, ``nvidia-caps/...``) since CUDA opens
+    at least one of these at context init.
     """
     fd_dir = os.path.join("/proc", str(pid), "fd")
     try:
@@ -203,7 +222,16 @@ def _wait_for_parent_locks(parent_pids: List[int]) -> Dict[int, str]:
 
 
 def _lock_path_for_ppid(ppid: int) -> str:
-    """Return the lock file path for a given parent PID."""
+    """Return the lock file path for a given parent PID.
+
+    Mirrors the Launcher's logic in [launcher.py]: when ``HEGM_CHECKPOINT_PATH``
+    is set explicitly (e.g. for distributed training where each rank uses a
+    different path on shared storage), the lock lives next to the checkpoint
+    file, NOT at ``/checkpoint/<launcher_pid>/lock``.
+    """
+    explicit_path = os.environ.get("HEGM_CHECKPOINT_PATH", "")
+    if explicit_path:
+        return os.path.join(os.path.dirname(explicit_path), "lock")
     return os.path.join(_BASE_DIR, str(ppid), "lock")
 
 
@@ -287,13 +315,27 @@ def checkpoint_all_gpu() -> Dict[int, str]:
     return results
 
 
-def pending_ppids() -> List[int]:
-    """Return PPIDs that currently have a checkpoint lock file."""
+def pending_lock_paths() -> List[str]:
+    """Return absolute path of every checkpoint lock file currently present.
+
+    Works regardless of how the lock directory is named: a PID
+    (``/checkpoint/1234/lock``) in single-pod mode, or a rank label
+    (``/checkpoint/rank0/lock``) in distributed mode.
+    """
     pattern = os.path.join(_BASE_DIR, "*", "lock")
+    return sorted(glob.glob(pattern))
+
+
+def pending_ppids() -> List[int]:
+    """Return PPIDs that currently have a checkpoint lock file.
+
+    Legacy: only finds locks under integer-named directories.  Lock dirs
+    named like ``rank0`` (distributed mode) are silently skipped --
+    use :func:`pending_lock_paths` for the general case.
+    """
     ppids: List[int] = []
-    for lock_path in glob.glob(pattern):
-        parent = os.path.dirname(lock_path)
-        name = os.path.basename(parent)
+    for lock_path in pending_lock_paths():
+        name = os.path.basename(os.path.dirname(lock_path))
         try:
             ppids.append(int(name))
         except ValueError:
@@ -302,10 +344,15 @@ def pending_ppids() -> List[int]:
 
 
 def resume_ppids(ppids: List[int]) -> Dict[int, str]:
-    """Remove lock files for the given PPIDs to allow resume."""
+    """Remove lock files for the given PPIDs to allow resume.
+
+    Constructs the lock path directly from the PPID, ignoring
+    ``HEGM_CHECKPOINT_PATH``.  Use only for legacy single-pod setups
+    where the lock lives at ``/checkpoint/<ppid>/lock``.
+    """
     results: Dict[int, str] = {}
     for ppid in ppids:
-        lock_path = _lock_path_for_ppid(ppid)
+        lock_path = os.path.join(_BASE_DIR, str(ppid), "lock")
         if not os.path.exists(lock_path):
             results[ppid] = "no-lock"
             continue
@@ -317,12 +364,26 @@ def resume_ppids(ppids: List[int]) -> Dict[int, str]:
     return results
 
 
-def resume_all_pending() -> Dict[int, str]:
-    """Remove all existing checkpoint locks under the base directory."""
-    ppids = pending_ppids()
-    if not ppids:
-        return {}
-    return resume_ppids(ppids)
+def resume_all_pending() -> Dict[str, str]:
+    """Remove all pending checkpoint locks under the base directory.
+
+    Works for any lock-dir naming convention.  In distributed mode with
+    shared checkpoint storage, this resumes every rank at once -- each
+    launcher polls its own lock file independently, so one call from
+    any pod is enough to unblock the whole world.
+
+    Returns a mapping of lock file path -> status.
+    """
+    results: Dict[str, str] = {}
+    for lock_path in pending_lock_paths():
+        try:
+            os.remove(lock_path)
+            results[lock_path] = "lock-removed"
+        except FileNotFoundError:
+            results[lock_path] = "already-removed"
+        except Exception as exc:  # pragma: no cover - defensive
+            results[lock_path] = f"error: {exc}"
+    return results
 
 
 # ---------------------------------------------------------------------------
@@ -525,9 +586,19 @@ def main_cli(argv: Optional[List[str]] = None) -> int:
         if args.all:
             results = checkpoint_all_gpu()
             if not results:
+                # Emit diagnostic info so the cause is obvious:
+                # was the registry empty, or did the GPU-FD check fail?
+                workers = registered_worker_pids()
                 print(
-                    "No GPU-using workers detected (no Launcher instances "
-                    "have registered a worker, or none hold /dev/nvidia* open)."
+                    "No GPU-using workers detected.\n"
+                    f"  Registry dir : {_WORKER_REGISTRY_DIR}\n"
+                    f"  Registered   : {workers if workers else '(none)'}\n"
+                    "  Hint: if Registered is empty, the launcher hasn't "
+                    "registered yet -- check that the running wheel knows "
+                    "about HEGM_REGISTRY_DIR.  If workers are listed but "
+                    "excluded, the worker isn't holding a /dev/nvidia* "
+                    "file descriptor open -- inspect with: "
+                    "`ls -la /proc/<worker_pid>/fd/ | grep /dev/`."
                 )
                 return 1
         elif args.pids:
@@ -543,12 +614,17 @@ def main_cli(argv: Optional[List[str]] = None) -> int:
             parser.error("resume: specify either --ppid or --all, not both")
         if args.all:
             results = resume_all_pending()
+            if not results:
+                print(f"No pending checkpoint locks under {_BASE_DIR}/*/lock.")
+                return 0
+            for path, status in results.items():
+                print(f"{path}: {status}")
         elif args.ppids:
-            results = resume_ppids(args.ppids)
+            ppid_results = resume_ppids(args.ppids)
+            for ppid, status in ppid_results.items():
+                print(f"PPID {ppid}: {status}")
         else:
             parser.error("resume: one of --ppid/--all is required")
-        for ppid, status in results.items():
-            print(f"PPID {ppid}: {status}")
         return 0
 
     if args.command == "api-server":

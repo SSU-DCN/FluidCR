@@ -1,0 +1,15 @@
+sequenceDiagram
+    autonumber
+    participant Orchestrator as DL Platform Orchestrator Layer
+    participant Webhook as HeGM Admission Webhook
+    participant Workload as Workload
+
+    Orchestrator->>Webhook: 1. Create Pod / Task
+    Note over Webhook: Mutating & Validating Phase
+    Webhook->>Webhook: 2. Inject HeGM Library & Environment Variables
+    Webhook-->>Orchestrator: 3. Return Modified Pod Specification
+    Orchestrator->>Workload: 4. Spawn & Start Workload Process
+    activate Workload
+    Note over Workload: AI Framework Wrapper Preloads
+    Workload->>Workload: 5. Execute Training Script with Implicit Tracking
+    deactivate Workload

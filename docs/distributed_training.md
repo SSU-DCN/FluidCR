@@ -227,6 +227,38 @@ t=7:  All ranks call init_process_group() with new endpoint.
 t=8:  Training resumes.
 ```
 
+The workflow below shows this scenario with **one survivor** and **one
+failing target** (the same steps generalise to any `N`). Steps run in the
+order shown — note that the survivor is parked *before* the target is
+signalled, per the safe ordering in §9.7.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Coordinator
+    participant S as Survivor worker
+    participant T as Failing worker
+
+    Note over S,T: Training running — shared NCCL process group
+
+    C->>S: Pause
+    S->>S: drain, tear down group, park<br/>(weights & optimizer stay in VRAM)
+    S-->>C: parked
+
+    C->>T: Checkpoint
+    T->>T: drain, tear down group, save checkpoint
+    T-->>C: checkpoint saved, then exit
+
+    C->>T: snapshot, restore on a new node
+    T->>T: restored process auto-loads checkpoint
+
+    C->>C: publish new rendezvous address
+    C->>S: unpark
+
+    S->>T: rejoin at new address
+    Note over S,T: NCCL process group rebuilt — training resumes
+```
+
 ### 4.3 Cost comparison
 
 For a `N=8`, 8B parameter model:

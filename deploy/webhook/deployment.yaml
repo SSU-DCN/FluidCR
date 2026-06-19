@@ -6,7 +6,7 @@ metadata:
   labels:
     app: fluidcr-webhook
 spec:
-  replicas: 2
+  replicas: 1
   selector:
     matchLabels:
       app: fluidcr-webhook
@@ -18,9 +18,9 @@ spec:
       serviceAccountName: fluidcr-webhook
       containers:
       - name: webhook
-        image: docker.io/lehuannhatrang/fluidcr-webhook:latest
+        image: docker.io/lehuannhatrang/fluidcr-webhook:v0.2
         args:
-        - --payload-image=docker.io/lehuannhatrang/fluidcr-payload:latest
+        - --payload-image=docker.io/lehuannhatrang/fluidcr-payload:v0.2
         - --port=9443
         - --cert-dir=/tmp/k8s-webhook-server/serving-certs
         ports:

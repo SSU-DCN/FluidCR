@@ -27,5 +27,5 @@ webhooks:
   namespaceSelector:
     matchExpressions:
     - key: kubernetes.io/metadata.name
-      operator: NotIn
-      values: ["kube-system", "kube-node-lease", "fluidcr-system"]
+      operator: In
+      values: ["fluidcr-benchmark", "fluidcr-demo", "fluidcr-demo-dev"]

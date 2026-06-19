@@ -1,6 +1,7 @@
 package inject
 
 import (
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -158,8 +159,8 @@ func TestMutateHappyPath(t *testing.T) {
 	}
 
 	c := pod.Spec.Containers[0]
-	// Entrypoint rewrite.
-	wantCmd := []string{"python", LauncherPath, "python", "-u", "/workspace/train.py"}
+	// Entrypoint rewrite: must wrap with the package launcher console script.
+	wantCmd := []string{"python", LauncherBin, "python", "-u", "/workspace/train.py"}
 	if !equalSlice(c.Command, wantCmd) {
 		t.Fatalf("command = %v, want %v", c.Command, wantCmd)
 	}
@@ -183,9 +184,28 @@ func TestMutateHappyPath(t *testing.T) {
 	if v, _ := envValue(c, "FLUIDCR_CTRL_PORT"); v != DefaultCtrlPort {
 		t.Fatalf("FLUIDCR_CTRL_PORT = %q", v)
 	}
+	if v, _ := envValue(c, "FLUIDCR_REGISTRY_DIR"); v != RegistryDir {
+		t.Fatalf("FLUIDCR_REGISTRY_DIR = %q, want %q", v, RegistryDir)
+	}
+	// PATH must expose the FluidCR console scripts.
+	if v, _ := envValue(c, "PATH"); !strings.HasPrefix(v, PayloadBinDir+":") {
+		t.Fatalf("PATH = %q, want prefix %q", v, PayloadBinDir+":")
+	}
 	// Idempotency marker.
 	if pod.Annotations[AnnInjected] != "true" {
 		t.Fatal("injected marker not set")
+	}
+}
+
+func TestMutatePrependsExistingPath(t *testing.T) {
+	pod := podWith(nil, corev1.Container{
+		Name:    "c",
+		Command: []string{"python", "x.py"},
+		Env:     []corev1.EnvVar{{Name: "PATH", Value: "/opt/conda/bin:/usr/bin"}},
+	})
+	Mutate(pod, true, "img")
+	if v, _ := envValue(pod.Spec.Containers[0], "PATH"); v != PayloadBinDir+":/opt/conda/bin:/usr/bin" {
+		t.Fatalf("PATH = %q, want user PATH preserved with bin prepended", v)
 	}
 }
 

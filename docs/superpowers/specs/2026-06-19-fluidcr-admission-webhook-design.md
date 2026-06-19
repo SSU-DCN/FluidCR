@@ -137,16 +137,31 @@ core logic (`buildPatches`) easily unit-testable.
 
 ### 6.1 FluidCR payload image (`Dockerfile.payload`)
 
-A minimal image whose sole job is to carry the FluidCR Python sources so the
-init container can copy them out. It contains, under `/opt/fluidcr`:
+A minimal image whose sole job is to carry the **installed** FluidCR package so
+the init container can copy it out. It is built **multi-stage**:
 
-- `launcher.py`
-- `sitecustomize.py`
-- `fluidcr/` (the full package)
+- **Build stage** (`python:<ver>-slim`): `pip install --target=/opt/fluidcr .`,
+  rewrite the generated console-script shebangs to `#!/usr/bin/env python`, and
+  `python -m compileall` the sources. This yields, under `/opt/fluidcr`:
+  - `fluidcr/` (the full package, with precompiled `__pycache__/*.pyc`)
+  - `sitecustomize.py`
+  - `bin/fluidcr-launcher`, `bin/fluidcr-ctrl` (console scripts)
+- **Runtime stage** (`busybox`): copies `/opt/fluidcr` out of the build stage.
+  The init container only needs `sh` + `cp`, so the shipped image stays ~5 MB.
 
-It does **not** contain PyTorch — torch lives in the user's training image. The
-image only needs a shell + `cp` (e.g. `busybox` or a tiny base), so it is a few
-MB. Tagged `fluidcr-payload:<version>` matching the `fluidcr` package version.
+It does **not** contain PyTorch — torch lives in the user's training image.
+Tagged `fluidcr-payload:<version>` matching the `fluidcr` package version.
+
+Two reasons this matters (both reported in practice):
+
+1. **Console scripts.** The main container can run `fluidcr-launcher` /
+   `fluidcr-ctrl` directly (the webhook puts `/opt/fluidcr/bin` on `PATH`).
+2. **The package launcher, not the legacy script.** The repo's top-level
+   `launcher.py` is a legacy supervisor with no worker registry and no control
+   API. The console script invokes `fluidcr.launcher`, which registers each
+   worker PID (so `fluidcr-ctrl checkpoint --all` can find it) and starts the
+   in-container REST control API. The webhook therefore wraps with
+   `fluidcr-launcher`, never `python /opt/fluidcr/launcher.py`.
 
 The init container runs:
 
@@ -154,7 +169,7 @@ The init container runs:
 cp -a /opt/fluidcr/. /fluidcr/
 ```
 
-copying the sources onto the shared emptyDir that the main container mounts at
+copying the install onto the shared emptyDir that the main container mounts at
 `/opt/fluidcr`.
 
 > Rationale (vs. `pip install` at runtime): hermetic, version-pinned, fast,
@@ -261,13 +276,20 @@ Given a resolved original argv `O = [o0, o1, ...]` and the target container inde
    - volumeMount: `{name: fluidcr-payload, mountPath: /fluidcr}` (read-write).
    - appended to `/spec/initContainers` (created if absent).
 3. **Entrypoint rewrite** on the target container
-   - `command = ["python", "/opt/fluidcr/launcher.py"] + O`
+   - `command = ["python", "/opt/fluidcr/bin/fluidcr-launcher"] + O`
+     (the package launcher console script, run via `python` so it does not
+     depend on the copied file's exec bit/shebang).
    - `args = []` (cleared — everything now lives in `command`).
 4. **Environment variables** on the target container (each added only if not
    already set by the user)
    - `PYTHONPATH=/opt/fluidcr` (prepended if PYTHONPATH already present)
+   - `PATH=/opt/fluidcr/bin:<…>` (prepended to a user-set PATH, else a sensible
+     default covering conda/Debian images) so `fluidcr-launcher`/`fluidcr-ctrl`
+     are runnable interactively.
    - `FLUIDCR_CHECKPOINT_DIR=/checkpoint`
    - `FLUIDCR_CTRL_PORT=8298`
+   - `FLUIDCR_REGISTRY_DIR=/tmp/fluidcr-workers` (pod-local worker registry, kept
+     off the possibly-shared checkpoint volume so entries never collide).
 5. **Checkpoint volume** (only if the target container has nothing mounted at
    `/checkpoint`)
    - if annotation `fluidcr.dcnlab.com/checkpoint-claim` set → volume
@@ -277,12 +299,14 @@ Given a resolved original argv `O = [o0, o1, ...]` and the target container inde
 6. **Idempotency marker**
    - set annotation `fluidcr.dcnlab.com/injected: "true"`.
 
-> **Why `command` wrapping works for the worker:** the launcher
-> (`launcher.py:_build_env`) prepends its own directory (`/opt/fluidcr`) to
-> `PYTHONPATH` for the child it spawns, so Python's `sitecustomize` mechanism
-> auto-loads `fluidcr` into the worker. Setting `PYTHONPATH=/opt/fluidcr` on the
-> container as well is belt-and-suspenders and satisfies the diagram's "Inject
-> ENV vars" / "Load FluidCR Lib" steps.
+> **Why `command` wrapping works for the worker:** the package launcher
+> (`fluidcr/launcher.py:_build_env`) prepends `/opt/fluidcr/fluidcr` to
+> `PYTHONPATH` for the child it spawns; combined with the container-level
+> `PYTHONPATH=/opt/fluidcr`, Python's `sitecustomize` mechanism auto-loads
+> `fluidcr` into the worker. The launcher also calls `register_worker_pid()` and
+> `ensure_api_server_started()`, which is what makes `fluidcr-ctrl checkpoint
+> --all` and the REST control API work — the legacy top-level `launcher.py` does
+> neither, which is why wrapping with it left the worker registry empty.
 
 ### 7.5 Worked example
 
@@ -319,11 +343,13 @@ spec:
   containers:
   - name: trainer
     image: registry/deepspeed:v072_torch112_cu117
-    command: ["python", "/opt/fluidcr/launcher.py", "python", "-u", "/workspace/train.py"]
+    command: ["python", "/opt/fluidcr/bin/fluidcr-launcher", "python", "-u", "/workspace/train.py"]
     env:
     - { name: PYTHONPATH, value: /opt/fluidcr }
+    - { name: PATH, value: "/opt/fluidcr/bin:/opt/conda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" }
     - { name: FLUIDCR_CHECKPOINT_DIR, value: /checkpoint }
     - { name: FLUIDCR_CTRL_PORT, value: "8298" }
+    - { name: FLUIDCR_REGISTRY_DIR, value: /tmp/fluidcr-workers }
     volumeMounts:
     - { name: workspace, mountPath: /workspace }
     - { name: fluidcr-payload, mountPath: /opt/fluidcr, readOnly: true }

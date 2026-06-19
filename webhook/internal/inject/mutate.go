@@ -128,15 +128,39 @@ func addInitContainer(pod *corev1.Pod, payloadImage string) {
 
 func rewriteEntrypoint(pod *corev1.Pod, idx int, argv []string) {
 	c := &pod.Spec.Containers[idx]
-	c.Command = append([]string{"python", LauncherPath}, argv...)
+	// Wrap with the package launcher console script (not the legacy
+	// launcher.py): it registers the worker PID and starts the control API.
+	c.Command = append([]string{"python", LauncherBin}, argv...)
 	c.Args = nil
 }
 
 func injectEnv(pod *corev1.Pod, idx int) {
 	c := &pod.Spec.Containers[idx]
 	prependPythonPath(c)
+	prependPath(c)
 	setEnvIfAbsent(c, "FLUIDCR_CHECKPOINT_DIR", CheckpointMountPath)
 	setEnvIfAbsent(c, "FLUIDCR_CTRL_PORT", DefaultCtrlPort)
+	setEnvIfAbsent(c, "FLUIDCR_REGISTRY_DIR", RegistryDir)
+}
+
+// prependPath puts the FluidCR console-script dir at the front of PATH so the
+// main container can run `fluidcr-launcher` / `fluidcr-ctrl` directly. A
+// user-declared PATH is preserved (we prepend to it); otherwise we synthesise a
+// sensible default.
+func prependPath(c *corev1.Container) {
+	for i := range c.Env {
+		if c.Env[i].Name != "PATH" {
+			continue
+		}
+		switch {
+		case c.Env[i].Value == "":
+			c.Env[i].Value = PayloadBinDir + ":" + DefaultPathSuffix
+		case !strings.HasPrefix(c.Env[i].Value, PayloadBinDir):
+			c.Env[i].Value = PayloadBinDir + ":" + c.Env[i].Value
+		}
+		return
+	}
+	c.Env = append(c.Env, corev1.EnvVar{Name: "PATH", Value: PayloadBinDir + ":" + DefaultPathSuffix})
 }
 
 func setEnvIfAbsent(c *corev1.Container, name, value string) {

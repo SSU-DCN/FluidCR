@@ -1,0 +1,45 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fluidcr-webhook
+  namespace: fluidcr-system
+  labels:
+    app: fluidcr-webhook
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: fluidcr-webhook
+  template:
+    metadata:
+      labels:
+        app: fluidcr-webhook
+    spec:
+      serviceAccountName: fluidcr-webhook
+      containers:
+      - name: webhook
+        image: docker.io/lehuannhatrang/fluidcr-webhook:latest
+        args:
+        - --payload-image=docker.io/lehuannhatrang/fluidcr-payload:latest
+        - --port=9443
+        - --cert-dir=/tmp/k8s-webhook-server/serving-certs
+        ports:
+        - { name: webhook, containerPort: 9443 }
+        - { name: health, containerPort: 8081 }
+        livenessProbe:
+          httpGet: { path: /healthz, port: health }
+          initialDelaySeconds: 10
+        readinessProbe:
+          httpGet: { path: /readyz, port: health }
+          initialDelaySeconds: 5
+        resources:
+          requests: { cpu: 50m, memory: 64Mi }
+          limits: { cpu: 200m, memory: 128Mi }
+        volumeMounts:
+        - name: certs
+          mountPath: /tmp/k8s-webhook-server/serving-certs
+          readOnly: true
+      volumes:
+      - name: certs
+        secret:
+          secretName: fluidcr-webhook-tls

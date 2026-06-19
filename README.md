@@ -185,6 +185,19 @@ inside the container (default `0.0.0.0:8298`, configurable via
    pointing CRI-O at the CRIU checkpoint tarball and re-using the same
    `fluidcr-scripts` and `train-script` ConfigMaps (see `examples/dra/restore-pod.yaml`).
 
+### Kubernetes integration: admission webhook
+
+Instead of manually rewriting pod commands and installing the wheel, deploy the
+FluidCR mutating admission webhook. It transparently injects FluidCR into
+opted-in pods (shared volume + init container + entrypoint rewrite + env vars).
+
+- Webhook source: `webhook/` (Go, controller-runtime).
+- Images: `Dockerfile.payload`, `Dockerfile.webhook`.
+- Deploy: `deploy/webhook/` (see its README).
+- Demo: `examples/webhook/` (a plain PyTorch pod made migratable via one annotation).
+
+Design: `docs/superpowers/specs/2026-06-19-fluidcr-admission-webhook-design.md`.
+
 ### High-level architecture
 
 FluidCR is split into two main pieces:

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build and upload HeGM to TestPyPI.
+# Build and upload FluidCR to TestPyPI.
 #
 # Prerequisites:
 #   - python -m pip install --upgrade pip build twine
@@ -21,15 +21,15 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-echo "[HeGM] Cleaning previous dist/ artefacts..."
+echo "[FluidCR] Cleaning previous dist/ artefacts..."
 rm -rf dist/ build/
 
-echo "[HeGM] Building sdist + wheel..."
+echo "[FluidCR] Building sdist + wheel..."
 python -m build
 
-echo "[HeGM] Uploading to TestPyPI..."
+echo "[FluidCR] Uploading to TestPyPI..."
 python -m twine upload --repository testpypi dist/*
 
-echo "[HeGM] Done. You can install from TestPyPI with:"
-echo "  python -m pip install --index-url https://test.pypi.org/simple/ --extra-index-url https://pypi.org/simple hegm"
+echo "[FluidCR] Done. You can install from TestPyPI with:"
+echo "  python -m pip install --index-url https://test.pypi.org/simple/ --extra-index-url https://pypi.org/simple fluidcr"
 

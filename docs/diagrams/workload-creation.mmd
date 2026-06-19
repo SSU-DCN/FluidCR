@@ -1,12 +1,12 @@
 sequenceDiagram
     autonumber
     participant Orchestrator as DL Platform Orchestrator Layer
-    participant Webhook as HeGM Admission Webhook
+    participant Webhook as FluidCR Admission Webhook
     participant Workload as Workload
 
     Orchestrator->>Webhook: 1. Create Pod / Task
     Note over Webhook: Mutating & Validating Phase
-    Webhook->>Webhook: 2. Inject HeGM Library & Environment Variables
+    Webhook->>Webhook: 2. Inject FluidCR Library & Environment Variables
     Webhook-->>Orchestrator: 3. Return Modified Pod Specification
     Orchestrator->>Workload: 4. Spawn & Start Workload Process
     activate Workload

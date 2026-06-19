@@ -1,4 +1,4 @@
-# Ray Distributed Training — Original (No HeGM)
+# Ray Distributed Training — Original (No FluidCR)
 
 Baseline example: GPT-2 trained across **2 GPU workers** using
 [Ray Train's TorchTrainer](https://docs.ray.io/en/latest/train/getting-started-pytorch.html).
@@ -37,7 +37,7 @@ RayJob
 ## Prerequisites
 
 - KubeRay operator installed in the cluster
-- Namespace `hegm-demo` exists (`kubectl create namespace hegm-demo`)
+- Namespace `fluidcr-demo` exists (`kubectl create namespace fluidcr-demo`)
 - Image `192.168.40.246:30080/gpu-images/deepspeed:v072_torch112_cu117`
   reachable from the cluster
 
@@ -53,7 +53,7 @@ RayJob
 
 ```bash
 # 1. Create the namespace (skip if already exists)
-kubectl create namespace hegm-demo
+kubectl create namespace fluidcr-demo
 
 # 2. Create the GPU ResourceClaimTemplate for worker pods
 #    (one template, K8s creates a unique ResourceClaim per pod automatically)
@@ -66,11 +66,11 @@ kubectl apply -f examples/ray/original/training-script.yaml
 kubectl apply -f examples/ray/original/rayjob.yaml
 
 # 5. Watch progress
-kubectl get rayjob ray-ddp-original -n hegm-demo -w
-kubectl get pods -n hegm-demo -w
+kubectl get rayjob ray-ddp-original -n fluidcr-demo -w
+kubectl get pods -n fluidcr-demo -w
 
 # 6. Stream logs from the head pod
-kubectl logs -n hegm-demo -l ray.io/node-type=head -f
+kubectl logs -n fluidcr-demo -l ray.io/node-type=head -f
 ```
 
 ### Cleanup stale ResourceClaims (if re-deploying)
@@ -79,19 +79,19 @@ If a previous run left stale ResourceClaims, worker pods will fail with
 `already exists` from HAMi's webhook. Delete them before re-applying:
 
 ```bash
-kubectl delete resourceclaim -n hegm-demo -l resource.k8s.io/claim-template-name=ray-worker-gpu-template
+kubectl delete resourceclaim -n fluidcr-demo -l resource.k8s.io/claim-template-name=ray-worker-gpu-template
 ```
 
 ---
 
-## Limitation vs HeGM version
+## Limitation vs FluidCR version
 
-| | Original (this example) | With HeGM (`examples/ray/with-hegm/`) |
+| | Original (this example) | With FluidCR (`examples/ray/with-fluidcr/`) |
 |---|---|---|
 | Worker crash / preemption | Restart from step 0 | Resume from last checkpoint |
 | Live migration | Not supported | Supported via CRIU |
 | Code changes to `train_ddp.py` | — | **None** (zero code change) |
-| Manifest change | — | `hegm-launcher` added to worker command |
+| Manifest change | — | `fluidcr-launcher` added to worker command |
 
 ---
 

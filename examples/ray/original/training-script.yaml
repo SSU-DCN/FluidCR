@@ -2,7 +2,7 @@ apiVersion: v1
 kind: ConfigMap
 metadata:
   name: ray-train-script
-  namespace: hegm-demo
+  namespace: fluidcr-demo
 data:
   train_ddp.py: |
     import sys

@@ -1,0 +1,15 @@
+# Shared checkpoint storage on NFS.
+# All ranks mount this at /checkpoint and write to /checkpoint/rank<N>/...
+# so each rank has its own subdirectory but they share the volume.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: fluidcr-checkpoint-shared
+  namespace: fluidcr-demo
+spec:
+  storageClassName: nfs-csi
+  accessModes:
+    - ReadWriteMany   # required: all rank pods mount the same volume
+  resources:
+    requests:
+      storage: 20Gi

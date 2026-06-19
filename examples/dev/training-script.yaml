@@ -2,7 +2,7 @@ apiVersion: v1
 kind: ConfigMap
 metadata:
   name: train-script
-  namespace: hegm-demo-dev
+  namespace: fluidcr-demo-dev
 data:
   train.py: |
     import torch
@@ -57,7 +57,7 @@ data:
 
     print(f"Starting training: {num_epochs} epochs, {len(dataloader)} steps/epoch")
 
-    # --- 4. Training Loop (epoch + step resume transparent via HeGM) ---
+    # --- 4. Training Loop (epoch + step resume transparent via FluidCR) ---
     model.train()
 
     for epoch in range(num_epochs):

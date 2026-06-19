@@ -1,8 +1,8 @@
-# Distributed Training Support in HeGM
+# Distributed Training Support in FluidCR
 
 > **Status:** Draft design. Not yet implemented.
-> **Audience:** HeGM maintainers, contributors planning the multi-GPU work.
-> **Companion doc:** [HeGM_Architecture.md](HeGM_Architecture.md) (single-worker baseline).
+> **Audience:** FluidCR maintainers, contributors planning the multi-GPU work.
+> **Companion doc:** [FluidCR_Architecture.md](FluidCR_Architecture.md) (single-worker baseline).
 
 ---
 
@@ -17,10 +17,10 @@
   2. **Partial migration** — `1..K` ranks are snapshotted; surviving ranks
      stay in place with their CUDA context intact (e.g. single-node failure,
      hot-swap one slot V100 → A100, scheduler defragmentation).
-- Preserve HeGM's **zero-code-change** contract: `train.py` should remain a
+- Preserve FluidCR's **zero-code-change** contract: `train.py` should remain a
   plain DDP script. The launcher and runtime hooks absorb the new logic.
-- Coordinate the snapshot through the existing `hegm-ctrl` REST API
-  ([hegm/ctrl.py](../hegm/ctrl.py)), extended for multi-rank fan-out.
+- Coordinate the snapshot through the existing `fluidcr-ctrl` REST API
+  ([fluidcr/ctrl.py](../fluidcr/ctrl.py)), extended for multi-rank fan-out.
 
 ### Non-Goals (v1)
 
@@ -282,7 +282,7 @@ rank actually needs to move.
 
 ```
                 +-------------------------------+
-                |       HeGM Coordinator         |
+                |       FluidCR Coordinator         |
                 |  - K8s operator OR Ray task    |
                 |  - Maintains rank topology     |
                 |  - Selects target vs survivor  |
@@ -295,7 +295,7 @@ rank actually needs to move.
         v                       v                v          v
 +----------------+    +----------------+    +----------------+
 | Worker pod 0   |    | Worker pod K   |    | Worker pod N-1 |
-| hegm-launcher  |    | hegm-launcher  |    | hegm-launcher  |
+| fluidcr-launcher  |    | fluidcr-launcher  |    | fluidcr-launcher  |
 |   \-> worker   |    |   \-> worker   |    |   \-> worker   |
 | ctrl :8298     |    | ctrl :8298     |    | ctrl :8298     |
 +--------+-------+    +--------+-------+    +--------+-------+
@@ -353,7 +353,7 @@ This rules out treating training workers as ordinary Ray actors.
 - **C — Ray as job runtime + rendezvous KV (recommended for v1).**
   Workers are *not* Ray actors. They are containers scheduled by Ray's
   job runtime (or directly by K8s under a `RayJob`-shaped CR) that
-  internally just run `hegm-launcher python train.py`. They discover
+  internally just run `fluidcr-launcher python train.py`. They discover
   each other via a c10d `TCPStore` whose address is stored in Ray's
   internal KV (`ray.experimental.internal_kv`) or in a detached "registry"
   actor. Migration updates one KV entry and is otherwise invisible to
@@ -369,18 +369,18 @@ This rules out treating training workers as ordinary Ray actors.
 
 - **A — Ray Train with a custom Trainer.** Fork or subclass Ray Train's
   `TorchTrainer` so it treats `exit(99)` as a controlled migration
-  rather than a worker failure, and so it accepts a HeGM-restored
+  rather than a worker failure, and so it accepts a FluidCR-restored
   process as the replacement for rank K. The most user-friendly but the
-  most invasive — it tightly couples HeGM to a specific Ray Train
+  most invasive — it tightly couples FluidCR to a specific Ray Train
   version. Not in v1.
 
 Strategy C means **Ray does not need to "know" that a worker was
 migrated**. From Ray's perspective:
 
 - Before migration: a registry KV says `rank_3 -> 10.0.1.5:29500`.
-- HeGM does its work entirely outside Ray. CRI-O moves the pod, the new
+- FluidCR does its work entirely outside Ray. CRI-O moves the pod, the new
   pod comes up with IP `10.0.2.7`.
-- After migration: HeGM coordinator overwrites the KV with
+- After migration: FluidCR coordinator overwrites the KV with
   `rank_3 -> 10.0.2.7:29500`.
 - The next `init_process_group()` call (from any rank) reads the updated
   KV and rendezvouses at the new endpoint.
@@ -391,13 +391,13 @@ The runtime hooks inside the worker container are identical to Path A.
 
 | Concern                | Existing file                                 | Change needed |
 | ---------------------- | --------------------------------------------- | ------------- |
-| Worker hook (SIGUSR1)  | [hegm/__init__.py](../hegm/__init__.py) `_sigusr1_handler` | Add NCCL drain + destroy before save |
-| Worker hook (SIGUSR2)  | [hegm/__init__.py](../hegm/__init__.py) (new) | New handler for survivor pause path |
-| Re-entry on resume     | [hegm/backends/pytorch.py](../hegm/backends/pytorch.py) | Insert pause check in patched `optimizer.step()` |
+| Worker hook (SIGUSR1)  | [fluidcr/__init__.py](../fluidcr/__init__.py) `_sigusr1_handler` | Add NCCL drain + destroy before save |
+| Worker hook (SIGUSR2)  | [fluidcr/__init__.py](../fluidcr/__init__.py) (new) | New handler for survivor pause path |
+| Re-entry on resume     | [fluidcr/backends/pytorch.py](../fluidcr/backends/pytorch.py) | Insert pause check in patched `optimizer.step()` |
 | Checkpoint path        | [launcher.py:77](../launcher.py)              | Add `<RANK>` segment, support shared volume |
-| Worker registry        | [hegm/ctrl.py:60](../hegm/ctrl.py)            | Record `(rank, world_size)` alongside PID |
-| REST control           | [hegm/ctrl.py:369](../hegm/ctrl.py)           | Add `target_ranks` / `survivor_ranks` payload |
-| External fan-out       | (new) `hegm/coordinator.py`                   | Talk to N pods in parallel |
+| Worker registry        | [fluidcr/ctrl.py:60](../fluidcr/ctrl.py)            | Record `(rank, world_size)` alongside PID |
+| REST control           | [fluidcr/ctrl.py:369](../fluidcr/ctrl.py)           | Add `target_ranks` / `survivor_ranks` payload |
+| External fan-out       | (new) `fluidcr/coordinator.py`                   | Talk to N pods in parallel |
 
 ---
 
@@ -471,7 +471,7 @@ Extend `POST /checkpoint` on the in-container ctrl server:
 {
   "target_ranks":   [3],
   "survivor_ranks": [0, 1, 2, 4, 5, 6, 7],
-  "new_rendezvous": "tcp://rendezvous.hegm.svc.cluster.local:29500"
+  "new_rendezvous": "tcp://rendezvous.fluidcr.svc.cluster.local:29500"
 }
 ```
 
@@ -504,8 +504,8 @@ arbitrary bytecode boundaries; rebuilding NCCL inside a handler will
 deadlock). The handler should only flip a flag; the actual barrier and
 re-init must happen at a quiescent point in the training loop.
 
-The cleanest "zero code change" hook is `optimizer.step()`, which HeGM
-already monkey-patches in [hegm/backends/pytorch.py](../hegm/backends/pytorch.py).
+The cleanest "zero code change" hook is `optimizer.step()`, which FluidCR
+already monkey-patches in [fluidcr/backends/pytorch.py](../fluidcr/backends/pytorch.py).
 The patched `step()` calls a small helper:
 
 ```python
@@ -530,8 +530,8 @@ def _check_partial_migration_pause():
 ```
 
 For users who do *not* want the implicit DDP unwrap/rewrap (e.g. they wrap
-DDP in something custom), HeGM exposes an explicit
-`hegm.distributed.pause_point()` they can call manually. The zero-code path
+DDP in something custom), FluidCR exposes an explicit
+`fluidcr.distributed.pause_point()` they can call manually. The zero-code path
 covers the common DDP pattern; the manual path covers everything else.
 
 ---
@@ -554,13 +554,13 @@ migration on top.
 
 ### Phase 1 — Full-job coordinated checkpoint (1 week)
 
-- In [hegm/__init__.py](../hegm/__init__.py) `_sigusr1_handler`, *before*
+- In [fluidcr/__init__.py](../fluidcr/__init__.py) `_sigusr1_handler`, *before*
   `save_checkpoint`:
   - If `torch.distributed.is_initialized()`: `dist.barrier()` then
     `dist.destroy_process_group()`.
   - Wrap in try/except: on NCCL error, fall back to `pg._abort()` with a
     short timeout, then continue saving (best-effort).
-- Add an env-driven `HEGM_DISTRIBUTED=1` opt-in so single-GPU jobs remain
+- Add an env-driven `FLUIDCR_DISTRIBUTED=1` opt-in so single-GPU jobs remain
   unaffected.
 - Tests: 2 ranks × 1 node, kill+restore loop, verify loss curve continuity.
 
@@ -569,7 +569,7 @@ migration on top.
 - Change [launcher.py:77](../launcher.py) path scheme:
   - From `/checkpoint/<PID>/latest.pt`
   - To   `/checkpoint/<JOB_ID>/<RANK>/latest.pt`
-- `RANK` and `JOB_ID` come from env (`RANK`, `HEGM_JOB_ID`). `JOB_ID`
+- `RANK` and `JOB_ID` come from env (`RANK`, `FLUIDCR_JOB_ID`). `JOB_ID`
   defaults to the K8s Pod's owner UID if not set.
 - Write a single `/checkpoint/<JOB_ID>/metadata.json` with
   `{global_step, epoch, world_size, rank_set}` so the coordinator can
@@ -577,7 +577,7 @@ migration on top.
 
 ### Phase 3 — REST fan-out coordinator (4–5 days)
 
-- New `hegm/coordinator.py` (CLI: `hegm-coordinator`).
+- New `fluidcr/coordinator.py` (CLI: `fluidcr-coordinator`).
   - Discovers worker pods (via K8s API label selector or Ray GCS).
   - Sends `POST /checkpoint` to all in parallel, collects results.
   - Waits for all `lock` files to appear.
@@ -600,16 +600,16 @@ migration on top.
 - Loss curve must be continuous within numerical noise across the
   migration boundary.
 
-**Milestone**: HeGM supports full-job migration for DDP and Ray Train.
+**Milestone**: FluidCR supports full-job migration for DDP and Ray Train.
 
 ### Phase 6 — Survivor pause path (1 week)
 
-- Add `_sigusr2_handler` in [hegm/__init__.py](../hegm/__init__.py): sets a
+- Add `_sigusr2_handler` in [fluidcr/__init__.py](../fluidcr/__init__.py): sets a
   `_pause_flag` event and writes `pause-lock` (parallel to the existing
   `checkpoint/lock`). Does **not** save, does **not** exit.
 - Add `_check_partial_migration_pause()` to the patched `optimizer.step()`
-  in [hegm/backends/pytorch.py](../hegm/backends/pytorch.py) (see §6.4).
-- Expose `hegm.distributed.pause_point()` for explicit users.
+  in [fluidcr/backends/pytorch.py](../fluidcr/backends/pytorch.py) (see §6.4).
+- Expose `fluidcr.distributed.pause_point()` for explicit users.
 
 ### Phase 7 — Coordinator routing for partial migration (3–4 days)
 
@@ -667,7 +667,7 @@ coordinator must guarantee is that the env / rendezvous service points at
 a fresh endpoint after migration:
 
 - **Ray**: handled by Ray. The actor's `init_method` is rebuilt from
-  Ray's actor registry by HeGM glue code before the worker starts.
+  Ray's actor registry by FluidCR glue code before the worker starts.
 - **DDP/K8s**: `MASTER_ADDR` and `MASTER_PORT` point at a stable K8s
   Service in front of a c10d TCPStore. The Service endpoint is stable
   across migrations; only the TCPStore's internal state is reset.
@@ -724,13 +724,13 @@ projects and that we expect to bite us.
 
 8. **Ray actor `max_restarts`**: Ray will try to restart any actor it
    considers dead. The target rank's exit(99) looks dead to Ray. Set
-   `max_restarts=0` on the training actor; HeGM owns lifecycle, not Ray.
+   `max_restarts=0` on the training actor; FluidCR owns lifecycle, not Ray.
 
 9. **DistributedSampler seed**: the per-epoch shuffle is keyed off
    `sampler.epoch`. On resume, every rank must re-run `set_epoch()` with
    the saved epoch so each rank gets the same shuffled slice it would have
-   gotten without migration. HeGM's `_steps_per_epoch` tracking
-   ([hegm/backends/pytorch.py:36](../hegm/backends/pytorch.py)) already
+   gotten without migration. FluidCR's `_steps_per_epoch` tracking
+   ([fluidcr/backends/pytorch.py:36](../fluidcr/backends/pytorch.py)) already
    handles step-in-epoch; epoch number is in `metadata.json`.
 
 10. **InfiniBand / RDMA**: NCCL can pin RDMA buffers that survive a
@@ -751,14 +751,14 @@ projects and that we expect to bite us.
    Per-job is simpler operationally; per-cluster has lower steady-state
    resource cost.
 
-2. Should `hegm-coordinator` be a K8s operator (CRD-driven) from day one,
+2. Should `fluidcr-coordinator` be a K8s operator (CRD-driven) from day one,
    or start as a CLI script and graduate later? Recommendation: start as
    CLI, promote to operator after Phase 5.
 
 3. Where does the migration policy live? "Rank `K` should migrate" is an
    input to the coordinator today, but eventually a scheduler/operator
    has to *decide* this from node-drain events, GPU health metrics, or
-   external pressure signals. v1 keeps policy out of HeGM and accepts it
+   external pressure signals. v1 keeps policy out of FluidCR and accepts it
    as a coordinator input.
 
 4. What is the right behavior when a partial migration target fails to
@@ -774,12 +774,12 @@ projects and that we expect to bite us.
 A snapshot of the files expected to change, for planning purposes:
 
 - `launcher.py` — checkpoint path scheme, register `(rank, world_size)`.
-- `hegm/__init__.py` — NCCL drain in SIGUSR1 handler; new SIGUSR2 handler.
-- `hegm/backends/pytorch.py` — pause-check in patched `optimizer.step()`;
+- `fluidcr/__init__.py` — NCCL drain in SIGUSR1 handler; new SIGUSR2 handler.
+- `fluidcr/backends/pytorch.py` — pause-check in patched `optimizer.step()`;
   DDP unwrap/rewrap helper; epoch metadata I/O.
-- `hegm/ctrl.py` — REST payload extensions; rank-aware worker registry.
-- `hegm/coordinator.py` *(new)* — external fan-out, snapshot driver.
-- `hegm/distributed.py` *(new)* — explicit `pause_point()` API,
+- `fluidcr/ctrl.py` — REST payload extensions; rank-aware worker registry.
+- `fluidcr/coordinator.py` *(new)* — external fan-out, snapshot driver.
+- `fluidcr/distributed.py` *(new)* — explicit `pause_point()` API,
   rendezvous helpers.
 - `examples/dra/` — new manifests for `PyTorchJob` and `RayJob`,
   rendezvous Service, coordinator RBAC.

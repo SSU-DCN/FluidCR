@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-launcher.py -- HeGM Launcher
+launcher.py -- FluidCR Launcher
 ============================
 Heterogeneous GPU Migration Framework
 
 A lightweight, CPU-only supervisor that spawns the user's training script
-(the *Worker*) as a subprocess with the HeGM ``sitecustomize.py`` payload
+(the *Worker*) as a subprocess with the FluidCR ``sitecustomize.py`` payload
 injected via ``PYTHONPATH``.
 
 Lifecycle
@@ -42,16 +42,16 @@ The external controller can discover all ready instances by globbing
 
 Environment
 -----------
-    HEGM_EXIT_CODE       -- exit code for "snapshot done" (default ``99``).
-    HEGM_CHECKPOINT_DIR  -- base directory for per-instance checkpoints
+    FLUIDCR_EXIT_CODE       -- exit code for "snapshot done" (default ``99``).
+    FLUIDCR_CHECKPOINT_DIR  -- base directory for per-instance checkpoints
                             (default ``/checkpoint``).
-    HEGM_CHECKPOINT_PATH -- explicit checkpoint file path.  When set, PID-
+    FLUIDCR_CHECKPOINT_PATH -- explicit checkpoint file path.  When set, PID-
                             based isolation is disabled (single-instance mode).
-    HEGM_POLL_INTERVAL   -- seconds between lock-file polls (default ``1``).
+    FLUIDCR_POLL_INTERVAL   -- seconds between lock-file polls (default ``1``).
 
 Architecture Reference
 ----------------------
-See ``docs/HeGM_Architecture.md`` -- The Launcher.
+See ``docs/FluidCR_Architecture.md`` -- The Launcher.
 """
 
 import os
@@ -63,12 +63,12 @@ from typing import Dict, List, Optional
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
-SNAPSHOT_EXIT_CODE: int = int(os.environ.get("HEGM_EXIT_CODE", "99"))
-POLL_INTERVAL: float = float(os.environ.get("HEGM_POLL_INTERVAL", "1"))
+SNAPSHOT_EXIT_CODE: int = int(os.environ.get("FLUIDCR_EXIT_CODE", "99"))
+POLL_INTERVAL: float = float(os.environ.get("FLUIDCR_POLL_INTERVAL", "1"))
 
 # Per-instance checkpoint path (PID-isolated by default).
-_BASE_DIR: str = os.environ.get("HEGM_CHECKPOINT_DIR", "/checkpoint")
-_EXPLICIT_PATH: str = os.environ.get("HEGM_CHECKPOINT_PATH", "")
+_BASE_DIR: str = os.environ.get("FLUIDCR_CHECKPOINT_DIR", "/checkpoint")
+_EXPLICIT_PATH: str = os.environ.get("FLUIDCR_CHECKPOINT_PATH", "")
 
 if _EXPLICIT_PATH:
     # User set an explicit path -- single-instance mode, no PID isolation.
@@ -90,7 +90,7 @@ _PAYLOAD_DIR: str = os.path.dirname(os.path.abspath(__file__))
 def _build_env() -> Dict[str, str]:
     """Return a copy of the environment with ``PYTHONPATH`` prepended.
 
-    Also injects ``HEGM_CHECKPOINT_PATH`` so the Worker's
+    Also injects ``FLUIDCR_CHECKPOINT_PATH`` so the Worker's
     ``sitecustomize.py`` picks up the correct per-instance path.
     """
     env = os.environ.copy()
@@ -99,7 +99,7 @@ def _build_env() -> Dict[str, str]:
         env["PYTHONPATH"] = f"{_PAYLOAD_DIR}{os.pathsep}{existing}"
     else:
         env["PYTHONPATH"] = _PAYLOAD_DIR
-    env["HEGM_CHECKPOINT_PATH"] = CHECKPOINT_PATH
+    env["FLUIDCR_CHECKPOINT_PATH"] = CHECKPOINT_PATH
     return env
 
 
@@ -217,11 +217,11 @@ def _normalize_command(argv: List[str]) -> List[str]:
 
 
 def main_cli() -> int:
-    """CLI entrypoint so we can expose ``hegm-launcher`` via setuptools."""
+    """CLI entrypoint so we can expose ``fluidcr-launcher`` via setuptools."""
     if len(sys.argv) < 2:
         print(
-            "Usage: hegm-launcher <command> [args ...]\n"
-            "Example: hegm-launcher python train.py --epochs 100",
+            "Usage: fluidcr-launcher <command> [args ...]\n"
+            "Example: fluidcr-launcher python train.py --epochs 100",
             file=sys.stderr,
         )
         return 1

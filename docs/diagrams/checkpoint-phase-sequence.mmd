@@ -5,18 +5,18 @@ sequenceDiagram
         participant SrcAgent as Migration Agent
         participant Kubelet as Kubelet
         participant SrcCRIU as Container Runtime / CRIU
-        participant SrcHeGM as HeGM Library
+        participant SrcFluidCR as FluidCR Library
         participant SrcApp as AI/ML Application
     end
 
     %% PHASE 1: CHECKPOINTING
     rect rgb(240, 248, 255)
         Note over SrcAgent, SrcApp: Phase 1: Checkpointing & State Capture
-        SrcAgent->>SrcHeGM: Trigger App-level checkpoint (REST API)
-        SrcHeGM->>SrcApp: Intercept & command PyTorch save
+        SrcAgent->>SrcFluidCR: Trigger App-level checkpoint (REST API)
+        SrcFluidCR->>SrcApp: Intercept & command PyTorch save
         Note over SrcApp: Flush GPU & Save<br/>model state to RAM
-        SrcApp-->>SrcHeGM: State saved successfully
-        SrcHeGM-->>SrcAgent: App-level checkpoint ACK
+        SrcApp-->>SrcFluidCR: State saved successfully
+        SrcFluidCR-->>SrcAgent: App-level checkpoint ACK
         
         SrcAgent->>Kubelet: Trigger System-level checkpoint
         Kubelet->>SrcCRIU: Execute container dump

@@ -1,4 +1,11 @@
-<img src="docs/logos/fluidcr-logo.png" alt="logo" width="150" style="display: block;margin: 20 auto;"/>
+<p align="center">
+  <img src="docs/logos/fluidcr-logo.png" alt="logo" width="120" style="background: white; border-radius: 10px;"/>
+</p>
+
+![Endpoint Badge](https://img.shields.io/endpoint?url=!%5BStatic%20Badge%5D(https%3A%2F%2Fimg.shields.io%2Fbadge%2Fhttps%253A%252F%252Fimg.shields.io%252Fbadge%252Ftest)&label=PyPi&color=blue)
+
+[![PyPi](https://img.shields.io/badge/pypi-%23ececec.svg?style=for-the-badge&logo=pypi&logoColor=1f73b7)](https://pypi.org/project/fluidcr/)
+
 
 # FluidCR: Transparent AI/ML Workload Migration Across Heterogeneous GPU Environments
 

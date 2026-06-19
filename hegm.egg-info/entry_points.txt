@@ -1,3 +1,0 @@
-[console_scripts]
-hegm-ctrl = hegm.ctrl:main_cli
-hegm-launcher = hegm.launcher:main_cli

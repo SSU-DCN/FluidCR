@@ -1,7 +1,7 @@
 """
 Distributed GPT-2 training with Ray Train's TorchTrainer.
 
-No HeGM: no checkpoint, no fault tolerance, no live migration.
+No FluidCR: no checkpoint, no fault tolerance, no live migration.
 If a worker crashes or the job is preempted, training restarts from scratch.
 
 Structure

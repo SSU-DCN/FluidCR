@@ -2,7 +2,7 @@ apiVersion: ray.io/v1
 kind: RayJob
 metadata:
   name: ray-ddp-original
-  namespace: hegm-demo
+  namespace: fluidcr-demo
 spec:
   # Script that runs on the Ray head node.
   # TorchTrainer inside it distributes train_func() to all GPU workers.

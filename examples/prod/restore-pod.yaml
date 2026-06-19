@@ -1,11 +1,11 @@
 apiVersion: v1
 kind: Pod
 metadata:
-  name: hegm-restore-demo
-  namespace: hegm-demo
+  name: fluidcr-restore-demo
+  namespace: fluidcr-demo
   annotations:
-    checkpoint-restore.crio.io/trainer: "/var/lib/kubelet/checkpoints/checkpoint-hegm-train-pip_hegm-demo-trainer-2026-02-12T17:07:15+09:00.tar"
-    # checkpoint-restore.crio.io/trainer: "/var/lib/kubelet/checkpoints/checkpoint-hegm-train-demo_hegm-demo-trainer-2026-02-11T18:03:39+09:00.tar"
+    checkpoint-restore.crio.io/trainer: "/var/lib/kubelet/checkpoints/checkpoint-fluidcr-train-pip_fluidcr-demo-trainer-2026-02-12T17:07:15+09:00.tar"
+    # checkpoint-restore.crio.io/trainer: "/var/lib/kubelet/checkpoints/checkpoint-fluidcr-train-demo_fluidcr-demo-trainer-2026-02-11T18:03:39+09:00.tar"
 spec:
   runtimeClassName: nvidia-cdi
   restartPolicy: Never
@@ -21,10 +21,10 @@ spec:
       - |
         echo "--> Installing dependencies..."
         python -m pip install --upgrade pip;
-        pip install hegm transformers==4.18.0;
+        pip install fluidcr transformers==4.18.0;
 
-        echo "--> Starting HeGM Launcher (PyPI)..."
-        hegm-launcher python -u /workspace/train.py
+        echo "--> Starting FluidCR Launcher (PyPI)..."
+        fluidcr-launcher python -u /workspace/train.py
     resources:
       claims:
         - name: shared-ts-gpu

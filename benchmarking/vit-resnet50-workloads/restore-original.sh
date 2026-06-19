@@ -3,7 +3,7 @@
 # Press Enter when you see the training loop refresh to record the end time.
 set -e
 POD="vit-resnet-50-finetunning-restore-baseline"
-NS="hegm-benchmark"
+NS="fluidcr-benchmark"
 MANIFEST="$(dirname "$0")/restore/baseline.yaml"
 
 echo "Applying CRI-O restore pod..."

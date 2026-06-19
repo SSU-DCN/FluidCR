@@ -2,15 +2,15 @@ apiVersion: v1
 kind: Pod
 metadata:
   name: llm-gpt2-finetunning-original-restore
-  namespace: hegm-benchmark
+  namespace: fluidcr-benchmark
   annotations:
-    checkpoint-restore.crio.io/trainer: "/var/lib/kubelet/checkpoints/checkpoint-llm-gpt2-finetunning-original_hegm-benchmark-trainer-2026-03-03T18:52:09+09:00.tar"
+    checkpoint-restore.crio.io/trainer: "/var/lib/kubelet/checkpoints/checkpoint-llm-gpt2-finetunning-original_fluidcr-benchmark-trainer-2026-03-03T18:52:09+09:00.tar"
 spec:
   runtimeClassName: nvidia-cdi
   restartPolicy: Never
   resourceClaims:
     - name: shared-ts-gpu
-      resourceClaimName: hegm-benchmark-gpu-1
+      resourceClaimName: fluidcr-benchmark-gpu-1
   containers:
   - name: trainer
     image: docker.io/pytorch/pytorch:2.4.1-cuda12.1-cudnn9-runtime
@@ -31,7 +31,7 @@ spec:
         value: "1"
       - name: HF_HOME
         value: "/hf_cache"
-      - name: HEGM_DISABLE_EPOCH_RANGE_PATCH
+      - name: FLUIDCR_DISABLE_EPOCH_RANGE_PATCH
         value: "1"
     volumeMounts:
       - name: workspace
@@ -42,7 +42,7 @@ spec:
         mountPath: /hf_cache
       - name: output-dir
         mountPath: /output
-      - name: hegm-dist
+      - name: fluidcr-dist
         mountPath: /dist
   volumes:
     - name: workspace
@@ -55,7 +55,7 @@ spec:
       emptyDir: {}
     - name: output-dir
       emptyDir: {}
-    - name: hegm-dist
+    - name: fluidcr-dist
       hostPath:
-        path: /home/ubuntu/projects/HeGM/dist
+        path: /home/ubuntu/projects/FluidCR/dist
         type: Directory

@@ -2,7 +2,7 @@ apiVersion: v1
 kind: ConfigMap
 metadata:
   name: llm-gpt2-finetunning-script
-  namespace: hegm-benchmark
+  namespace: fluidcr-benchmark
 data:
   train.py: |
     import torch

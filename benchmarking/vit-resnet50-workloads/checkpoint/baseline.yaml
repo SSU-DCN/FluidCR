@@ -2,13 +2,13 @@ apiVersion: v1
 kind: Pod
 metadata:
   name: vit-resnet-50-finetunning-baseline
-  namespace: hegm-benchmark
+  namespace: fluidcr-benchmark
 spec:
   runtimeClassName: nvidia-cdi
   restartPolicy: Never
   resourceClaims:
     - name: shared-ts-gpu
-      resourceClaimName: hegm-benchmark-gpu-1
+      resourceClaimName: fluidcr-benchmark-gpu-1
   containers:
   - name: trainer
     image: docker.io/pytorch/pytorch:2.4.1-cuda12.1-cudnn9-runtime
@@ -28,7 +28,7 @@ spec:
         value: "1"
       - name: HF_HOME
         value: "/hf_cache"
-      - name: HEGM_DISABLE_EPOCH_RANGE_PATCH
+      - name: FLUIDCR_DISABLE_EPOCH_RANGE_PATCH
         value: "1"
     volumeMounts:
       - name: workspace
@@ -39,7 +39,7 @@ spec:
         mountPath: /hf_cache
       - name: output-dir
         mountPath: /output
-      - name: hegm-dist
+      - name: fluidcr-dist
         mountPath: /dist
   volumes:
     - name: workspace
@@ -52,7 +52,7 @@ spec:
       emptyDir: {}
     - name: output-dir
       emptyDir: {}
-    - name: hegm-dist
+    - name: fluidcr-dist
       hostPath:
-        path: /home/ubuntu/projects/HeGM/dist
+        path: /home/ubuntu/projects/FluidCR/dist
         type: Directory

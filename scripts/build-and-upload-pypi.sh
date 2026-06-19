@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build and upload HeGM to PyPI.
+# Build and upload FluidCR to PyPI.
 #
 # Prerequisites:
 #   - python -m pip install --upgrade pip build twine
@@ -21,15 +21,15 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-echo "[HeGM] Cleaning previous dist/ artefacts..."
+echo "[FluidCR] Cleaning previous dist/ artefacts..."
 rm -rf dist/ build/
 
-echo "[HeGM] Building sdist + wheel..."
+echo "[FluidCR] Building sdist + wheel..."
 python -m build
 
-echo "[HeGM] Uploading to PyPI..."
+echo "[FluidCR] Uploading to PyPI..."
 python -m twine upload dist/*
 
-echo "[HeGM] Done. You can install from PyPI with:"
-echo "  python -m pip install hegm"
+echo "[FluidCR] Done. You can install from PyPI with:"
+echo "  python -m pip install fluidcr"
 

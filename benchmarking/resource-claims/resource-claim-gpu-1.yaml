@@ -1,8 +1,8 @@
 apiVersion: resource.k8s.io/v1
 kind: ResourceClaim
 metadata:
-  name: hegm-benchmark-gpu-1
-  namespace: hegm-benchmark
+  name: fluidcr-benchmark-gpu-1
+  namespace: fluidcr-benchmark
 spec:
   devices:
     requests:

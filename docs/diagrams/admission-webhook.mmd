@@ -20,7 +20,7 @@ sequenceDiagram
     activate InitC
     InitC<<->>Volume: Mounts Shared Volume
     activate Volume
-    InitC<<->>Volume: Save HeGM Lib to Shared Volume
+    InitC<<->>Volume: Save FluidCR Lib to Shared Volume
     InitC-->>Kubelet: InitContainer Exits Successfully
     deactivate InitC
     deactivate Volume
@@ -29,7 +29,7 @@ sequenceDiagram
     activate MainC
     MainC<<->>Volume: Mounts Shared Volume
     activate Volume
-    MainC<<->>Volume: Load HeGM Lib
+    MainC<<->>Volume: Load FluidCR Lib
     
     Note over MainC,Volume: AI Framework Wrapper hooks <br/>into PyTorch/TensorFlow dynamically.
     MainC-->>MainC: ML/AI Workload Running

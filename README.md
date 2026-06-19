@@ -1,5 +1,5 @@
-<p align="center">
-  <img src="docs/logos/fluidcr-logo.png" alt="logo" width="120" style="background: white; border-radius: 10px;"/>
+<p align="center" style="width: fit-content; margin: 0 auto; background: white; border-radius: 12px;">
+  <img src="docs/logos/fluidcr-logo.png" alt="logo" width="120"/>
 </p>
 
 # FluidCR: Transparent AI/ML Workload Migration Across Heterogeneous GPU Environments

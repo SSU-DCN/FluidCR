@@ -2,7 +2,7 @@ apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
   name: hf-cache-llm-gpt2-finetunning
-  namespace: hegm-benchmark
+  namespace: fluidcr-benchmark
 spec:
   accessModes:
     - ReadWriteOnce

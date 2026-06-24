@@ -1,0 +1,20 @@
+# FluidCR payload image: carries the installed FluidCR package + console scripts
+# for the injected init container. Contains no PyTorch -- torch lives in the
+# user's training image. The injected init container only runs:
+#   cp -a /opt/fluidcr/. /fluidcr/
+#
+# Build stage installs FluidCR into a relocatable prefix at /opt/fluidcr,
+# rewrites the console-script shebangs to be portable, and precompiles the
+# Python sources to .pyc. The runtime stage is a tiny busybox image; the
+# precompiled payload is copied out of the build stage.
+ARG PYTHON_VERSION=3.11
+
+FROM python:${PYTHON_VERSION}-slim AS build
+COPY . /src
+RUN python -m pip install --no-cache-dir --target=/opt/fluidcr /src \
+ && sed -i '1s|^#!.*python.*|#!/usr/bin/env python|' /opt/fluidcr/bin/* \
+ && chmod +x /opt/fluidcr/bin/* \
+ && python -m compileall -q /opt/fluidcr/fluidcr /opt/fluidcr/sitecustomize.py
+
+FROM busybox:1.36
+COPY --from=build /opt/fluidcr /opt/fluidcr

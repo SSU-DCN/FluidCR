@@ -1,0 +1,63 @@
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: manager-role
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - nodes/checkpoint
+  verbs:
+  - create
+- apiGroups:
+  - ""
+  resources:
+  - pods
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - apps
+  resources:
+  - deployments
+  - statefulsets
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - batch
+  resources:
+  - jobs
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - fluidcr.dcnlab.com
+  resources:
+  - fluidcrmigrations
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - fluidcr.dcnlab.com
+  resources:
+  - fluidcrmigrations/finalizers
+  verbs:
+  - update
+- apiGroups:
+  - fluidcr.dcnlab.com
+  resources:
+  - fluidcrmigrations/status
+  verbs:
+  - get
+  - patch
+  - update

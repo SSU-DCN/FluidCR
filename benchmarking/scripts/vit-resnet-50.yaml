@@ -2,7 +2,7 @@ apiVersion: v1
 kind: ConfigMap
 metadata:
   name: vit-resnet-50-script
-  namespace: hegm-benchmark
+  namespace: fluidcr-benchmark
 data:
   train.py: |
     import torch

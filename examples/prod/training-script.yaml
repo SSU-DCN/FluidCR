@@ -2,7 +2,7 @@ apiVersion: v1
 kind: ConfigMap
 metadata:
   name: train-script
-  namespace: hegm-demo
+  namespace: fluidcr-demo
 data:
   train.py: |
     import torch

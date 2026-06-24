@@ -1,0 +1,27 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: fluidcr-demo-train
+  namespace: fluidcr-demo
+spec:
+  template:
+    metadata:
+      annotations:
+        fluidcr.dcnlab.com/inject: "true"
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: trainer
+        image: docker.io/pytorch/pytorch:2.4.1-cuda12.1-cudnn9-runtime
+        command: ["python", "-u", "/workspace/train.py"]
+        volumeMounts:
+        - name: workspace
+          mountPath: /workspace
+        resources:
+          limits:
+            nvidia.com/gpu: "1"
+            nvidia.com/gpumem: "1024"
+      volumes:
+      - name: workspace
+        configMap:
+          name: fluidcr-demo-train

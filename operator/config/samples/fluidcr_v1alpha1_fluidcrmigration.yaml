@@ -1,0 +1,17 @@
+apiVersion: fluidcr.dcnlab.com/v1alpha1
+kind: FluidCRMigration
+metadata:
+  labels:
+    app.kubernetes.io/name: operator
+    app.kubernetes.io/managed-by: kustomize
+  name: fluidcrmigration-sample
+  namespace: default
+spec:
+  workloadRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: my-training-job
+  # resume: true is the default; set to false to keep the workload paused after the CRIU checkpoint.
+  resume: true
+  # appCheckpointTimeoutSeconds: 300
+  # kubeletTimeoutSeconds: 300

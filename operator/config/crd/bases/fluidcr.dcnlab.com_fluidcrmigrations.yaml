@@ -96,19 +96,28 @@ spec:
                   checkpoint workflow to every Running, FluidCR-injected pod it owns.
                 properties:
                   apiVersion:
-                    description: APIVersion of the workload, e.g. "apps/v1" or "batch/v1".
+                    description: APIVersion of the workload, e.g. "apps/v1", "batch/v1"
+                      or "v1" (Pod).
                     minLength: 1
                     type: string
                   kind:
-                    description: Kind of the workload.
+                    description: |-
+                      Kind of the workload. A Pod reference targets that single pod directly;
+                      the other kinds fan out to every pod the workload owns.
                     enum:
                     - Deployment
                     - StatefulSet
                     - Job
+                    - Pod
                     type: string
                   name:
-                    description: Name of the workload in the FluidCRMigration's namespace.
+                    description: Name of the workload.
                     minLength: 1
+                    type: string
+                  namespace:
+                    description: |-
+                      Namespace of the workload. Defaults to the FluidCRMigration's own
+                      namespace when empty.
                     type: string
                 required:
                 - apiVersion

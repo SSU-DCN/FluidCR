@@ -84,7 +84,7 @@ type target struct {
 // +kubebuilder:rbac:groups=fluidcr.dcnlab.com,resources=fluidcrmigrations/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=fluidcr.dcnlab.com,resources=fluidcrmigrations/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
-// +kubebuilder:rbac:groups="",resources=pods/checkpoint,verbs=create;patch;proxy
+// +kubebuilder:rbac:groups="",resources=nodes/checkpoint,verbs=create
 // +kubebuilder:rbac:groups=apps,resources=deployments;statefulsets,verbs=get;list;watch
 // +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch
 
@@ -395,8 +395,22 @@ type ckptOutcome struct {
 }
 
 // resolveTargetPods lists the Running, FluidCR-injected pods owned by the
-// referenced workload.
+// referenced workload. A Pod reference resolves to that single pod directly.
 func (r *FluidCRMigrationReconciler) resolveTargetPods(ctx context.Context, m *fluidcrv1alpha1.FluidCRMigration) ([]corev1.Pod, error) {
+	ns := workloadNamespace(m)
+
+	if m.Spec.WorkloadRef.Kind == "Pod" {
+		var pod corev1.Pod
+		key := types.NamespacedName{Namespace: ns, Name: m.Spec.WorkloadRef.Name}
+		if err := r.Get(ctx, key, &pod); err != nil {
+			return nil, err
+		}
+		if !isEligiblePod(&pod) {
+			return nil, nil
+		}
+		return []corev1.Pod{pod}, nil
+	}
+
 	selector, err := r.workloadSelector(ctx, m)
 	if err != nil {
 		return nil, err
@@ -408,7 +422,7 @@ func (r *FluidCRMigrationReconciler) resolveTargetPods(ctx context.Context, m *f
 
 	var podList corev1.PodList
 	if err := r.List(ctx, &podList,
-		client.InNamespace(m.Namespace),
+		client.InNamespace(ns),
 		client.MatchingLabelsSelector{Selector: sel},
 	); err != nil {
 		return nil, err
@@ -417,7 +431,7 @@ func (r *FluidCRMigrationReconciler) resolveTargetPods(ctx context.Context, m *f
 	var pods []corev1.Pod
 	for i := range podList.Items {
 		p := podList.Items[i]
-		if p.DeletionTimestamp != nil || p.Status.Phase != corev1.PodRunning || !isInjected(&p) {
+		if !isEligiblePod(&p) {
 			continue
 		}
 		pods = append(pods, p)
@@ -425,10 +439,25 @@ func (r *FluidCRMigrationReconciler) resolveTargetPods(ctx context.Context, m *f
 	return pods, nil
 }
 
+// isEligiblePod reports whether a pod is a valid checkpoint target: Running,
+// not terminating, and wired by the FluidCR webhook.
+func isEligiblePod(p *corev1.Pod) bool {
+	return p.DeletionTimestamp == nil && p.Status.Phase == corev1.PodRunning && isInjected(p)
+}
+
+// workloadNamespace returns the namespace the referenced workload lives in,
+// defaulting to the FluidCRMigration's own namespace.
+func workloadNamespace(m *fluidcrv1alpha1.FluidCRMigration) string {
+	if ns := m.Spec.WorkloadRef.Namespace; ns != "" {
+		return ns
+	}
+	return m.Namespace
+}
+
 // workloadSelector resolves the pod selector of the referenced workload.
 func (r *FluidCRMigrationReconciler) workloadSelector(ctx context.Context, m *fluidcrv1alpha1.FluidCRMigration) (*metav1.LabelSelector, error) {
 	ref := m.Spec.WorkloadRef
-	key := types.NamespacedName{Namespace: m.Namespace, Name: ref.Name}
+	key := types.NamespacedName{Namespace: workloadNamespace(m), Name: ref.Name}
 	switch ref.Kind {
 	case "Deployment":
 		var d appsv1.Deployment

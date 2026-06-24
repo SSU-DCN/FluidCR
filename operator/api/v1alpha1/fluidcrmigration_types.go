@@ -58,22 +58,27 @@ const (
 )
 
 // WorkloadReference identifies the workload whose pods will be checkpointed.
-// The workload must live in the same namespace as the FluidCRMigration.
 type WorkloadReference struct {
-	// APIVersion of the workload, e.g. "apps/v1" or "batch/v1".
+	// APIVersion of the workload, e.g. "apps/v1", "batch/v1" or "v1" (Pod).
 	// +kubebuilder:validation:MinLength=1
 	// +required
 	APIVersion string `json:"apiVersion"`
 
-	// Kind of the workload.
-	// +kubebuilder:validation:Enum=Deployment;StatefulSet;Job
+	// Kind of the workload. A Pod reference targets that single pod directly;
+	// the other kinds fan out to every pod the workload owns.
+	// +kubebuilder:validation:Enum=Deployment;StatefulSet;Job;Pod
 	// +required
 	Kind string `json:"kind"`
 
-	// Name of the workload in the FluidCRMigration's namespace.
+	// Name of the workload.
 	// +kubebuilder:validation:MinLength=1
 	// +required
 	Name string `json:"name"`
+
+	// Namespace of the workload. Defaults to the FluidCRMigration's own
+	// namespace when empty.
+	// +optional
+	Namespace string `json:"namespace,omitempty"`
 }
 
 // FluidCRMigrationSpec defines the desired state of FluidCRMigration.

@@ -5,12 +5,13 @@ metadata:
     app.kubernetes.io/name: operator
     app.kubernetes.io/managed-by: kustomize
   name: fluidcrmigration-sample
-  namespace: default
+  namespace: fluidcr-demo
 spec:
   workloadRef:
-    apiVersion: apps/v1
-    kind: Deployment
-    name: my-training-job
+    apiVersion: v1
+    kind: Pod
+    name: fluidcr-demo-train
+    namespace: fluidcr-demo
   # resume: true is the default; set to false to keep the workload paused after the CRIU checkpoint.
   resume: true
   # appCheckpointTimeoutSeconds: 300

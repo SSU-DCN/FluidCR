@@ -301,6 +301,63 @@ func TestReconcile_WaitsWhenNoPods(t *testing.T) {
 	}
 }
 
+// TestReconcile_PodWorkloadRef verifies that a Pod-kind workloadRef targets
+// that single pod directly, with no selector resolution.
+func TestReconcile_PodWorkloadRef(t *testing.T) {
+	s := newTestScheme(t)
+	mig := newTestMigration()
+	mig.Spec.WorkloadRef = fluidcrv1alpha1.WorkloadReference{
+		APIVersion: "v1", Kind: "Pod", Name: "p0",
+	}
+	c := fake.NewClientBuilder().WithScheme(s).
+		WithObjects(newTestPod("p0", "10.0.0.1", "192.168.0.1"), mig).
+		WithStatusSubresource(&fluidcrv1alpha1.FluidCRMigration{}).
+		Build()
+	fc := &fakeCtrl{}
+	fk := &fakeKubelet{}
+	r := &FluidCRMigrationReconciler{Client: c, Scheme: s, CtrlClient: fc, KubeletClient: fk}
+
+	got := reconcileToCompletion(t, r, c)
+
+	if got.Status.Phase != fluidcrv1alpha1.PhaseCompleted {
+		t.Fatalf("phase = %q, want Completed (message: %s)", got.Status.Phase, got.Status.Message)
+	}
+	if len(got.Status.Pods) != 1 || got.Status.Pods[0].PodName != "p0" {
+		t.Fatalf("pod statuses = %+v, want single p0", got.Status.Pods)
+	}
+	if cp, rs := fc.counts(); cp != 1 || rs != 1 {
+		t.Errorf("ctrl calls: checkpoint=%d resume=%d, want 1 and 1", cp, rs)
+	}
+}
+
+// TestReconcile_WorkloadRefNamespace verifies that workloadRef.namespace
+// overrides the FluidCRMigration's own namespace when resolving the workload.
+func TestReconcile_WorkloadRefNamespace(t *testing.T) {
+	s := newTestScheme(t)
+	dep := newTestDeployment()
+	dep.Namespace = "other"
+	pod := newTestPod("p0", "10.0.0.1", "192.168.0.1")
+	pod.Namespace = "other"
+	mig := newTestMigration()
+	mig.Spec.WorkloadRef.Namespace = "other"
+	c := fake.NewClientBuilder().WithScheme(s).
+		WithObjects(dep, pod, mig).
+		WithStatusSubresource(&fluidcrv1alpha1.FluidCRMigration{}).
+		Build()
+	fc := &fakeCtrl{}
+	fk := &fakeKubelet{}
+	r := &FluidCRMigrationReconciler{Client: c, Scheme: s, CtrlClient: fc, KubeletClient: fk}
+
+	got := reconcileToCompletion(t, r, c)
+
+	if got.Status.Phase != fluidcrv1alpha1.PhaseCompleted {
+		t.Fatalf("phase = %q, want Completed (message: %s)", got.Status.Phase, got.Status.Message)
+	}
+	if len(got.Status.Pods) != 1 {
+		t.Fatalf("got %d pod statuses, want 1 (pod in 'other' namespace)", len(got.Status.Pods))
+	}
+}
+
 func podStatusByName(pods []fluidcrv1alpha1.PodMigrationStatus, name string) *fluidcrv1alpha1.PodMigrationStatus {
 	for i := range pods {
 		if pods[i].PodName == name {

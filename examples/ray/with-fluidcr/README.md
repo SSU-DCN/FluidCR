@@ -4,10 +4,19 @@
 deployed via **KubeRay's `RayJob` CR** (Strategy C from
 [docs/distributed_training.md](../../../docs/distributed_training.md#52-two-integration-paths)).
 
-This implements **Phase 1**: adding NCCL drain
-(`dist.barrier()` + `dist.destroy_process_group()`) to the SIGUSR1 handler
-before saving checkpoints, so survivor ranks don't deadlock when a peer
-checkpoints.
+This implements **Phase 1**: **coordinated checkpointing**. SIGUSR1 only
+*records* a checkpoint request; the actual save happens at the next
+optimizer-step boundary, where every rank rendezvouses via a tiny
+all-reduce(MAX) of the request flag. If any rank was asked to checkpoint, all
+ranks agree and save together — with NCCL still healthy.
+
+> **Why not just `dist.barrier()` in the SIGUSR1 handler?** That was the
+> original (broken) approach. A signal handler runs asynchronously at an
+> arbitrary point on each rank, so the injected barrier got matched on the wire
+> against the *other* rank's in-flight DDP gradient all-reduce, producing
+> `message truncated: receiving N bytes instead of M` and a corrupted
+> communicator. NCCL is lockstep — you cannot inject a collective from an async
+> signal handler. The flag-at-step-boundary design is the fix.
 
 ---
 
@@ -69,7 +78,8 @@ DDP directly via NCCL.
 
 | File | Change |
 |---|---|
-| [fluidcr/__init__.py](../../../fluidcr/__init__.py) | New `_drain_distributed_for_checkpoint()`; called in `_sigusr1_handler` **before** `save_checkpoint`. Opt-in via `FLUIDCR_DISTRIBUTED=1`. |
+| [fluidcr/__init__.py](../../../fluidcr/__init__.py) | `_sigusr1_handler` no longer touches NCCL/CUDA in distributed mode — it only sets `_checkpoint_requested` (`request_checkpoint()`) and returns. New `perform_checkpoint_and_exit()` does the save+release+exit once it is safe. Opt-in via `FLUIDCR_DISTRIBUTED=1`. |
+| [fluidcr/backends/pytorch.py](../../../fluidcr/backends/pytorch.py) | The `optimizer.step()` wrapper calls `_maybe_coordinated_checkpoint()`: every step it all-reduces(MAX) the request flag (`_coordinate_checkpoint_request()`); when ranks agree, all save and exit together. This is the lockstep rendezvous that replaces the signal-handler barrier. |
 | [fluidcr/ctrl.py](../../../fluidcr/ctrl.py) | `_lock_path_for_ppid()` now honors `FLUIDCR_CHECKPOINT_PATH` so per-rank paths on shared NFS work end-to-end. |
 
 The training script (`train_ddp.py` in the ConfigMap) is **plain PyTorch DDP
@@ -138,8 +148,9 @@ Epoch 0 | Step 10 | Loss 10.7821
 
 ## Test the checkpoint flow (Phase 1)
 
-Trigger a **coordinated checkpoint** — both ranks must enter the NCCL
-barrier together, so fire `fluidcr-ctrl` in parallel:
+Trigger a **coordinated checkpoint**. Because the request now propagates
+across ranks via the per-step all-reduce, sending to **either** pod is enough
+in principle — but sending to both keeps wall-clock to a single step:
 
 ```bash
 RANK0=$(kubectl get pod -n fluidcr-demo -l fluidcr-rank=0 -o jsonpath='{.items[0].metadata.name}')
@@ -150,12 +161,13 @@ kubectl exec -n fluidcr-demo "$RANK1" -- fluidcr-ctrl checkpoint --all &
 wait
 ```
 
-Each worker logs:
+Each worker logs (the save fires at the next `optimizer.step()`, not inside
+the signal handler):
 
 ```
-[FluidCR] Distributed mode: draining NCCL communicator before checkpoint...
-[FluidCR] NCCL communicator destroyed cleanly.
-[FluidCR] SIGUSR1 received. Saving checkpoint...
+[FluidCR] SIGUSR1 received. Distributed mode: deferring to the next optimizer-step boundary for a coordinated checkpoint.
+[FluidCR] Coordinated checkpoint: all ranks reached the step boundary together.
+[FluidCR] Saving checkpoint...
 [FluidCR] Checkpoint saved.
 [FluidCR] Releasing GPU resources...
 [FluidCR] Exiting for migration.
@@ -214,7 +226,7 @@ Phase 3's coordinator will handle larger world sizes more elegantly.
 
 | | Status |
 |---|---|
-| NCCL drain before save | ✅ Phase 1 (this example) |
+| Coordinated checkpoint (per-step all-reduce rendezvous) | ✅ Phase 1 (this example) |
 | Per-rank checkpoint paths on shared NFS | ✅ via `FLUIDCR_CHECKPOINT_PATH` env (Phase 2 formalises) |
 | Coordinator fan-out (auto SIGUSR1 to all pods) | ❌ Phase 3 (`fluidcr-coordinator`) |
 | Survivor pause (partial migration) | ❌ Phase 6 |
@@ -236,10 +248,19 @@ kubectl get endpoints -n fluidcr-demo fluidcr-master-svc
 ```
 The Service needs at least one pod with `fluidcr-rank=0` selected.
 
-**`fluidcr-ctrl checkpoint` hangs on one rank only**: the other rank didn't get
-SIGUSR1, so this rank's `dist.barrier()` is still waiting. Always send to
-both pods in parallel (`&` + `wait`). Phase 3 introduces `fluidcr-coordinator`
-to automate this.
+**Checkpoint doesn't fire / lags by one step**: the coordinated save happens
+at the next `optimizer.step()` boundary, so it can lag by up to one training
+step after SIGUSR1. If the loop has stopped calling `optimizer.step()`
+(training finished, or a hang), the `FLUIDCR_CHECKPOINT_WATCHDOG_TIMEOUT`
+watchdog (default 60s) forces the exit anyway. Bump it if a single step can
+legitimately take longer than that.
+
+**`message truncated: receiving N bytes instead of M` (fixed)**: this was the
+old bug — `dist.barrier()` issued from the async SIGUSR1 handler raced the
+in-flight DDP gradient all-reduce. The coordinated-checkpoint design (request
+flag + per-step all-reduce) removes it. If you still see it, confirm
+`FLUIDCR_DISTRIBUTED=1` is set on **every** rank (an asymmetric setting makes
+ranks issue different per-step collectives).
 
 **Stale DRA ResourceClaims**: delete claims from previous runs:
 ```bash

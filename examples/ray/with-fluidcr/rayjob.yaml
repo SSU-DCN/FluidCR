@@ -161,7 +161,7 @@ spec:
                   claimName: fluidcr-checkpoint-shared
               - name: fluidcr-dist
                 hostPath:
-                  path: /home/ubuntu/projects/FluidCR/dist
+                  path: /home/ubuntu/projects/HeGM/dist
                   type: Directory
 
       # ====================== RANK 1 ======================================
@@ -270,5 +270,5 @@ spec:
                   claimName: fluidcr-checkpoint-shared
               - name: fluidcr-dist
                 hostPath:
-                  path: /home/ubuntu/projects/FluidCR/dist
+                  path: /home/ubuntu/projects/HeGM/dist
                   type: Directory

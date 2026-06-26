@@ -435,105 +435,64 @@ def _start_watchdog_thread() -> None:
     threading.Thread(target=_watchdog, daemon=True).start()
 
 
-# How long to wait for ``dist.destroy_process_group()`` before falling back to
-# ``ProcessGroup._abort()``.  NCCL's stream-sync inside destroy can hang when a
-# peer rank has already crashed; the abort path bypasses the sync.
-_NCCL_DRAIN_TIMEOUT: int = int(os.environ.get("FLUIDCR_NCCL_DRAIN_TIMEOUT", "30"))
+# ---------------------------------------------------------------------------
+# Coordinated (distributed) checkpoint
+# ---------------------------------------------------------------------------
+#
+# Why a flag and not a barrier in the signal handler:
+#
+#   NCCL is a lockstep protocol -- every rank must issue the *same* sequence of
+#   collectives in the *same* order.  A SIGUSR1 handler runs asynchronously: the
+#   kernel delivers the signal and Python runs the handler at an arbitrary
+#   bytecode boundary, at a *different* point in the training loop on each rank.
+#   If the handler calls ``dist.barrier()`` directly, that barrier gets matched
+#   on the wire against whatever collective the *other* rank happens to be in --
+#   typically an in-flight DDP gradient all-reduce -- producing
+#   ``message truncated: receiving N bytes instead of M`` and a corrupted
+#   communicator.  (This was the Phase-1 bug; see
+#   examples/ray/with-fluidcr/README.md.)
+#
+#   The fix is *cooperative* checkpointing: the handler only records the request
+#   (sets ``_checkpoint_requested``).  The per-optimizer ``step()`` hook -- a
+#   point every rank reaches in lockstep, where the backward all-reduce is
+#   already complete and no training collective is in flight -- all-reduces the
+#   flag (``MAX``) every step.  If ANY rank asked to checkpoint, EVERY rank
+#   agrees at the same step boundary and saves together.  See
+#   ``fluidcr.backends.pytorch._maybe_coordinated_checkpoint``.
+
+_checkpoint_requested = threading.Event()
 
 
-def _drain_distributed_for_checkpoint() -> bool:
-    """Drain NCCL collectives and destroy the process group before saving.
+def request_checkpoint() -> None:
+    """Record that a coordinated checkpoint was requested (called from SIGUSR1)."""
+    _checkpoint_requested.set()
 
-    Returns ``True`` if the drain completed cleanly (so CUDA streams are
-    safe to use afterwards), ``False`` if it timed out / aborted (so any
-    further CUDA op will likely deadlock).
 
-    Required for distributed training: a checkpointing rank must release its
-    NCCL communicator handle before exiting, otherwise survivor ranks deadlock
-    at the next collective (NCCL is a lockstep protocol -- see
-    docs/distributed_training.md §2).
+def checkpoint_requested() -> bool:
+    """True if SIGUSR1 has asked this rank to checkpoint at the next step boundary."""
+    return _checkpoint_requested.is_set()
 
-    Activated only when ``FLUIDCR_DISTRIBUTED=1`` is set in the environment.
-    Single-GPU jobs are unaffected; this returns ``True`` for them.
+
+def distributed_checkpoint_enabled() -> bool:
+    """True when ``FLUIDCR_DISTRIBUTED`` opts into coordinated checkpointing."""
+    return os.environ.get("FLUIDCR_DISTRIBUTED", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
+def perform_checkpoint_and_exit(backend: Any = None) -> None:
+    """Save the checkpoint, best-effort release the GPU, then ``os._exit``.
+
+    Only safe to call when CUDA/NCCL state is healthy: either single-GPU, or --
+    in distributed mode -- *after* all ranks have rendezvoused at a step
+    boundary (see ``_maybe_coordinated_checkpoint``).  Never call this from the
+    async signal handler in distributed mode.
     """
-    if os.environ.get("FLUIDCR_DISTRIBUTED", "0").strip().lower() not in ("1", "true", "yes"):
-        return True
-
-    try:
-        import torch.distributed as dist
-    except ImportError:
-        return True
-
-    if not dist.is_available() or not dist.is_initialized():
-        return True
-
-    log("Distributed mode: draining NCCL communicator before checkpoint...")
-
-    drained_cleanly = {"value": False}
-
-    def _do_drain() -> None:
-        try:
-            dist.barrier()
-        except Exception as exc:
-            warn(f"NCCL barrier failed: {exc} (continuing to destroy)")
-        try:
-            dist.destroy_process_group()
-            log("NCCL communicator destroyed cleanly.")
-            drained_cleanly["value"] = True
-        except Exception as exc:
-            warn(f"destroy_process_group failed: {exc} -- attempting abort")
-            try:
-                pg = dist.distributed_c10d._get_default_group()
-                if hasattr(pg, "_abort"):
-                    pg._abort()
-                    log("NCCL aborted via ProcessGroup._abort().")
-                elif hasattr(pg, "shutdown"):
-                    pg.shutdown()
-                    log("NCCL aborted via ProcessGroup.shutdown().")
-            except Exception as inner_exc:
-                warn(f"NCCL abort also failed: {inner_exc} (best-effort)")
-
-    t = threading.Thread(target=_do_drain, daemon=True)
-    t.start()
-    t.join(timeout=_NCCL_DRAIN_TIMEOUT)
-    if t.is_alive():
-        warn(
-            f"NCCL drain timed out after {_NCCL_DRAIN_TIMEOUT}s; "
-            "CUDA streams are in an undefined state."
-        )
-        return False
-    return drained_cleanly["value"]
-
-
-def _sigusr1_handler(signum: int, frame: Any) -> None:
-    """Save checkpoint via the active backend, then ``os._exit(EXIT_CODE)``."""
-    # Thread-based watchdog: GUARANTEED to fire even if the main thread is
-    # stuck in a hung CUDA C call (which the SIGALRM approach cannot escape).
-    _start_watchdog_thread()
-
-    backend = get_active()
     if backend is None:
-        log("SIGUSR1 received but no ML framework imported -- nothing to save.")
-        os._exit(EXIT_CODE)
-
-    log("SIGUSR1 received.")
-
-    # Tear down the NCCL communicator before any CUDA-heavy work so survivor
-    # ranks aren't blocked on a peer that's about to exit.  If the drain
-    # fails (NCCL barrier deadlock from out-of-order collectives, etc.),
-    # the CUDA streams are corrupted and any further CUDA op -- including
-    # save_checkpoint -- will hang.  In that case we MUST skip the save and
-    # exit so the Launcher can create the lock; the alternative is an
-    # infinite hang inside save_checkpoint that the coordinator interprets
-    # as "checkpoint never ready".
-    nccl_ok = _drain_distributed_for_checkpoint()
-
-    if not nccl_ok:
-        warn(
-            "Skipping save_checkpoint and release_gpu: NCCL drain failed, "
-            "CUDA streams are in an undefined state.  Worker will exit so "
-            "the Launcher can create the lock anyway."
-        )
+        backend = get_active()
+    if backend is None:
         os._exit(EXIT_CODE)
 
     log("Saving checkpoint...")
@@ -559,6 +518,38 @@ def _sigusr1_handler(signum: int, frame: Any) -> None:
     # interceptor when shutting down DataLoader workers or freeing the CUDA
     # caching allocator).  The Launcher only needs the exit code.
     os._exit(EXIT_CODE)
+
+
+def _sigusr1_handler(signum: int, frame: Any) -> None:
+    """Checkpoint on SIGUSR1.
+
+    Single-GPU: save and exit immediately.
+    Distributed (``FLUIDCR_DISTRIBUTED=1``): record the request only and return.
+    Touching NCCL/CUDA from this async handler would corrupt the communicator
+    (see the module note above); the optimizer-step hook performs the actual
+    coordinated save once every rank has agreed.
+    """
+    # Thread-based watchdog: GUARANTEED to fire even if the main thread is
+    # stuck in a hung CUDA C call (which the SIGALRM approach cannot escape).
+    # It also bounds the distributed path: if a peer has already died, the
+    # next collective hangs, and this watchdog still forces the exit code.
+    _start_watchdog_thread()
+
+    backend = get_active()
+    if backend is None:
+        log("SIGUSR1 received but no ML framework imported -- nothing to save.")
+        os._exit(EXIT_CODE)
+
+    if distributed_checkpoint_enabled():
+        log(
+            "SIGUSR1 received. Distributed mode: deferring to the next "
+            "optimizer-step boundary for a coordinated checkpoint."
+        )
+        request_checkpoint()
+        return
+
+    log("SIGUSR1 received.")
+    perform_checkpoint_and_exit(backend)
 
 
 if hasattr(signal, "SIGUSR1"):

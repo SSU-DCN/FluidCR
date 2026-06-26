@@ -408,6 +408,87 @@ def _try_load_checkpoint() -> None:
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# Coordinated (distributed) checkpoint -- the optimizer-step rendezvous
+# ---------------------------------------------------------------------------
+
+
+def _device_for_optimizer(opt: Any) -> Any:
+    """Device of the optimizer's first parameter (where the flag tensor lives)."""
+    import torch
+
+    for group in opt.param_groups:
+        for p in group["params"]:
+            if isinstance(p, torch.Tensor):
+                return p.device
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+def _coordinate_checkpoint_request(device: Any, requested: bool) -> bool:
+    """All-reduce (MAX) the per-rank "checkpoint requested" flag.
+
+    Returns ``True`` on every rank iff *any* rank passed ``requested=True``.
+    This is the one collective that makes coordinated checkpointing safe: it is
+    issued at the optimizer-step boundary, so all ranks call it in the same
+    order with the same shape -- it never races the in-flight DDP gradient
+    all-reduce the way a signal-handler ``dist.barrier()`` did.
+
+    Factored out (no CUDA-exit side effects) so it is unit-testable over gloo.
+    """
+    import torch
+    import torch.distributed as dist
+
+    flag = torch.tensor([1 if requested else 0], device=device, dtype=torch.int32)
+    dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+    return bool(flag.item())
+
+
+def _maybe_coordinated_checkpoint(opt: Any) -> None:
+    """At each optimizer-step boundary, agree across ranks whether to checkpoint.
+
+    Runs every step in distributed mode (the all-reduce must be issued by every
+    rank in lockstep, so it cannot be gated on the local flag).  When the ranks
+    agree, all of them save and exit together -- coordinated, all-or-nothing,
+    with NCCL still healthy because no further collective follows the save.
+    """
+    import fluidcr
+
+    if not fluidcr.distributed_checkpoint_enabled():
+        # Single-GPU / non-distributed: the signal handler saves directly.
+        return
+
+    import torch.distributed as dist
+
+    if not dist.is_available() or not dist.is_initialized():
+        return
+
+    device = _device_for_optimizer(opt)
+    try:
+        should_checkpoint = _coordinate_checkpoint_request(
+            device, fluidcr.checkpoint_requested()
+        )
+    except Exception as exc:
+        # A failed collective here means a peer is already gone; let the
+        # SIGUSR1 watchdog (if armed) bound the exit instead of looping.
+        warn(f"checkpoint coordination all-reduce failed: {exc}")
+        return
+
+    if not should_checkpoint:
+        return
+
+    log("Coordinated checkpoint: all ranks reached the step boundary together.")
+    # Streams are healthy here and every rank is leaving, so there is no
+    # survivor to deadlock -- save then exit without tearing down the PG.
+    fluidcr.perform_checkpoint_and_exit(_active_backend_for_exit())
+
+
+def _active_backend_for_exit() -> Any:
+    """The registered backend instance used to save before exit."""
+    from fluidcr.backends import get_active
+
+    return get_active()
+
+
 def _release_gpu() -> None:
     """Best-effort CUDA teardown before exit."""
     import torch
@@ -501,6 +582,10 @@ def _apply_patches(_module: Any) -> None:
         def _counted_step(opt: optim.Optimizer, *a: Any, **kw: Any) -> Any:
             result = _orig_step(*a, **kw)
             opt._fluidcr_step += 1  # type: ignore[attr-defined]
+            # Coordinated-checkpoint rendezvous: a lockstep point across all
+            # ranks where the backward all-reduce is done and no training
+            # collective is in flight (no-op unless FLUIDCR_DISTRIBUTED=1).
+            _maybe_coordinated_checkpoint(opt)
             return result
 
         self.step = types.MethodType(_counted_step, self)  # type: ignore[assignment]

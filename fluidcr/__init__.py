@@ -473,6 +473,40 @@ def checkpoint_requested() -> bool:
     return _checkpoint_requested.is_set()
 
 
+# Partial-migration target flag (set by SIGUSR2). A rank with this flag is the
+# rank whose GPU will be freed; every other rank becomes a survivor (inferred).
+_migrate_requested = threading.Event()
+
+
+def request_migrate() -> None:
+    """Record that SIGUSR2 marked this rank as the partial-migration target."""
+    _migrate_requested.set()
+
+
+def migrate_requested() -> bool:
+    """True if SIGUSR2 marked this rank as the partial-migration target."""
+    return _migrate_requested.is_set()
+
+
+def clear_migration_flags() -> None:
+    """Reset both migration flags (used after a coordinated action completes)."""
+    _checkpoint_requested.clear()
+    _migrate_requested.clear()
+
+
+def local_migration_intent() -> int:
+    """This rank's intent code: 0=none, 1=full checkpoint, 2=partial target.
+
+    Partial (2) takes precedence over full (1) so a doubly-signalled rank is
+    treated as a target rather than silently exiting.
+    """
+    if _migrate_requested.is_set():
+        return 2
+    if _checkpoint_requested.is_set():
+        return 1
+    return 0
+
+
 def distributed_checkpoint_enabled() -> bool:
     """True when ``FLUIDCR_DISTRIBUTED`` opts into coordinated checkpointing."""
     return os.environ.get("FLUIDCR_DISTRIBUTED", "0").strip().lower() in (
@@ -554,6 +588,34 @@ def _sigusr1_handler(signum: int, frame: Any) -> None:
 
 if hasattr(signal, "SIGUSR1"):
     signal.signal(signal.SIGUSR1, _sigusr1_handler)
+
+
+def _sigusr2_handler(signum: int, frame: Any) -> None:
+    """Partial migration: mark this rank as the target, defer to step boundary.
+
+    Like SIGUSR1 in distributed mode, this only sets a flag. The optimizer-step
+    hook performs the coordinated drain/save/exit once all ranks agree. Partial
+    migration is only meaningful in distributed mode.
+    """
+    if not distributed_checkpoint_enabled():
+        log(
+            "SIGUSR2 received but FLUIDCR_DISTRIBUTED is not set -- ignoring "
+            "(partial migration requires distributed training)."
+        )
+        return
+    backend = get_active()
+    if backend is None:
+        log("SIGUSR2 received but no ML framework imported -- ignoring.")
+        return
+    log(
+        "SIGUSR2 received. Marked as partial-migration target; deferring to the "
+        "next optimizer-step boundary."
+    )
+    request_migrate()
+
+
+if hasattr(signal, "SIGUSR2"):
+    signal.signal(signal.SIGUSR2, _sigusr2_handler)
 
 
 # ---------------------------------------------------------------------------

@@ -285,6 +285,25 @@ def checkpoint_pids(
     return results
 
 
+def migrate_local() -> Dict[int, str]:
+    """Send SIGUSR2 to local GPU worker(s) -- mark this pod's rank as the
+    partial-migration target. Survivors on other pods are inferred; they need
+    no signal.
+    """
+    workers = registered_worker_pids()
+    results: Dict[int, str] = {}
+    for _launcher_pid, worker_pid in workers.items():
+        if not _pid_uses_gpu(worker_pid):
+            results[worker_pid] = "skipped-no-gpu"
+            continue
+        try:
+            os.kill(worker_pid, signal.SIGUSR2)
+            results[worker_pid] = "migrate-signalled"
+        except ProcessLookupError:
+            results[worker_pid] = "gone"
+    return results
+
+
 def checkpoint_all_gpu() -> Dict[int, str]:
     """Discover all GPU-using worker PIDs from the registry and checkpoint them.
 
@@ -365,24 +384,28 @@ def resume_ppids(ppids: List[int]) -> Dict[int, str]:
 
 
 def resume_all_pending() -> Dict[str, str]:
-    """Remove all pending checkpoint locks under the base directory.
+    """Remove every pending lock and pause-lock under the base directory.
 
     Works for any lock-dir naming convention.  In distributed mode with
     shared checkpoint storage, this resumes every rank at once -- each
     launcher polls its own lock file independently, so one call from
-    any pod is enough to unblock the whole world.
+    any pod is enough to unblock the whole world.  Survivor pods waiting
+    on a ``pause-lock`` file are also unblocked by this call.
 
     Returns a mapping of lock file path -> status.
     """
     results: Dict[str, str] = {}
-    for lock_path in pending_lock_paths():
-        try:
-            os.remove(lock_path)
-            results[lock_path] = "lock-removed"
-        except FileNotFoundError:
-            results[lock_path] = "already-removed"
-        except Exception as exc:  # pragma: no cover - defensive
-            results[lock_path] = f"error: {exc}"
+    patterns = [
+        os.path.join(_BASE_DIR, "*", "lock"),
+        os.path.join(_BASE_DIR, "*", "pause-lock"),
+    ]
+    for pattern in patterns:
+        for path in sorted(glob.glob(pattern)):
+            try:
+                os.remove(path)
+                results[path] = "removed"
+            except FileNotFoundError:
+                results[path] = "already-gone"
     return results
 
 
@@ -419,6 +442,8 @@ class _CtrlRequestHandler(BaseHTTPRequestHandler):
             self._handle_checkpoint()
         elif self.path == "/resume":
             self._handle_resume()
+        elif self.path == "/migrate":
+            self._send_json(200, {"results": migrate_local()})
         else:
             self._send_json(404, {"error": "not-found"})
 
@@ -538,6 +563,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Auto-detect all GPU-using PIDs and signal them.",
     )
 
+    # migrate ----------------------------------------------------------------
+    subparsers.add_parser(
+        "migrate",
+        help="Mark this pod's rank as the partial-migration target (SIGUSR2).",
+    )
+
     # resume ------------------------------------------------------------------
     p_resume = subparsers.add_parser(
         "resume", help="Resume from checkpoints by removing lock files."
@@ -625,6 +656,15 @@ def main_cli(argv: Optional[List[str]] = None) -> int:
                 print(f"PPID {ppid}: {status}")
         else:
             parser.error("resume: one of --ppid/--all is required")
+        return 0
+
+    if args.command == "migrate":
+        results = migrate_local()
+        if not results:
+            print("No GPU-using workers detected to migrate.")
+            return 1
+        for pid, status in results.items():
+            print(f"PID {pid}: {status}")
         return 0
 
     if args.command == "api-server":

@@ -443,18 +443,31 @@ def _coordinate_checkpoint_request(device: Any, requested: bool) -> bool:
     return bool(flag.item())
 
 
-def _maybe_coordinated_checkpoint(opt: Any) -> None:
-    """At each optimizer-step boundary, agree across ranks whether to checkpoint.
+def _coordinate_migration_mode(device: Any, intent_local: int) -> int:
+    """All-reduce(MAX) the per-rank migration intent code.
 
-    Runs every step in distributed mode (the all-reduce must be issued by every
-    rank in lockstep, so it cannot be gated on the local flag).  When the ranks
-    agree, all of them save and exit together -- coordinated, all-or-nothing,
-    with NCCL still healthy because no further collective follows the save.
+    intent_local / return value: 0=none, 1=full checkpoint, 2=partial migration.
+    Issued at the optimizer-step boundary so every rank calls it in lockstep.
+    """
+    import torch
+    import torch.distributed as dist
+
+    code = torch.tensor([int(intent_local)], device=device, dtype=torch.int32)
+    dist.all_reduce(code, op=dist.ReduceOp.MAX)
+    return int(code.item())
+
+
+def _maybe_coordinated_checkpoint(opt: Any) -> None:
+    """At each optimizer-step boundary, agree across ranks on the action.
+
+    Runs every step in distributed mode (the collective must be issued by every
+    rank in lockstep). Modes: 0=continue, 1=full (all save+exit, Phase 1),
+    2=partial (the target saves+frees+exits; survivors pause and rebuild NCCL
+    while keeping model/optimizer in VRAM).
     """
     import fluidcr
 
     if not fluidcr.distributed_checkpoint_enabled():
-        # Single-GPU / non-distributed: the signal handler saves directly.
         return
 
     import torch.distributed as dist
@@ -463,23 +476,31 @@ def _maybe_coordinated_checkpoint(opt: Any) -> None:
         return
 
     device = _device_for_optimizer(opt)
+    intent_local = fluidcr.local_migration_intent()
     try:
-        should_checkpoint = _coordinate_checkpoint_request(
-            device, fluidcr.checkpoint_requested()
-        )
+        mode = _coordinate_migration_mode(device, intent_local)
     except Exception as exc:
-        # A failed collective here means a peer is already gone; let the
-        # SIGUSR1 watchdog (if armed) bound the exit instead of looping.
-        warn(f"checkpoint coordination all-reduce failed: {exc}")
+        warn(f"migration coordination all-reduce failed: {exc}")
         return
 
-    if not should_checkpoint:
+    if mode == 0:
         return
 
-    log("Coordinated checkpoint: all ranks reached the step boundary together.")
-    # Streams are healthy here and every rank is leaving, so there is no
-    # survivor to deadlock -- save then exit without tearing down the PG.
-    fluidcr.perform_checkpoint_and_exit(_active_backend_for_exit())
+    if mode == 1:
+        log("Coordinated full checkpoint: all ranks save and exit together.")
+        fluidcr.perform_checkpoint_and_exit(_active_backend_for_exit())
+        return
+
+    # mode == 2: partial migration
+    if intent_local == 2:
+        log("Partial migration: this rank is the target -- save, free GPU, exit.")
+        fluidcr.perform_checkpoint_and_exit(_active_backend_for_exit())
+        return
+
+    log("Partial migration: this rank is a survivor -- pause and rebuild NCCL.")
+    from fluidcr.distributed import survivor_pause_and_rebuild
+
+    survivor_pause_and_rebuild()
 
 
 def _active_backend_for_exit() -> Any:
@@ -546,11 +567,14 @@ def _apply_patches(_module: Any) -> None:
     try:
         import signal as _signal
         from fluidcr import _sigusr1_handler as _fluidcr_handler  # noqa: WPS433
+        from fluidcr import _sigusr2_handler as _fluidcr_handler2  # noqa: WPS433
 
         if hasattr(_signal, "SIGUSR1"):
             _signal.signal(_signal.SIGUSR1, _fluidcr_handler)
+        if hasattr(_signal, "SIGUSR2"):
+            _signal.signal(_signal.SIGUSR2, _fluidcr_handler2)
     except Exception as exc:  # pragma: no cover - defensive
-        log(f"Could not re-install SIGUSR1 handler: {exc}", level="DEBUG")
+        log(f"Could not re-install signal handlers: {exc}", level="DEBUG")
 
     # -- nn.Module.__init__ -------------------------------------------------
     _original_module_init = nn.Module.__init__
@@ -561,6 +585,21 @@ def _apply_patches(_module: Any) -> None:
         _tracked_models.append(weakref.ref(self))
 
     nn.Module.__init__ = _patched_module_init  # type: ignore[method-assign]
+
+    # -- DistributedDataParallel.__init__ (record for survivor rebuild) ------
+    import torch.nn.parallel as _parallel
+
+    _DDP = _parallel.DistributedDataParallel
+    _original_ddp_init = _DDP.__init__
+
+    @functools.wraps(_original_ddp_init)
+    def _patched_ddp_init(self: Any, module: Any, *args: Any, **kwargs: Any) -> None:
+        _original_ddp_init(self, module, *args, **kwargs)
+        from fluidcr.distributed import record_ddp
+
+        record_ddp(self, args, kwargs)
+
+    _DDP.__init__ = _patched_ddp_init  # type: ignore[method-assign]
 
     # -- optim.Optimizer.__init__ -------------------------------------------
     _original_optimizer_init = optim.Optimizer.__init__

@@ -6,72 +6,6 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 
-def test_local_migration_intent_precedence():
-    import fluidcr
-    fluidcr.clear_migration_flags()
-    assert fluidcr.local_migration_intent() == 0
-
-    fluidcr.request_checkpoint()                 # SIGUSR1 -> full
-    assert fluidcr.local_migration_intent() == 1
-
-    fluidcr.clear_migration_flags()
-    fluidcr.request_migrate()                     # SIGUSR2 -> partial target
-    assert fluidcr.local_migration_intent() == 2
-
-    fluidcr.request_checkpoint()                  # both set -> migrate(2) wins
-    assert fluidcr.local_migration_intent() == 2
-
-    fluidcr.clear_migration_flags()
-    assert fluidcr.local_migration_intent() == 0
-
-
-def test_sigusr2_handler_sets_flag_in_distributed_mode(monkeypatch):
-    import fluidcr
-    fluidcr.clear_migration_flags()
-    monkeypatch.setenv("FLUIDCR_DISTRIBUTED", "1")
-    monkeypatch.setattr(fluidcr, "get_active", lambda: object())
-    fluidcr._sigusr2_handler(0, None)
-    assert fluidcr.migrate_requested() is True
-    fluidcr.clear_migration_flags()
-
-
-def test_sigusr2_handler_noop_when_not_distributed(monkeypatch):
-    import fluidcr
-    fluidcr.clear_migration_flags()
-    monkeypatch.delenv("FLUIDCR_DISTRIBUTED", raising=False)
-    fluidcr._sigusr2_handler(0, None)
-    assert fluidcr.migrate_requested() is False
-
-
-def _mode_worker(rank, world_size, intents, ret):
-    os.environ["MASTER_ADDR"] = "127.0.0.1"
-    os.environ["MASTER_PORT"] = "29560"
-    dist.init_process_group("gloo", rank=rank, world_size=world_size)
-    from fluidcr.backends.pytorch import _coordinate_migration_mode
-    ret[rank] = _coordinate_migration_mode(torch.device("cpu"), intents[rank])
-    dist.barrier()
-    dist.destroy_process_group()
-
-
-def _run_modes(intents):
-    mgr = mp.Manager(); ret = mgr.dict()
-    mp.spawn(_mode_worker, args=(len(intents), intents, ret),
-             nprocs=len(intents), join=True)
-    return dict(ret)
-
-
-def test_mode_partial_when_one_target():
-    assert all(v == 2 for v in _run_modes({0: 0, 1: 2}).values())
-
-
-def test_mode_full_when_checkpoint_only():
-    assert all(v == 1 for v in _run_modes({0: 0, 1: 1}).values())
-
-
-def test_mode_none_when_idle():
-    assert all(v == 0 for v in _run_modes({0: 0, 1: 0}).values())
-
-
 def _ddp_rebuild_worker(rank, world_size, ret):
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = "29561"
@@ -171,42 +105,313 @@ def test_pause_lock_wait_times_out(tmp_path, monkeypatch):
     os.remove(lock)
 
 
-def test_migrate_local_sends_sigusr2(monkeypatch):
-    import signal as _signal
+def test_manifest_roundtrip_list(tmp_path, monkeypatch):
+    monkeypatch.setenv("FLUIDCR_CHECKPOINT_DIR", str(tmp_path))
+    from fluidcr import distributed as d
+
+    assert d.manifest_path() == str(tmp_path / "migration-manifest.json")
+    d.write_manifest([1, 2, 3])
+    assert d.read_migration_targets() == [1, 2, 3]
+
+
+def test_manifest_roundtrip_all(tmp_path, monkeypatch):
+    monkeypatch.setenv("FLUIDCR_CHECKPOINT_DIR", str(tmp_path))
+    from fluidcr import distributed as d
+
+    d.write_manifest("all")
+    assert d.read_migration_targets() == "all"
+
+
+def test_manifest_missing_defaults_to_all(tmp_path, monkeypatch):
+    monkeypatch.setenv("FLUIDCR_CHECKPOINT_DIR", str(tmp_path))
+    from fluidcr import distributed as d
+
+    # no file written
+    assert d.read_migration_targets() == "all"
+
+
+def test_base_dir_falls_back_to_checkpoint_path(tmp_path, monkeypatch):
+    monkeypatch.delenv("FLUIDCR_CHECKPOINT_DIR", raising=False)
+    monkeypatch.setenv(
+        "FLUIDCR_CHECKPOINT_PATH", str(tmp_path / "rank0" / "latest.pt")
+    )
+    from fluidcr import distributed as d
+
+    assert d._base_dir() == str(tmp_path)
+
+
+def test_rank_is_target_and_is_full():
+    from fluidcr import distributed as d
+
+    assert d.rank_is_target(2, [1, 2, 3]) is True
+    assert d.rank_is_target(0, [1, 2, 3]) is False
+    assert d.rank_is_target(7, "all") is True
+
+    assert d.is_full("all", 4) is True
+    assert d.is_full([0, 1, 2, 3], 4) is True       # explicit enumeration == full
+    assert d.is_full([1, 2], 4) is False
+    # out-of-range ranks are ignored when judging fullness
+    assert d.is_full([0, 1, 2, 3, 9], 4) is True
+
+
+def test_single_trigger_flag_lifecycle():
+    import fluidcr
+
+    fluidcr.clear_migration_flags()
+    assert fluidcr.checkpoint_requested() is False
+
+    fluidcr.request_checkpoint()
+    assert fluidcr.checkpoint_requested() is True
+
+    fluidcr.clear_migration_flags()
+    assert fluidcr.checkpoint_requested() is False
+
+
+def test_sigusr2_machinery_removed():
+    import fluidcr
+
+    # The two-signal / intent-code machinery is gone; only the SIGUSR1 trigger
+    # remains.
+    for name in (
+        "_sigusr2_handler",
+        "request_migrate",
+        "migrate_requested",
+        "local_migration_intent",
+    ):
+        assert not hasattr(fluidcr, name), f"{name} should be removed"
+
+
+def test_role_divergence_from_manifest(tmp_path, monkeypatch):
+    import fluidcr
+    from fluidcr.backends import pytorch as be
+    from fluidcr import distributed as d
+
+    monkeypatch.setenv("FLUIDCR_DISTRIBUTED", "1")
+    monkeypatch.setenv("FLUIDCR_CHECKPOINT_DIR", str(tmp_path))
+    d.write_manifest([1, 2])
+
+    monkeypatch.setattr(dist, "is_available", lambda: True)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 4)
+    # Simulate the all_reduce(MAX) trigger returning "pending" on every rank.
+    monkeypatch.setattr(be, "_coordinate_checkpoint_request", lambda device, requested: True)
+
+    class _Opt:
+        param_groups = [{"params": [torch.zeros(1)]}]
+
+    def _role_for(rank):
+        calls = {"target": 0, "survivor": 0}
+        monkeypatch.setattr(dist, "get_rank", lambda: rank)
+        monkeypatch.setattr(
+            fluidcr, "perform_checkpoint_and_exit",
+            lambda *a, **k: calls.__setitem__("target", calls["target"] + 1),
+        )
+        monkeypatch.setattr(
+            d, "survivor_pause_and_rebuild",
+            lambda *a, **k: calls.__setitem__("survivor", calls["survivor"] + 1),
+        )
+        be._maybe_coordinated_checkpoint(_Opt())
+        return (calls["target"], calls["survivor"])
+
+    # manifest names ranks 1,2 -> target path; ranks 0,3 -> survivor path
+    assert _role_for(1) == (1, 0)
+    assert _role_for(2) == (1, 0)
+    assert _role_for(0) == (0, 1)
+    assert _role_for(3) == (0, 1)
+
+
+def test_no_action_when_trigger_absent(tmp_path, monkeypatch):
+    import fluidcr
+    from fluidcr.backends import pytorch as be
+    from fluidcr import distributed as d
+
+    monkeypatch.setenv("FLUIDCR_DISTRIBUTED", "1")
+    monkeypatch.setenv("FLUIDCR_CHECKPOINT_DIR", str(tmp_path))
+    monkeypatch.setattr(dist, "is_available", lambda: True)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    # Trigger did NOT fire: all_reduce(MAX) returns not-pending.
+    monkeypatch.setattr(be, "_coordinate_checkpoint_request", lambda device, requested: False)
+
+    n = {"calls": 0}
+    monkeypatch.setattr(fluidcr, "perform_checkpoint_and_exit",
+                        lambda *a, **k: n.__setitem__("calls", n["calls"] + 1))
+    monkeypatch.setattr(d, "survivor_pause_and_rebuild",
+                        lambda *a, **k: n.__setitem__("calls", n["calls"] + 1))
+
+    class _Opt:
+        param_groups = [{"params": [torch.zeros(1)]}]
+
+    be._maybe_coordinated_checkpoint(_Opt())
+    assert n["calls"] == 0
+
+
+def test_parse_rank_spec():
     from fluidcr import ctrl
 
+    assert ctrl._parse_rank_spec("all") == "all"
+    assert ctrl._parse_rank_spec("ALL") == "all"
+    assert ctrl._parse_rank_spec("1,2,3") == [1, 2, 3]
+    import pytest
+    with pytest.raises(ValueError):
+        ctrl._parse_rank_spec("")
+
+
+def test_checkpoint_ranks_writes_manifest_and_signals(tmp_path, monkeypatch):
+    import signal as _signal
+    from fluidcr import ctrl
+    from fluidcr import distributed as d
+
+    monkeypatch.setenv("FLUIDCR_CHECKPOINT_DIR", str(tmp_path))
     sent = []
     monkeypatch.setattr(ctrl, "registered_worker_pids", lambda: {111: 222})
     monkeypatch.setattr(ctrl, "_pid_uses_gpu", lambda pid: True)
     monkeypatch.setattr(ctrl.os, "kill", lambda pid, sig: sent.append((pid, sig)))
 
-    ctrl.migrate_local()
-    assert sent == [(222, _signal.SIGUSR2)]
+    results = ctrl.checkpoint_ranks([1, 2])
+
+    assert d.read_migration_targets() == [1, 2]      # manifest written
+    assert sent == [(222, _signal.SIGUSR1)]          # trigger is SIGUSR1
+    assert results[222] == "checkpoint-signalled"
 
 
-def test_resume_all_removes_pause_lock(tmp_path, monkeypatch):
+def test_resume_all_removes_manifest(tmp_path, monkeypatch):
     from fluidcr import ctrl
+    from fluidcr import distributed as d
+
     monkeypatch.setattr(ctrl, "_BASE_DIR", str(tmp_path))
+    monkeypatch.setenv("FLUIDCR_CHECKPOINT_DIR", str(tmp_path))
 
     (tmp_path / "rank0").mkdir()
     (tmp_path / "rank1").mkdir()
-    (tmp_path / "rank0" / "lock").write_text("1")          # target respawn lock
-    (tmp_path / "rank1" / "pause-lock").write_text("2")    # survivor park lock
+    (tmp_path / "rank0" / "lock").write_text("1")
+    (tmp_path / "rank1" / "pause-lock").write_text("2")
+    d.write_manifest([1])
 
-    results = ctrl.resume_all_pending()
+    ctrl.resume_all_pending()
     assert not (tmp_path / "rank0" / "lock").exists()
     assert not (tmp_path / "rank1" / "pause-lock").exists()
-    assert len(results) == 2
+    assert not os.path.exists(d.manifest_path())
 
 
-def test_sigusr2_handler_reinstalled_after_torch(monkeypatch):
-    import signal as _signal
+def test_migrate_command_removed():
+    from fluidcr import ctrl
+
+    assert not hasattr(ctrl, "migrate_local")
+
+
+def test_full_checkpoint_all_ranks_are_targets(tmp_path, monkeypatch):
     import fluidcr
     from fluidcr.backends import pytorch as be
+    from fluidcr import distributed as d
 
-    installed = {}
-    monkeypatch.setattr(_signal, "signal",
-                        lambda s, h: installed.__setitem__(s, h))
-    be._patched = False                      # force re-apply
-    be._apply_patches(None)
-    assert installed.get(_signal.SIGUSR2) is fluidcr._sigusr2_handler
+    monkeypatch.setenv("FLUIDCR_DISTRIBUTED", "1")
+    monkeypatch.setenv("FLUIDCR_CHECKPOINT_DIR", str(tmp_path))
+    d.write_manifest("all")
+
+    monkeypatch.setattr(dist, "is_available", lambda: True)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 4)
+    monkeypatch.setattr(be, "_coordinate_checkpoint_request", lambda device, requested: True)
+
+    class _Opt:
+        param_groups = [{"params": [torch.zeros(1)]}]
+
+    for rank in range(4):
+        calls = {"target": 0, "survivor": 0}
+        monkeypatch.setattr(dist, "get_rank", lambda r=rank: r)
+        monkeypatch.setattr(fluidcr, "perform_checkpoint_and_exit",
+                            lambda *a, **k: calls.__setitem__("target", 1))
+        monkeypatch.setattr(d, "survivor_pause_and_rebuild",
+                            lambda *a, **k: calls.__setitem__("survivor", 1))
+        be._maybe_coordinated_checkpoint(_Opt())
+        assert calls == {"target": 1, "survivor": 0}, f"rank {rank} must be a target under 'all'"
+
+
+def test_empty_manifest_is_noop(tmp_path, monkeypatch):
+    import fluidcr
+    from fluidcr.backends import pytorch as be
+    from fluidcr import distributed as d
+
+    monkeypatch.setenv("FLUIDCR_DISTRIBUTED", "1")
+    monkeypatch.setenv("FLUIDCR_CHECKPOINT_DIR", str(tmp_path))
+    d.write_manifest([])   # empty target list
+
+    monkeypatch.setattr(dist, "is_available", lambda: True)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 4)
+    monkeypatch.setattr(dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(be, "_coordinate_checkpoint_request", lambda device, requested: True)
+
+    n = {"calls": 0}
+    monkeypatch.setattr(fluidcr, "perform_checkpoint_and_exit",
+                        lambda *a, **k: n.__setitem__("calls", n["calls"] + 1))
+    monkeypatch.setattr(d, "survivor_pause_and_rebuild",
+                        lambda *a, **k: n.__setitem__("calls", n["calls"] + 1))
+
+    class _Opt:
+        param_groups = [{"params": [torch.zeros(1)]}]
+
+    be._maybe_coordinated_checkpoint(_Opt())
+    assert n["calls"] == 0   # empty manifest -> no-op, no hang
+
+
+def _run_coord_as_rank(monkeypatch, tmp_path, rank, targets):
+    """Drive _maybe_coordinated_checkpoint as one rank; return the watchdog
+    cancel-call count. perform_checkpoint_and_exit / survivor_pause_and_rebuild
+    are stubbed so the target/survivor branch does not actually exit or park."""
+    import fluidcr
+    from fluidcr.backends import pytorch as be
+    from fluidcr import distributed as d
+
+    monkeypatch.setenv("FLUIDCR_DISTRIBUTED", "1")
+    monkeypatch.setenv("FLUIDCR_CHECKPOINT_DIR", str(tmp_path))
+    d.write_manifest(targets)
+
+    monkeypatch.setattr(dist, "is_available", lambda: True)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda: 4)
+    monkeypatch.setattr(dist, "get_rank", lambda: rank)
+    monkeypatch.setattr(be, "_coordinate_checkpoint_request", lambda device, requested: True)
+
+    cancelled = {"n": 0}
+    monkeypatch.setattr(fluidcr, "cancel_checkpoint_watchdog",
+                        lambda: cancelled.__setitem__("n", cancelled["n"] + 1))
+    monkeypatch.setattr(fluidcr, "perform_checkpoint_and_exit", lambda *a, **k: None)
+    monkeypatch.setattr(d, "survivor_pause_and_rebuild", lambda *a, **k: None)
+
+    class _Opt:
+        param_groups = [{"params": [torch.zeros(1)]}]
+
+    be._maybe_coordinated_checkpoint(_Opt())
+    return cancelled["n"]
+
+
+def test_survivor_cancels_watchdog(tmp_path, monkeypatch):
+    # rank 0 is a survivor under manifest [1,2]; it parks indefinitely, so it MUST
+    # disarm the fire-and-forget SIGUSR1 watchdog or be force-exited after 60s.
+    assert _run_coord_as_rank(monkeypatch, tmp_path, rank=0, targets=[1, 2]) == 1
+
+
+def test_target_keeps_watchdog(tmp_path, monkeypatch):
+    # a target exits promptly; the watchdog must stay armed to guard save/exit.
+    assert _run_coord_as_rank(monkeypatch, tmp_path, rank=1, targets=[1, 2]) == 0
+
+
+def test_empty_manifest_noop_cancels_watchdog(tmp_path, monkeypatch):
+    # empty target set is a no-op that returns to training, so the signalled rank
+    # must disarm its watchdog too.
+    assert _run_coord_as_rank(monkeypatch, tmp_path, rank=0, targets=[]) == 1
+
+
+def test_watchdog_cancel_prevents_force_exit(monkeypatch):
+    import fluidcr
+    import time as _t
+
+    monkeypatch.setattr(fluidcr, "_SIGUSR1_WATCHDOG_TIMEOUT", 1)
+    fluidcr._start_watchdog_thread()
+    assert fluidcr._active_watchdog_cancel is not None
+    fluidcr.cancel_checkpoint_watchdog()
+    assert fluidcr._active_watchdog_cancel.is_set()
+    # Outlive the (now-cancelled) 1s timeout: if cancellation were broken the
+    # watchdog would os._exit(99) here and crash the test process.
+    _t.sleep(1.3)

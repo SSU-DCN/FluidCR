@@ -1,9 +1,109 @@
-"""Survivor-side helpers for partial migration (pause + NCCL/DDP rebuild)."""
+"""Survivor-side helpers for partial migration (pause + NCCL/DDP rebuild).
 
+Also owns the shared migration *manifest* -- the JSON file that declares which
+ranks are targets for a coordinated action. The manifest is the single source of
+truth for role assignment, replacing per-rank signal inference (which raced when
+more than one rank was a target).
+"""
+
+import json
 import os
+import tempfile
 import time
 import weakref
-from typing import Any, List, Tuple
+from typing import Any, List, Tuple, Union
+
+_MANIFEST_NAME = "migration-manifest.json"
+
+# A parsed manifest target set: the sentinel "all" or an explicit list of ranks.
+Targets = Union[str, List[int]]
+
+
+def _base_dir() -> str:
+    """Shared PVC root common to every rank (parent of the per-rank dirs).
+
+    Prefers the explicit ``FLUIDCR_CHECKPOINT_DIR``; otherwise derives it from the
+    per-rank ``FLUIDCR_CHECKPOINT_PATH`` (``<base>/rankN/latest.pt`` -> ``<base>``).
+    """
+    d = os.environ.get("FLUIDCR_CHECKPOINT_DIR")
+    if d:
+        return d
+    ckpt = os.environ.get("FLUIDCR_CHECKPOINT_PATH")
+    if ckpt:
+        return os.path.dirname(os.path.dirname(ckpt))
+    return "/checkpoint"
+
+
+def manifest_path() -> str:
+    """Absolute path to the shared migration manifest."""
+    return os.path.join(_base_dir(), _MANIFEST_NAME)
+
+
+def write_manifest(targets: Targets) -> str:
+    """Atomically write the manifest declaring the target set.
+
+    ``targets`` is either the string ``"all"`` or a list of rank ints. Writes to a
+    temp file in the same directory, fsyncs, then ``os.replace`` so readers never
+    observe a partial file. Returns the manifest path.
+    """
+    path = manifest_path()
+    parent = os.path.dirname(path)
+    if parent and not os.path.isdir(parent):
+        os.makedirs(parent, exist_ok=True)
+    payload = {"targets": "all" if targets == "all" else [int(r) for r in targets]}
+    fd, tmp = tempfile.mkstemp(dir=parent, prefix=".manifest-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as fh:
+            json.dump(payload, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    return path
+
+
+def read_migration_targets() -> Targets:
+    """Read the manifest. Returns ``"all"`` or a list of rank ints.
+
+    A missing or unparseable manifest defaults to ``"all"`` (full checkpoint) --
+    a bare trigger with no manifest means "everyone checkpoints".
+    """
+    try:
+        with open(manifest_path()) as fh:
+            data = json.load(fh)
+    except (FileNotFoundError, ValueError):
+        return "all"
+    t = data.get("targets", "all")
+    if t == "all":
+        return "all"
+    if isinstance(t, list):
+        try:
+            return [int(r) for r in t]
+        except (TypeError, ValueError):
+            return "all"
+    return "all"
+
+
+def rank_is_target(rank: int, targets: Targets) -> bool:
+    """True if this rank should take the target (save+free+exit) path."""
+    return targets == "all" or rank in targets
+
+
+def is_full(targets: Targets, world_size: int) -> bool:
+    """True if the target set covers the whole world (equivalent to full checkpoint).
+
+    Ranks outside ``[0, world_size)`` are ignored so a typo cannot mask fullness.
+    """
+    if targets == "all":
+        return True
+    valid = {r for r in targets if 0 <= r < world_size}
+    return valid >= set(range(world_size))
+
 
 # Recorded DDP wrappers: (weakref to wrapper, positional args after module, kwargs)
 _ddp_records: List[Tuple[Any, tuple, dict]] = []

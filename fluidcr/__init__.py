@@ -36,8 +36,7 @@ import os
 import signal
 import sys
 import threading
-import time
-from typing import Any, Iterable, Iterator, Tuple
+from typing import Any, Iterable, Iterator, Optional, Tuple
 
 from fluidcr._config import CHECKPOINT_PATH, EXIT_CODE, log, warn
 from fluidcr._hook import install_hook
@@ -407,6 +406,14 @@ _SIGUSR1_WATCHDOG_TIMEOUT: int = int(
 )
 
 
+# The currently-armed watchdog's cancel switch. A survivor (partial migration)
+# that safely rendezvouses at the step boundary and then parks indefinitely must
+# cancel the watchdog via ``cancel_checkpoint_watchdog`` so the 60s force-exit does
+# not kill it. A target/full-checkpoint rank leaves it armed -- it guards the
+# save/release/exit from hanging inside HAMi.
+_active_watchdog_cancel: Optional[threading.Event] = None
+
+
 def _start_watchdog_thread() -> None:
     """Spawn a daemon thread that forcibly exits after the watchdog timeout.
 
@@ -418,14 +425,23 @@ def _start_watchdog_thread() -> None:
       bytecode boundary is reached.  ``os._exit`` is therefore never called
       and the process hangs forever.
 
-      A daemon thread calling ``time.sleep`` releases the GIL during the
-      sleep; CUDA C calls also release the GIL while waiting on streams,
-      so the watchdog thread CAN reacquire the GIL when its timer
-      expires and call ``os._exit`` directly -- bypassing Python's
-      signal-handler machinery entirely.
+      A daemon thread waiting on an Event releases the GIL while it waits;
+      CUDA C calls also release the GIL while waiting on streams, so the
+      watchdog thread CAN reacquire the GIL when its timer expires and call
+      ``os._exit`` directly -- bypassing Python's signal-handler machinery
+      entirely.
+
+    The wait is cancellable: a survivor cancels it once it has rendezvoused
+    (see ``cancel_checkpoint_watchdog``), because a survivor parks for an
+    unbounded time by design and must not be force-exited.
     """
+    global _active_watchdog_cancel
+    cancel = threading.Event()
+    _active_watchdog_cancel = cancel
+
     def _watchdog() -> None:
-        time.sleep(_SIGUSR1_WATCHDOG_TIMEOUT)
+        if cancel.wait(_SIGUSR1_WATCHDOG_TIMEOUT):
+            return  # cancelled: this rank rendezvoused and is parking as a survivor
         warn(
             f"Checkpoint watchdog fired after {_SIGUSR1_WATCHDOG_TIMEOUT}s -- "
             "forcing exit."
@@ -433,6 +449,20 @@ def _start_watchdog_thread() -> None:
         os._exit(EXIT_CODE)
 
     threading.Thread(target=_watchdog, daemon=True).start()
+
+
+def cancel_checkpoint_watchdog() -> None:
+    """Cancel the armed SIGUSR1 watchdog, if any.
+
+    Called by a rank that has safely rendezvoused at the coordinated step
+    boundary and will NOT exit -- a partial-migration survivor (which parks and
+    keeps its VRAM) or a no-op round (empty target set). Without this, the
+    fire-and-forget watchdog would force-exit the rank ~60s after the signal,
+    killing a survivor that is supposed to stay resident.
+    """
+    cancel = _active_watchdog_cancel
+    if cancel is not None:
+        cancel.set()
 
 
 # ---------------------------------------------------------------------------
@@ -473,38 +503,13 @@ def checkpoint_requested() -> bool:
     return _checkpoint_requested.is_set()
 
 
-# Partial-migration target flag (set by SIGUSR2). A rank with this flag is the
-# rank whose GPU will be freed; every other rank becomes a survivor (inferred).
-_migrate_requested = threading.Event()
-
-
-def request_migrate() -> None:
-    """Record that SIGUSR2 marked this rank as the partial-migration target."""
-    _migrate_requested.set()
-
-
-def migrate_requested() -> bool:
-    """True if SIGUSR2 marked this rank as the partial-migration target."""
-    return _migrate_requested.is_set()
-
-
 def clear_migration_flags() -> None:
-    """Reset both migration flags (used after a coordinated action completes)."""
-    _checkpoint_requested.clear()
-    _migrate_requested.clear()
+    """Reset the coordination trigger after a coordinated action completes.
 
-
-def local_migration_intent() -> int:
-    """This rank's intent code: 0=none, 1=full checkpoint, 2=partial target.
-
-    Partial (2) takes precedence over full (1) so a doubly-signalled rank is
-    treated as a target rather than silently exiting.
+    Called by a survivor after it rebuilds so the trigger does not immediately
+    re-fire on the next optimizer step.
     """
-    if _migrate_requested.is_set():
-        return 2
-    if _checkpoint_requested.is_set():
-        return 1
-    return 0
+    _checkpoint_requested.clear()
 
 
 def distributed_checkpoint_enabled() -> bool:
@@ -588,34 +593,6 @@ def _sigusr1_handler(signum: int, frame: Any) -> None:
 
 if hasattr(signal, "SIGUSR1"):
     signal.signal(signal.SIGUSR1, _sigusr1_handler)
-
-
-def _sigusr2_handler(signum: int, frame: Any) -> None:
-    """Partial migration: mark this rank as the target, defer to step boundary.
-
-    Like SIGUSR1 in distributed mode, this only sets a flag. The optimizer-step
-    hook performs the coordinated drain/save/exit once all ranks agree. Partial
-    migration is only meaningful in distributed mode.
-    """
-    if not distributed_checkpoint_enabled():
-        log(
-            "SIGUSR2 received but FLUIDCR_DISTRIBUTED is not set -- ignoring "
-            "(partial migration requires distributed training)."
-        )
-        return
-    backend = get_active()
-    if backend is None:
-        log("SIGUSR2 received but no ML framework imported -- ignoring.")
-        return
-    log(
-        "SIGUSR2 received. Marked as partial-migration target; deferring to the "
-        "next optimizer-step boundary."
-    )
-    request_migrate()
-
-
-if hasattr(signal, "SIGUSR2"):
-    signal.signal(signal.SIGUSR2, _sigusr2_handler)
 
 
 # ---------------------------------------------------------------------------

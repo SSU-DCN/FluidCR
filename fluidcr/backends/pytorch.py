@@ -443,27 +443,18 @@ def _coordinate_checkpoint_request(device: Any, requested: bool) -> bool:
     return bool(flag.item())
 
 
-def _coordinate_migration_mode(device: Any, intent_local: int) -> int:
-    """All-reduce(MAX) the per-rank migration intent code.
-
-    intent_local / return value: 0=none, 1=full checkpoint, 2=partial migration.
-    Issued at the optimizer-step boundary so every rank calls it in lockstep.
-    """
-    import torch
-    import torch.distributed as dist
-
-    code = torch.tensor([int(intent_local)], device=device, dtype=torch.int32)
-    dist.all_reduce(code, op=dist.ReduceOp.MAX)
-    return int(code.item())
-
-
 def _maybe_coordinated_checkpoint(opt: Any) -> None:
-    """At each optimizer-step boundary, agree across ranks on the action.
+    """At each optimizer-step boundary, coordinate a manifest-driven action.
 
     Runs every step in distributed mode (the collective must be issued by every
-    rank in lockstep). Modes: 0=continue, 1=full (all save+exit, Phase 1),
-    2=partial (the target saves+frees+exits; survivors pause and rebuild NCCL
-    while keeping model/optimizer in VRAM).
+    rank in lockstep). One tiny ``all_reduce(MAX)`` propagates the "coordinate
+    now" trigger; when it fires, every rank reads the shared manifest and diverges
+    by role:
+      * target rank  -> save, free GPU, exit(99)   (full checkpoint if all ranks
+                                                     are targets)
+      * survivor     -> pause, keep VRAM, rebuild NCCL + DDP
+    The manifest (not the signal) decides roles, so any number of targets is
+    handled without a signalling race.
     """
     import fluidcr
 
@@ -476,30 +467,47 @@ def _maybe_coordinated_checkpoint(opt: Any) -> None:
         return
 
     device = _device_for_optimizer(opt)
-    intent_local = fluidcr.local_migration_intent()
     try:
-        mode = _coordinate_migration_mode(device, intent_local)
+        pending = _coordinate_checkpoint_request(device, fluidcr.checkpoint_requested())
     except Exception as exc:
-        warn(f"migration coordination all-reduce failed: {exc}")
+        warn(f"checkpoint coordination all-reduce failed: {exc}")
         return
 
-    if mode == 0:
+    if not pending:
         return
 
-    if mode == 1:
-        log("Coordinated full checkpoint: all ranks save and exit together.")
+    from fluidcr.distributed import (
+        is_full,
+        rank_is_target,
+        read_migration_targets,
+        survivor_pause_and_rebuild,
+    )
+
+    targets = read_migration_targets()
+    if isinstance(targets, list) and not targets:
+        warn("Migration triggered but manifest target list is empty -- no-op.")
+        # This rank rendezvoused and will keep training, not exit -- so if it was
+        # the signalled rank, disarm the watchdog before it force-exits us.
+        fluidcr.cancel_checkpoint_watchdog()
+        fluidcr.clear_migration_flags()
+        return
+
+    rank = dist.get_rank()
+    world_size = dist.get_world_size()
+
+    if rank_is_target(rank, targets):
+        if is_full(targets, world_size):
+            log("Coordinated full checkpoint: this rank saves and exits.")
+        else:
+            log(f"Partial migration: rank {rank} is a target -- save, free GPU, exit.")
         fluidcr.perform_checkpoint_and_exit(_active_backend_for_exit())
         return
 
-    # mode == 2: partial migration
-    if intent_local == 2:
-        log("Partial migration: this rank is the target -- save, free GPU, exit.")
-        fluidcr.perform_checkpoint_and_exit(_active_backend_for_exit())
-        return
-
-    log("Partial migration: this rank is a survivor -- pause and rebuild NCCL.")
-    from fluidcr.distributed import survivor_pause_and_rebuild
-
+    # Survivor: this rank parks for an unbounded time keeping its VRAM. If it was
+    # the rank that received SIGUSR1, its watchdog would otherwise force-exit it
+    # after the timeout -- disarm it now that we have safely rendezvoused.
+    fluidcr.cancel_checkpoint_watchdog()
+    log(f"Partial migration: rank {rank} is a survivor -- pause and rebuild NCCL.")
     survivor_pause_and_rebuild()
 
 
@@ -567,12 +575,9 @@ def _apply_patches(_module: Any) -> None:
     try:
         import signal as _signal
         from fluidcr import _sigusr1_handler as _fluidcr_handler  # noqa: WPS433
-        from fluidcr import _sigusr2_handler as _fluidcr_handler2  # noqa: WPS433
 
         if hasattr(_signal, "SIGUSR1"):
             _signal.signal(_signal.SIGUSR1, _fluidcr_handler)
-        if hasattr(_signal, "SIGUSR2"):
-            _signal.signal(_signal.SIGUSR2, _fluidcr_handler2)
     except Exception as exc:  # pragma: no cover - defensive
         log(f"Could not re-install signal handlers: {exc}", level="DEBUG")
 

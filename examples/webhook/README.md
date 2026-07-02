@@ -34,7 +34,7 @@ Because the pod runs under the package launcher (`fluidcr-launcher`), each
 worker registers itself, so the CLI tools work directly inside the container:
 
 ```bash
-kubectl exec -it fluidcr-demo-train -n fluidcr-demo -- fluidcr-ctrl checkpoint --all
+kubectl exec -it fluidcr-demo-train -n fluidcr-demo -- fluidcr-ctrl checkpoint --rank all
 # resume after the external controller has snapshotted:
 kubectl exec -it fluidcr-demo-train -n fluidcr-demo -- fluidcr-ctrl resume --all
 ```

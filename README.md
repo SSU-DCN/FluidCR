@@ -87,7 +87,7 @@ From this repository:
 5. Trigger checkpoint from outside the pod:
    - Prefer using the `fluidcr-ctrl` CLI, which also exposes a REST API inside the Pod:
      - All workers using the GPU:  
-       `kubectl exec ... -- fluidcr-ctrl checkpoint --all`
+       `kubectl exec ... -- fluidcr-ctrl checkpoint --rank all`
      - Specific PID(s):  
        `kubectl exec ... -- fluidcr-ctrl checkpoint --pid <pid1> <pid2> ...`
    - Under the hood this sends `SIGUSR1` to the worker PID(s) and waits until
@@ -105,7 +105,7 @@ inside the container (default `0.0.0.0:8298`, configurable via
   - Trigger checkpoint for all GPU-using or worker processes:
 
     ```bash
-    fluidcr-ctrl checkpoint --all
+    fluidcr-ctrl checkpoint --rank all
     ```
 
   - Trigger checkpoint for specific worker PID(s):

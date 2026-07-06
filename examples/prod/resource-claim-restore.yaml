@@ -13,4 +13,4 @@ spec:
           deviceClassName: gpu.nvidia.com
           selectors:
           - cel:
-              expression: device.attributes["gpu.nvidia.com"].uuid == "GPU-4abb9cb6-dae8-dd06-8b5c-f41d131260fb"
+              expression: device.attributes["gpu.nvidia.com"].uuid == "GPU-e92160ac-3435-0a32-d8da-387b7818059e"

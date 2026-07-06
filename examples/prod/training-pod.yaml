@@ -3,6 +3,8 @@ kind: Pod
 metadata:
   name: fluidcr-train-pip
   namespace: fluidcr-demo
+  annotations:
+    fluidcr.dcnlab.com/inject: "true"
 spec:
   runtimeClassName: nvidia-cdi
   restartPolicy: Never
@@ -11,7 +13,7 @@ spec:
       resourceClaimName: shared-time-slicing-gpu
   containers:
   - name: trainer
-    image: docker.io/deepspeed/deepspeed:v072_torch112_cu117
+    image: 192.168.40.246:30080/gpu-images/deepspeed:v072_torch112_cu117
     imagePullPolicy: IfNotPresent
     command: ["/bin/bash", "-c"]
     args:

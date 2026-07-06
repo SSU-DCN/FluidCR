@@ -4,7 +4,7 @@ metadata:
   name: fluidcr-restore-demo
   namespace: fluidcr-demo
   annotations:
-    checkpoint-restore.crio.io/trainer: "/var/lib/kubelet/checkpoints/checkpoint-fluidcr-train-pip_fluidcr-demo-trainer-2026-02-12T17:07:15+09:00.tar"
+    checkpoint-restore.crio.io/trainer: "/var/lib/kubelet/checkpoints/checkpoint-fluidcr-train-pip_fluidcr-demo-trainer-2026-07-05T21:35:41+09:00.tar"
     # checkpoint-restore.crio.io/trainer: "/var/lib/kubelet/checkpoints/checkpoint-fluidcr-train-demo_fluidcr-demo-trainer-2026-02-11T18:03:39+09:00.tar"
 spec:
   runtimeClassName: nvidia-cdi
@@ -14,7 +14,7 @@ spec:
       resourceClaimName: shared-time-slicing-gpu-restore
   containers:
   - name: trainer
-    image: docker.io/deepspeed/deepspeed:v072_torch112_cu117
+    image: 192.168.40.246:30080/gpu-images/deepspeed:v072_torch112_cu117
     imagePullPolicy: IfNotPresent
     command: ["/bin/bash", "-c"]
     args:

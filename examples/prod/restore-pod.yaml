@@ -4,7 +4,16 @@ metadata:
   name: fluidcr-restore-demo
   namespace: fluidcr-demo
   annotations:
-    checkpoint-restore.crio.io/trainer: "/var/lib/kubelet/checkpoints/checkpoint-fluidcr-train-pip_fluidcr-demo-trainer-2026-07-05T21:35:41+09:00.tar"
+    # The checkpoint was taken from a webhook-injected training pod, so its CRIU
+    # image depends on the /opt/fluidcr payload bind mount. The restore pod must
+    # reproduce that exact mount or CRIU fails with:
+    #   "Missing bind mounts during restore from path: /opt/fluidcr"
+    #   "criu failed: type RESTORE errno 0"
+    # Opting in re-runs the same webhook injection (fluidcr-payload init container
+    # + /opt/fluidcr volume). The rewritten entrypoint/env are harmless on restore
+    # because CRIU resumes from memory instead of re-executing the command.
+    fluidcr.dcnlab.com/inject: "true"
+    checkpoint-restore.crio.io/trainer: "/var/lib/kubelet/checkpoints/checkpoint-fluidcr-train-pip_fluidcr-demo-trainer-2026-08-01T15:41:54+09:00.tar"
     # checkpoint-restore.crio.io/trainer: "/var/lib/kubelet/checkpoints/checkpoint-fluidcr-train-demo_fluidcr-demo-trainer-2026-02-11T18:03:39+09:00.tar"
 spec:
   runtimeClassName: nvidia-cdi

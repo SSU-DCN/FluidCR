@@ -1,0 +1,136 @@
+# Standalone restore of the rank-1 DDP worker that was checkpointed while it
+# was still part of the fluidcr-ddp-ray RayCluster (see rayjob.yaml). Once the
+# RayJob completed, KubeRay stopped syncing rayjob.yaml edits down to the live
+# RayCluster, so restoring rank-1 back into the group isn't possible by editing
+# rayjob.yaml -- this recreates rank-1's exact pod spec as a bare Pod instead.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: fluidcr-ddp-ray-rank1-restore
+  namespace: fluidcr-demo
+  labels:
+    app: fluidcr-ddp
+    fluidcr-rank: "1"
+  annotations:
+    # The checkpoint was taken from a webhook-injected pod, so its CRIU image
+    # depends on the /opt/fluidcr payload bind mount. Reproduce it or restore
+    # fails with "Missing bind mounts ... /opt/fluidcr" / "criu failed: type
+    # RESTORE errno 0" (see examples/prod/restore-pod.yaml).
+    fluidcr.dcnlab.com/inject: "true"
+    checkpoint-restore.crio.io/trainer: "/var/lib/kubelet/checkpoints/checkpoint-fluidcr-ddp-ray-hjf9b-rank-1-worker-wfqhz_fluidcr-demo-trainer-2026-08-01T17:08:18+09:00.tar"
+spec:
+  # The CRIU archive only exists in gpu-1's local kubelet checkpoints dir --
+  # this is a multi-node cluster, so the restore pod must be pinned there
+  # (rank-0/rank-2's V100 ResourceClaims also resolved to node gpu-1).
+  # NOTE: must be nodeSelector, not spec.nodeName -- nodeName bypasses the
+  # scheduler entirely, and DRA allocates ResourceClaimTemplate-derived claims
+  # in the scheduler's Reserve/PreBind phase. A pod with nodeName set never
+  # goes through scheduling, so its claim is created but never allocated and
+  # kubelet hangs forever on "ResourceClaim not created yet".
+  nodeSelector:
+    kubernetes.io/hostname: gpu-1
+  runtimeClassName: nvidia-cdi
+  restartPolicy: Never
+  resourceClaims:
+    - name: gpu
+      resourceClaimTemplateName: fluidcr-ddp-gpu-template
+
+  containers:
+    - name: trainer
+      image: 192.168.40.246:30080/anhvt/raytrain_base:v8
+      imagePullPolicy: IfNotPresent
+
+      # Args are NOT re-executed on restore -- CRIU resumes the process from
+      # its memory image. Kept identical to rank-1's spec in rayjob.yaml so the
+      # container CRIU restores into matches what was checkpointed.
+      command: ["/bin/bash", "-c"]
+      args:
+        - |
+          set -e
+
+          echo "--> Installing FluidCR from local wheel + transformers..."
+          pip install /dist/fluidcr-*.whl 'transformers>=4.40.0'
+
+          mkdir -p "$(dirname "$FLUIDCR_CHECKPOINT_PATH")"
+
+          echo "[Rank $RANK] waiting for MASTER_ADDR=$MASTER_ADDR ..."
+          until getent hosts "$MASTER_ADDR" >/dev/null; do sleep 2; done
+          echo "[Rank $RANK] MASTER_ADDR resolved."
+
+          echo "--> Rank $RANK launching fluidcr-launcher"
+          exec fluidcr-launcher --debug python -u /workspace/train_ddp.py
+
+      # Must match rank-1's original env exactly: fluidcr-ctrl (run later via
+      # `kubectl exec`) reads FLUIDCR_CHECKPOINT_PATH to find the lock file.
+      env:
+        - name: OMP_NUM_THREADS
+          value: "1"
+        - name: NCCL_DEBUG
+          value: "INFO"
+        - name: NCCL_SOCKET_IFNAME
+          value: "eth0"
+        - name: RANK
+          value: "1"
+        - name: WORLD_SIZE
+          value: "3"
+        - name: LOCAL_RANK
+          value: "0"
+        - name: MASTER_ADDR
+          value: "fluidcr-master-svc.fluidcr-demo.svc.cluster.local"
+        - name: MASTER_PORT
+          value: "29500"
+        - name: FLUIDCR_DISTRIBUTED
+          value: "1"
+        - name: FLUIDCR_CHECKPOINT_PATH
+          value: "/checkpoint/rank1/latest.pt"
+        - name: FLUIDCR_REGISTRY_DIR
+          value: "/tmp/fluidcr-workers"
+
+      resources:
+        requests:
+          cpu: "4"
+          memory: "16Gi"
+        limits:
+          cpu: "4"
+          memory: "16Gi"
+        claims:
+          - name: gpu
+
+      ports:
+        - name: rendezvous
+          containerPort: 29500
+        - name: fluidcr-ctrl
+          containerPort: 8298
+
+      livenessProbe:
+        tcpSocket:
+          port: 8298
+        initialDelaySeconds: 60
+        periodSeconds: 10
+        failureThreshold: 360
+      readinessProbe:
+        tcpSocket:
+          port: 8298
+        initialDelaySeconds: 30
+        periodSeconds: 10
+        failureThreshold: 5
+
+      volumeMounts:
+        - name: workspace
+          mountPath: /workspace
+        - name: checkpoint
+          mountPath: /checkpoint
+        - name: fluidcr-dist
+          mountPath: /dist
+
+  volumes:
+    - name: workspace
+      configMap:
+        name: fluidcr-ddp-train-script
+    - name: checkpoint
+      persistentVolumeClaim:
+        claimName: fluidcr-checkpoint-shared
+    - name: fluidcr-dist
+      hostPath:
+        path: /home/ubuntu/anhvt/code/FluidCR/dist
+        type: Directory

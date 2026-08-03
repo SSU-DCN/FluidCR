@@ -51,7 +51,7 @@ spec:
       # ====================== RANK 0 (MASTER) ==============================
       - groupName: rank-0
         replicas: 1
-        minReplicas: 1
+        minReplicas: 0
         maxReplicas: 1
         rayStartParams:
           num-gpus: "1"
@@ -180,7 +180,7 @@ spec:
       # ====================== RANK 1 ======================================
       - groupName: rank-1
         replicas: 1
-        minReplicas: 1
+        minReplicas: 0
         maxReplicas: 1
         rayStartParams:
           num-gpus: "1"
@@ -302,7 +302,7 @@ spec:
       # ====================== RANK 1 ======================================
       - groupName: rank-2
         replicas: 1
-        minReplicas: 1
+        minReplicas: 0
         maxReplicas: 1
         rayStartParams:
           num-gpus: "1"

@@ -581,6 +581,29 @@ def _apply_patches(_module: Any) -> None:
     except Exception as exc:  # pragma: no cover - defensive
         log(f"Could not re-install signal handlers: {exc}", level="DEBUG")
 
+    # -- torch.distributed.init_process_group (generation-scoped rendezvous) --
+    # A migration target comes back as a brand-new process and calls
+    # init_process_group itself, while survivors rebuild in place.  Both must land
+    # on the same store key namespace for the round, and it must not be the
+    # namespace of the communicator that was just destroyed -- see
+    # fluidcr.distributed.generation_scoped_store for why reusing it makes NCCL
+    # bootstrap against a dead socket.
+    import torch.distributed as _dist
+
+    _original_init_pg = _dist.init_process_group
+
+    @functools.wraps(_original_init_pg)
+    def _patched_init_process_group(*args: Any, **kwargs: Any) -> Any:
+        from fluidcr.distributed import scope_init_process_group_kwargs
+
+        try:
+            kwargs = scope_init_process_group_kwargs(args, kwargs)
+        except Exception as exc:  # pragma: no cover - defensive
+            warn(f"could not scope rendezvous to the migration generation: {exc}")
+        return _original_init_pg(*args, **kwargs)
+
+    _dist.init_process_group = _patched_init_process_group  # type: ignore[assignment]
+
     # -- nn.Module.__init__ -------------------------------------------------
     _original_module_init = nn.Module.__init__
 

@@ -250,8 +250,9 @@ def checkpoint_pids(
     # ``--pid`` means a full checkpoint of the whole world; write an "all"
     # manifest so a leftover partial manifest from an aborted round cannot make
     # this trigger act as a partial migration (spec: --pid degrades to full).
-    from fluidcr.distributed import write_manifest
+    from fluidcr.distributed import bump_generation, write_manifest
 
+    bump_generation()
     write_manifest("all")
 
     results: Dict[int, str] = {}
@@ -310,13 +311,19 @@ def _parse_rank_spec(spec: str):
 def checkpoint_ranks(targets) -> Dict[int, str]:
     """Declare a coordinated action: write the manifest, then trigger it.
 
-    ``targets`` is the ``"all"`` sentinel or a list of rank ints. Writes the shared
-    manifest first (so every rank observes it), then sends SIGUSR1 to the local GPU
-    worker(s) as the trigger. The signal need only reach one pod -- ``all_reduce``
-    propagates "pending" to the whole world and the manifest decides roles.
-    """
-    from fluidcr.distributed import write_manifest
+    ``targets`` is the ``"all"`` sentinel or a list of rank ints. Advances the shared
+    generation and writes the manifest first (so every rank observes both), then
+    sends SIGUSR1 to the local GPU worker(s) as the trigger. The signal need only
+    reach one pod -- ``all_reduce`` propagates "pending" to the whole world and the
+    manifest decides roles.
 
+    Order matters: the generation must be on the PVC before any rank can act on the
+    trigger, or a survivor could rebuild its process group on the outgoing
+    generation's rendezvous keys.
+    """
+    from fluidcr.distributed import bump_generation, write_manifest
+
+    bump_generation()
     write_manifest(targets)
     workers = registered_worker_pids()
     results: Dict[int, str] = {}
@@ -390,6 +397,12 @@ def resume_all_pending() -> Dict[str, str]:
     ``FLUIDCR_CHECKPOINT_DIR`` is unset and the PVC is not rooted at
     ``/checkpoint``. One call from any pod unblocks the whole world and clears the
     manifest so a stale target set cannot leak into a later round.
+
+    Deliberately leaves ``migration-generation`` in place: the counter must stay
+    monotonic for the lifetime of the rank-0 store server. Resetting it would point
+    the next rebuild back at generation 0's rendezvous keys -- which that server
+    still holds -- reintroducing the stale-``ncclUniqueId`` failure this counter
+    exists to prevent.
 
     Returns a mapping of removed path -> status.
     """

@@ -173,11 +173,10 @@ subcommand and the `checkpoint --all` flag.
   `rebuild_tracked_ddp`, rendezvous) is **unchanged** — it already handles K
   targets.
 
-## 7. Rendezvous (unchanged from the MVP)
+## 7. Rendezvous (generation-scoped)
 
 The pod is never recreated, so `master-svc` stays valid and `init_process_group`
-re-forms the world at the same address with the unchanged `WORLD_SIZE = N`,
-blocking until all N ranks (survivors + respawned targets) rejoin.
+re-forms the world at the same address with the unchanged `WORLD_SIZE = N`.
 
 - Targets not including rank 0: rank 0 keeps hosting the c10d TCPStore throughout.
 - Rank 0 among the targets (or rank 0 a survivor that re-inits): resume rank 0
@@ -186,6 +185,58 @@ blocking until all N ranks (survivors + respawned targets) rejoin.
 
 This is orthogonal to K: freeing several ranks keeps `WORLD_SIZE` fixed (targets
 respawn in place), so it is **not** elastic world-size.
+
+**The address staying valid is not sufficient — the key namespace must change.**
+The MVP assumed re-init simply "blocks until all N ranks rejoin". It does not:
+
+- `rendezvous._create_c10d_store` builds rank-0's `TCPStore` with
+  `multi_tenant=True`, so `destroy_process_group()` + re-init hands back the *same*
+  server, with every key from the previous round still set.
+- `destroy_process_group()` resets `_world.group_count = 0`, so the rebuilt default
+  PG gets the same `PrefixStore` name as the first one.
+- `ProcessGroupNCCL`'s `ncclCommCounter_` restarts at 0, so the key holding the
+  `ncclUniqueId` is byte-identical to the previous round's.
+
+`broadcastUniqueNCCLID` therefore finds the key already populated and `get()`
+returns the **stale** ID instead of blocking. A non-root survivor bootstraps against
+the root's already-destroyed socket and dies with
+`socketPollConnect: ... Connection refused` → `ncclRemoteError`. The root is
+unaffected because it *writes* that key, so the failure presents as "only rank N is
+broken" — and a target that happens to arrive after the root republished the key
+succeeds, making it look intermittent.
+
+Fix: a shared monotonic **generation** at `<base>/migration-generation`, advanced by
+`ctrl` once per round *before* the manifest is written. Every rank derives its store
+as `PrefixStore("default_pg", PrefixStore(f"fluidcr-gen{N}", <TCPStore>))`, so each
+round gets a virgin namespace and `get()` blocks as the protocol assumes. Survivors
+apply it in `_reinit_process_group`; restored targets get it from a patch on
+`torch.distributed.init_process_group` (they call it themselves, from a fresh
+process, and must land on the same namespace).
+
+`N` is seeded from the wall clock (`max(previous + 1, int(time.time()))`), not
+counted 1, 2, 3. A small counter is unsafe against losing the file: wiping the PVC
+while rank 0 keeps running restarts it at 1, and rank-0's live store server still
+holds generation 1's keys. Rounds are seconds-to-minutes apart, so a clock seed
+clears every namespace an earlier round used. `fluidcr-ctrl resume --all` also leaves
+the file alone.
+
+### 7.1 Why rank 0 as a *target* is the safe case
+
+Counter-intuitively, migrating rank 0 is safer than migrating anyone else:
+
+- Rank-0 a **target**: its worker exits, so the TCPStore server it hosted dies with
+  it. The restored worker starts a brand-new, *empty* server — no stale keys can
+  exist, independent of the generation scoping. Survivors are parked on `pause-lock`
+  (a file on the PVC), not blocked inside the store, and only re-init after the
+  operator removes the pause-locks, by which point rank 0 is back. Out of order is
+  still fine: a TCPStore *client* retries while the server is absent.
+- Rank-0 a **survivor**: its store server survives `destroy_process_group()` and
+  keeps every previous key. This is the case that needs §7's generation scoping, and
+  the one that produced the `Connection refused` failure.
+
+So the store host dying is a feature of this flow, not a hazard. What is still
+unhandled is a target set that includes rank 0 *and* expects survivors to re-init
+before rank 0 is restored for longer than the store client's retry budget.
 
 ## 8. Manual operator flow
 

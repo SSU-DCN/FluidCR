@@ -1,0 +1,481 @@
+# Bare RayCluster equivalent of rayjob.yaml -- same three DDP rank pods, no
+# RayJob wrapper.
+#
+# WHY DROP THE RayJob
+#   * Its head pod runs `ray start --head` and then sits idle; the RayJob
+#     entrypoint (`sleep infinity`) runs as a Ray driver on that head and does
+#     no training.
+#   * It creates an extra submitter Job pod that blocks forever streaming logs
+#     from that sleeping driver.
+#   * Every worker overrides `command`, so no worker ever runs `ray start` or
+#     joins the Ray cluster. Ray contributes nothing at training runtime:
+#     rendezvous is a plain headless Service (master-svc.yaml), not Ray's
+#     internal KV.
+#   * The RayJob controller owns the RayCluster it creates, so the live cluster
+#     name carries a random suffix (fluidcr-ddp-ray-h4s2g) that changes on every
+#     resubmit, and edits to rayjob.yaml stop reaching the live RayCluster once
+#     the job leaves the running state -- see the header of
+#     restore-rank1-pod-in-cluster.yaml, which exists only because of that.
+#
+# WHAT CHANGED vs rayjob.yaml
+#   * kind: RayJob -> RayCluster; spec.rayClusterSpec promoted to spec.
+#   * entrypoint + shutdownAfterJobFinishes dropped (no job, no submitter pod).
+#   * Cluster name is exactly `fluidcr-ddp`: deterministic, so the
+#     checkpoint/restore commands below can hardcode it instead of looking it up.
+#   * Worker `rayStartParams` dropped -- dead config, `ray start` never runs.
+#
+# WHAT DID NOT CHANGE
+#   * The RayCluster controller creates worker pods as BARE PODS owned directly
+#     by the RayCluster (no Deployment / ReplicaSet / StatefulSet in between).
+#   * KubeRay reconciles pod COUNT only; it does not roll pods when just the
+#     template changes. So `replicas: 1 -> 0 -> 1` is still the only way to make
+#     a rank's pod be recreated with a new checkpoint-restore.crio.io annotation.
+#   * KubeRay still injects an emptyDir at /dev/shm (sized to the container
+#     memory limit) into every worker pod. Any hand-written restore Pod must
+#     reproduce it or CRIU fails with "Missing bind mounts during restore".
+#
+# WHY THE HEAD IS KEPT
+#   KubeRay injects a `wait-gcs-ready` init container into worker pods that
+#   blocks until the head's GCS answers on :6379, so the head is a startup
+#   dependency even though it does no training -- and it sits on the restore
+#   path too, since a recreated pod must clear that init container before CRIU
+#   restores the `trainer` container. To drop the head, first set
+#   ENABLE_INIT_CONTAINER_INJECTION=false on the kuberay-operator Deployment.
+#   Confirm what is actually injected with:
+#     kubectl get pod -n fluidcr-demo -l fluidcr-rank=0 \
+#       -o jsonpath='{.items[0].spec.initContainers[*].name}'
+#
+# APPLY ORDER (unchanged except for the last file)
+#   kubectl apply -f examples/ray/with-fluidcr/pvc-nfs.yaml
+#   kubectl apply -f examples/ray/with-fluidcr/master-svc.yaml
+#   kubectl apply -f examples/ray/with-fluidcr/resource-claim-template.yaml
+#   kubectl apply -f examples/ray/with-fluidcr/training-script.yaml
+#   kubectl apply -f examples/ray/with-fluidcr/raycluster.yaml
+#
+# CHECKPOINT / RESTORE CYCLE for rank-1 (workerGroupSpecs index 1)
+#   RANK1=$(kubectl get pod -n fluidcr-demo -l fluidcr-rank=1 \
+#             -o jsonpath='{.items[0].metadata.name}')
+#   kubectl exec -n fluidcr-demo "$RANK1" -- fluidcr-ctrl checkpoint --rank 1
+#   ./examples/prod/checkpoint-pod.sh
+#   kubectl patch raycluster fluidcr-ddp -n fluidcr-demo --type=json \
+#     -p='[{"op":"replace","path":"/spec/workerGroupSpecs/1/replicas","value":0}]'
+#   kubectl patch raycluster fluidcr-ddp -n fluidcr-demo --type=json -p='[
+#     {"op":"add","path":"/spec/workerGroupSpecs/1/template/metadata/annotations",
+#      "value":{"checkpoint-restore.crio.io/trainer":"/var/lib/kubelet/checkpoints/<archive>.tar"}}]'
+#   kubectl patch raycluster fluidcr-ddp -n fluidcr-demo --type=json \
+#     -p='[{"op":"replace","path":"/spec/workerGroupSpecs/1/replicas","value":1}]'
+#   kubectl exec -n fluidcr-demo "$RANK1" -- fluidcr-ctrl resume --all
+#
+#   Note: the CRIU archive is local to the node that produced it, so the
+#   recreated pod must land on that node. Add a nodeSelector to the group's
+#   template alongside the annotation patch if the scheduler could place it
+#   elsewhere (see restore-rank1-pod-in-cluster.yaml for why nodeSelector and
+#   not spec.nodeName -- DRA claims are allocated by the scheduler).
+apiVersion: ray.io/v1
+kind: RayCluster
+metadata:
+  name: fluidcr-ddp
+  namespace: fluidcr-demo
+
+spec:
+
+  # -- Head (Ray runs normally; no training here) -----------------------------
+  # Exists only to satisfy the worker pods' injected wait-gcs-ready init
+  # container. Sized minimally on purpose.
+  headGroupSpec:
+    rayStartParams:
+      dashboard-host: "0.0.0.0"
+      num-cpus: "1"
+      num-gpus: "0"
+    template:
+      spec:
+        containers:
+          - name: ray-head
+            image: 192.168.40.246:30080/anhvt/raytrain_base:v8
+            imagePullPolicy: IfNotPresent
+            resources:
+              requests:
+                cpu: "1"
+                memory: "2Gi"
+              limits:
+                cpu: "1"
+                memory: "2Gi"
+
+  # -- Worker groups: ONE group per rank --------------------------------------
+  # Each group has replicas=1 and a fixed RANK in env. This gives a stable
+  # rank-to-pod mapping without relying on StatefulSet ordinals. Pod names carry
+  # a random suffix, so always look pods up by the fluidcr-rank label -- which is
+  # also what master-svc.yaml selects on for the NCCL rendezvous address.
+  workerGroupSpecs:
+
+    # ====================== RANK 0 (MASTER) ================================
+    - groupName: rank-0
+      replicas: 1
+      minReplicas: 0
+      maxReplicas: 1
+
+      template:
+        metadata:
+          labels:
+            app: fluidcr-ddp
+            fluidcr-rank: "0"
+        spec:
+          runtimeClassName: nvidia-cdi
+          resourceClaims:
+            - name: gpu
+              resourceClaimTemplateName: fluidcr-ddp-gpu-template
+
+          containers:
+            - name: trainer
+              image: 192.168.40.246:30080/anhvt/raytrain_base:v8
+              imagePullPolicy: IfNotPresent
+
+              # ----- COMMAND OVERRIDE: bypass `ray start` ------------------
+              # KubeRay normally injects "ray start --address=...". Setting
+              # command/args here means the pod runs OUR command and never
+              # joins the Ray cluster -- it is just a KubeRay-scheduled K8s
+              # pod doing DDP.
+              command: ["/bin/bash", "-c"]
+              args:
+                - |
+                  set -e
+
+                  echo "--> Installing FluidCR from local wheel + transformers..."
+                  # transformers>=4.40 has prebuilt tokenizers wheels for Py3.12.
+                  # Older versions (4.18) require Rust to build tokenizers from source.
+                  pip install /dist/fluidcr-*.whl 'transformers>=4.40.0'
+
+                  mkdir -p "$(dirname "$FLUIDCR_CHECKPOINT_PATH")"
+
+                  echo "--> Rank $RANK launching fluidcr-launcher (MASTER)"
+                  exec fluidcr-launcher --debug python -u /workspace/train_ddp.py
+
+              # All FluidCR/DDP env vars live HERE (not in `export` inside the
+              # bash script). This ensures they are visible to:
+              #   * the launcher process (this container's entrypoint)
+              #   * the worker process (inherited from launcher)
+              #   * any future `kubectl exec` session running `fluidcr-ctrl`
+              # The last one is critical: fluidcr-ctrl reads
+              # FLUIDCR_CHECKPOINT_PATH to locate the lock file; if it's unset,
+              # ctrl falls back to /checkpoint/<launcher_pid>/lock and the wait
+              # hangs forever.
+              env:
+                - name: OMP_NUM_THREADS
+                  value: "1"
+                - name: NCCL_DEBUG
+                  value: "INFO"
+                - name: NCCL_SOCKET_IFNAME
+                  value: "eth0"
+                # DDP rendezvous
+                - name: RANK
+                  value: "0"
+                - name: WORLD_SIZE
+                  value: "3"
+                - name: LOCAL_RANK
+                  value: "0"
+                - name: MASTER_ADDR
+                  value: "fluidcr-master-svc.fluidcr-demo.svc.cluster.local"
+                - name: MASTER_PORT
+                  value: "29500"
+                # FluidCR distributed mode
+                - name: FLUIDCR_DISTRIBUTED
+                  value: "1"
+                - name: FLUIDCR_CHECKPOINT_PATH
+                  value: "/checkpoint/rank0/latest.pt"
+                # Worker registry MUST be pod-local (not on shared NFS), or
+                # cross-pod PID collisions (both launchers run as PID 1) cause
+                # fluidcr-ctrl to report "no GPU-using workers".
+                - name: FLUIDCR_REGISTRY_DIR
+                  value: "/tmp/fluidcr-workers"
+
+              resources:
+                requests:
+                  cpu: "4"
+                  memory: "16Gi"
+                limits:
+                  cpu: "4"
+                  memory: "16Gi"
+                claims:
+                  - name: gpu
+
+              ports:
+                - name: rendezvous
+                  containerPort: 29500
+                - name: fluidcr-ctrl
+                  containerPort: 8298
+
+              # Probes target the fluidcr-ctrl REST port, not Ray's health
+              # endpoint: this container never runs `ray start`, so KubeRay's
+              # default ray-based probes would fail it.
+              livenessProbe:
+                tcpSocket:
+                  port: 8298
+                initialDelaySeconds: 60
+                periodSeconds: 10
+                failureThreshold: 360
+              readinessProbe:
+                tcpSocket:
+                  port: 8298
+                initialDelaySeconds: 30
+                periodSeconds: 10
+                failureThreshold: 5
+
+              volumeMounts:
+                - name: workspace
+                  mountPath: /workspace
+                - name: checkpoint
+                  mountPath: /checkpoint
+                - name: fluidcr-dist
+                  mountPath: /dist
+
+          volumes:
+            - name: workspace
+              configMap:
+                name: fluidcr-ddp-train-script
+            - name: checkpoint
+              persistentVolumeClaim:
+                claimName: fluidcr-checkpoint-shared
+            - name: fluidcr-dist
+              hostPath:
+                path: /home/ubuntu/anhvt/code/FluidCR/dist
+                type: Directory
+
+    # ====================== RANK 1 =========================================
+    - groupName: rank-1
+      replicas: 1
+      minReplicas: 0
+      maxReplicas: 1
+
+      template:
+        metadata:
+          labels:
+            app: fluidcr-ddp
+            fluidcr-rank: "1"
+        spec:
+          runtimeClassName: nvidia-cdi
+          resourceClaims:
+            - name: gpu
+              resourceClaimTemplateName: fluidcr-ddp-gpu-template
+
+          containers:
+            - name: trainer
+              image: 192.168.40.246:30080/anhvt/raytrain_base:v8
+              imagePullPolicy: IfNotPresent
+
+              command: ["/bin/bash", "-c"]
+              args:
+                - |
+                  set -e
+
+                  echo "--> Installing FluidCR from local wheel + transformers..."
+                  pip install /dist/fluidcr-*.whl 'transformers>=4.40.0'
+
+                  mkdir -p "$(dirname "$FLUIDCR_CHECKPOINT_PATH")"
+
+                  # Wait until rank-0's headless Service resolves -- means the
+                  # rank-0 pod is up and ready for NCCL rendezvous.
+                  echo "[Rank $RANK] waiting for MASTER_ADDR=$MASTER_ADDR ..."
+                  until getent hosts "$MASTER_ADDR" >/dev/null; do sleep 2; done
+                  echo "[Rank $RANK] MASTER_ADDR resolved."
+
+                  echo "--> Rank $RANK launching fluidcr-launcher"
+                  exec fluidcr-launcher --debug python -u /workspace/train_ddp.py
+
+              # See the comment on rank-0: env vars MUST live here (not in
+              # `export` inside the bash script) so that fluidcr-ctrl run via
+              # `kubectl exec` sees the same FLUIDCR_CHECKPOINT_PATH and finds
+              # the correct lock file.
+              env:
+                - name: OMP_NUM_THREADS
+                  value: "1"
+                - name: NCCL_DEBUG
+                  value: "INFO"
+                - name: NCCL_SOCKET_IFNAME
+                  value: "eth0"
+                # DDP rendezvous
+                - name: RANK
+                  value: "1"
+                - name: WORLD_SIZE
+                  value: "3"
+                - name: LOCAL_RANK
+                  value: "0"
+                - name: MASTER_ADDR
+                  value: "fluidcr-master-svc.fluidcr-demo.svc.cluster.local"
+                - name: MASTER_PORT
+                  value: "29500"
+                # FluidCR distributed mode
+                - name: FLUIDCR_DISTRIBUTED
+                  value: "1"
+                - name: FLUIDCR_CHECKPOINT_PATH
+                  value: "/checkpoint/rank1/latest.pt"
+                - name: FLUIDCR_REGISTRY_DIR
+                  value: "/tmp/fluidcr-workers"
+
+              resources:
+                requests:
+                  cpu: "4"
+                  memory: "16Gi"
+                limits:
+                  cpu: "4"
+                  memory: "16Gi"
+                claims:
+                  - name: gpu
+
+              ports:
+                - name: rendezvous
+                  containerPort: 29500
+                - name: fluidcr-ctrl
+                  containerPort: 8298
+
+              livenessProbe:
+                tcpSocket:
+                  port: 8298
+                initialDelaySeconds: 60
+                periodSeconds: 10
+                failureThreshold: 360
+              readinessProbe:
+                tcpSocket:
+                  port: 8298
+                initialDelaySeconds: 30
+                periodSeconds: 10
+                failureThreshold: 5
+
+              volumeMounts:
+                - name: workspace
+                  mountPath: /workspace
+                - name: checkpoint
+                  mountPath: /checkpoint
+                - name: fluidcr-dist
+                  mountPath: /dist
+
+          volumes:
+            - name: workspace
+              configMap:
+                name: fluidcr-ddp-train-script
+            - name: checkpoint
+              persistentVolumeClaim:
+                claimName: fluidcr-checkpoint-shared
+            - name: fluidcr-dist
+              hostPath:
+                path: /home/ubuntu/anhvt/code/FluidCR/dist
+                type: Directory
+
+    # ====================== RANK 2 =========================================
+    - groupName: rank-2
+      replicas: 1
+      minReplicas: 0
+      maxReplicas: 1
+
+      template:
+        metadata:
+          labels:
+            app: fluidcr-ddp
+            fluidcr-rank: "2"
+        spec:
+          runtimeClassName: nvidia-cdi
+          resourceClaims:
+            - name: gpu
+              resourceClaimTemplateName: fluidcr-ddp-gpu-template
+
+          containers:
+            - name: trainer
+              image: 192.168.40.246:30080/anhvt/raytrain_base:v8
+              imagePullPolicy: IfNotPresent
+
+              command: ["/bin/bash", "-c"]
+              args:
+                - |
+                  set -e
+
+                  echo "--> Installing FluidCR from local wheel + transformers..."
+                  pip install /dist/fluidcr-*.whl 'transformers>=4.40.0'
+
+                  mkdir -p "$(dirname "$FLUIDCR_CHECKPOINT_PATH")"
+
+                  # Wait until rank-0's headless Service resolves -- means the
+                  # rank-0 pod is up and ready for NCCL rendezvous.
+                  echo "[Rank $RANK] waiting for MASTER_ADDR=$MASTER_ADDR ..."
+                  until getent hosts "$MASTER_ADDR" >/dev/null; do sleep 2; done
+                  echo "[Rank $RANK] MASTER_ADDR resolved."
+
+                  echo "--> Rank $RANK launching fluidcr-launcher"
+                  exec fluidcr-launcher --debug python -u /workspace/train_ddp.py
+
+              # See the comment on rank-0: env vars MUST live here (not in
+              # `export` inside the bash script) so that fluidcr-ctrl run via
+              # `kubectl exec` sees the same FLUIDCR_CHECKPOINT_PATH and finds
+              # the correct lock file.
+              env:
+                - name: OMP_NUM_THREADS
+                  value: "1"
+                - name: NCCL_DEBUG
+                  value: "INFO"
+                - name: NCCL_SOCKET_IFNAME
+                  value: "eth0"
+                # DDP rendezvous
+                - name: RANK
+                  value: "2"
+                - name: WORLD_SIZE
+                  value: "3"
+                - name: LOCAL_RANK
+                  value: "0"
+                - name: MASTER_ADDR
+                  value: "fluidcr-master-svc.fluidcr-demo.svc.cluster.local"
+                - name: MASTER_PORT
+                  value: "29500"
+                # FluidCR distributed mode
+                - name: FLUIDCR_DISTRIBUTED
+                  value: "1"
+                - name: FLUIDCR_CHECKPOINT_PATH
+                  value: "/checkpoint/rank2/latest.pt"
+                - name: FLUIDCR_REGISTRY_DIR
+                  value: "/tmp/fluidcr-workers"
+
+              resources:
+                requests:
+                  cpu: "4"
+                  memory: "16Gi"
+                limits:
+                  cpu: "4"
+                  memory: "16Gi"
+                claims:
+                  - name: gpu
+
+              ports:
+                - name: rendezvous
+                  containerPort: 29500
+                - name: fluidcr-ctrl
+                  containerPort: 8298
+
+              livenessProbe:
+                tcpSocket:
+                  port: 8298
+                initialDelaySeconds: 60
+                periodSeconds: 10
+                failureThreshold: 360
+              readinessProbe:
+                tcpSocket:
+                  port: 8298
+                initialDelaySeconds: 30
+                periodSeconds: 10
+                failureThreshold: 5
+
+              volumeMounts:
+                - name: workspace
+                  mountPath: /workspace
+                - name: checkpoint
+                  mountPath: /checkpoint
+                - name: fluidcr-dist
+                  mountPath: /dist
+
+          volumes:
+            - name: workspace
+              configMap:
+                name: fluidcr-ddp-train-script
+            - name: checkpoint
+              persistentVolumeClaim:
+                claimName: fluidcr-checkpoint-shared
+            - name: fluidcr-dist
+              hostPath:
+                path: /home/ubuntu/anhvt/code/FluidCR/dist
+                type: Directory

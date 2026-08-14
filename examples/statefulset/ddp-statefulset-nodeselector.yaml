@@ -1,0 +1,519 @@
+# 3-rank PyTorch DDP training with FluidCR checkpoint/restore -- NO DRA.
+#
+# Drop-in alternative to ddp-statefulset.yaml: same object names, same Services,
+# same labels, same rendezvous, same FluidCR checkpoint/migration flows. The only
+# thing that differs is how a pod acquires a GPU and what places the pod.
+#
+# WHAT CHANGED VS ddp-statefulset.yaml
+#   removed  spec.resourceClaims + resources.claims -- i.e. the whole DRA path
+#            (ResourceClaimTemplate fluidcr-ddp-gpu-template, device class
+#            gpu.nvidia.com, one generated ResourceClaim per pod)
+#   added    resources.limits["nvidia.com/gpu"]: 1 -- the classic extended
+#            resource advertised by nvidia-device-plugin-daemonset. gpu-1 reports
+#            capacity nvidia.com/gpu: 4
+#   kept     nodeSelector kubernetes.io/hostname: gpu-1 -- but see below, it is no
+#            longer decoration
+#   Everything else (Services, labels, env, probes, volumes, OnDelete strategy) is
+#   byte-identical to ddp-statefulset.yaml; read that file for the rationale of any
+#   field this header does not mention.
+#
+# THE nodeSelector IS NOW LOAD-BEARING
+#   Under DRA the claim did the placing: contains("V100") matches devices on gpu-1
+#   only, so the nodeSelector merely documented the intent. nvidia.com/gpu carries
+#   no model information -- every GPU node advertises the same resource name, and a
+#   V100 is indistinguishable from an RTX 5090 in the request -- so with the
+#   nodeSelector removed the scheduler may put a rank on any node that has a free
+#   nvidia.com/gpu, and the run silently becomes heterogeneous or cross-node.
+#
+#   Two further reasons this manifest must pin gpu-1 anyway:
+#     * the wheel comes off hostPath /home/ubuntu/anhvt/code/FluidCR/dist with
+#       `type: Directory` -- that path is this repo's checkout on gpu-1, and
+#       kubelet hard-fails the mount on any other node;
+#     * a CRIU archive only exists on the node that produced it, so flow (B) in
+#       ddp-statefulset.yaml needs a known node per rank regardless.
+#
+#   Selecting by capability instead of by hostname is the other reasonable shape --
+#   gpu-1 carries both a hand-applied `gpu-pool: v100` and GPU-feature-discovery's
+#   `nvidia.com/gpu.product: Tesla-V100-PCIE-32GB`. It stops being equivalent the
+#   moment a second V100 node exists, because then the hostPath above decides the
+#   outcome instead of the scheduler.
+#
+# DO NOT RUN THIS AND ddp-statefulset.yaml AT THE SAME TIME
+#   The DRA driver and the device plugin hand out the SAME four physical V100s and
+#   keep separate books. With the DRA variant running and three claims allocated,
+#   `kubectl describe node gpu-1` still reports nvidia.com/gpu 0 allocated -- so
+#   this manifest's three requests are all satisfiable on paper, six allocations
+#   land on four cards, and two ranks end up sharing one GPU (CUDA OOM, or two
+#   processes silently splitting 32Gi). Apply exactly one of the two files:
+#     kubectl delete -f examples/statefulset/ddp-statefulset.yaml
+#     kubectl apply  -f examples/statefulset/ddp-statefulset-nodeselector.yaml
+#   The names are identical on purpose, so `kubectl apply` of one over the other
+#   updates the same three StatefulSets in place -- but updateStrategy is OnDelete,
+#   so the pods keep the old spec until you delete them. Prefer delete-then-apply.
+#
+# WHICH CARD A RANK GETS
+#   The device plugin picks the UUID and exports it through NVIDIA_VISIBLE_DEVICES
+#   (DEVICE_LIST_STRATEGY=envvar,cdi-annotations, DEVICE_ID_STRATEGY=uuid), so the
+#   container still sees exactly one GPU as cuda:0 and LOCAL_RANK=0 stays correct.
+#   Neither path lets a rank ask for a specific card here: the V100 claim in the DRA
+#   variant is `count: 1` over four identical devices, so both allocate "some V100".
+#
+# WHAT THIS MEANS FOR THE FluidCR FLOWS
+#   Flow (A), in-place checkpoint/resume, is unaffected -- it never touches the pod
+#   spec. For flow (B), a hand-written restore Pod must reproduce
+#   `resources.limits["nvidia.com/gpu"]: 1` instead of the claim; the annotation,
+#   the volume set and the resume ordering are unchanged.
+#
+# PREREQUISITES
+#   kubectl apply -f examples/ray/with-fluidcr/pvc-nfs.yaml
+#   kubectl apply -f examples/ray/with-fluidcr/training-script.yaml
+#   kubectl apply -f examples/statefulset/ddp-statefulset-nodeselector.yaml
+#   No resource-claim-template.yaml -- that is the point of this variant.
+# ---------------------------------------------------------------------------
+---
+# Governing headless Service for all three StatefulSets, unchanged from
+# ddp-statefulset.yaml.
+apiVersion: v1
+kind: Service
+metadata:
+  name: fluidcr-ddp-svc
+  namespace: fluidcr-demo
+  labels:
+    app: fluidcr-ddp-sts
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: fluidcr-ddp-sts
+  ports:
+    - name: rendezvous
+      port: 29500
+      targetPort: 29500
+    - name: fluidcr-ctrl
+      port: 8298
+      targetPort: 8298
+---
+# NCCL rendezvous address: selector on fluidcr-rank: "0".
+apiVersion: v1
+kind: Service
+metadata:
+  name: fluidcr-ddp-master
+  namespace: fluidcr-demo
+  labels:
+    app: fluidcr-ddp-sts
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: fluidcr-ddp-sts
+    fluidcr-rank: "0"
+  ports:
+    - name: rendezvous
+      port: 29500
+      targetPort: 29500
+---
+# ====================== RANK 0 (MASTER) ====================================
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: fluidcr-ddp-rank0
+  namespace: fluidcr-demo
+  labels:
+    app: fluidcr-ddp-sts
+    fluidcr-rank: "0"
+spec:
+  serviceName: fluidcr-ddp-svc
+  replicas: 1
+  updateStrategy:
+    type: OnDelete
+  selector:
+    matchLabels:
+      app: fluidcr-ddp-sts
+      fluidcr-rank: "0"
+
+  template:
+    metadata:
+      labels:
+        app: fluidcr-ddp-sts
+        fluidcr-rank: "0"
+    spec:
+      # The device plugin runs with CDI_ENABLED=true and
+      # DEVICE_LIST_STRATEGY=envvar,cdi-annotations, so the GPU arrives either as a
+      # CDI annotation CRI-O applies itself or as NVIDIA_VISIBLE_DEVICES consumed by
+      # this runtime handler. Keeping nvidia-cdi matches the DRA variant and the
+      # handler that is known to exist on gpu-1.
+      runtimeClassName: nvidia-cdi
+      # The ONLY thing placing this pod now. See the header.
+      nodeSelector:
+        kubernetes.io/hostname: gpu-1
+      # No spec.resourceClaims block: nvidia.com/gpu below replaces it.
+
+      containers:
+        - name: trainer
+          image: 192.168.40.246:30080/anhvt/raytrain_base:v8
+          imagePullPolicy: IfNotPresent
+
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -e
+
+              echo "--> Installing FluidCR from local wheel + transformers..."
+              pip install /dist/fluidcr-*.whl 'transformers>=4.40.0'
+
+              mkdir -p "$(dirname "$FLUIDCR_CHECKPOINT_PATH")"
+
+              echo "--> Rank $RANK launching fluidcr-launcher (MASTER)"
+              exec fluidcr-launcher --debug python -u /workspace/train_ddp.py
+
+          env:
+            - name: OMP_NUM_THREADS
+              value: "1"
+            - name: NCCL_DEBUG
+              value: "INFO"
+            - name: NCCL_SOCKET_IFNAME
+              value: "eth0"
+            - name: NCCL_IB_DISABLE
+              value: "1"
+            - name: RANK
+              value: "0"
+            - name: WORLD_SIZE
+              value: "3"
+            - name: LOCAL_RANK
+              value: "0"
+            - name: MASTER_ADDR
+              value: "fluidcr-ddp-master.fluidcr-demo.svc.cluster.local"
+            - name: MASTER_PORT
+              value: "29500"
+            - name: FLUIDCR_DISTRIBUTED
+              value: "1"
+            - name: FLUIDCR_CHECKPOINT_PATH
+              value: "/checkpoint/rank0/latest.pt"
+            - name: FLUIDCR_REGISTRY_DIR
+              value: "/tmp/fluidcr-workers"
+
+          # nvidia.com/gpu is an extended resource: limits only, requests are
+          # copied from limits, and the value must be an integer. This is the whole
+          # of the DRA replacement -- one line instead of a ResourceClaimTemplate
+          # plus a per-pod ResourceClaim.
+          resources:
+            requests:
+              cpu: "4"
+              memory: "16Gi"
+            limits:
+              cpu: "4"
+              memory: "16Gi"
+              nvidia.com/gpu: 1
+
+          ports:
+            - name: rendezvous
+              containerPort: 29500
+            - name: fluidcr-ctrl
+              containerPort: 8298
+
+          livenessProbe:
+            tcpSocket:
+              port: 8298
+            initialDelaySeconds: 60
+            periodSeconds: 10
+            failureThreshold: 360
+          readinessProbe:
+            tcpSocket:
+              port: 8298
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            failureThreshold: 5
+
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+            - name: checkpoint
+              mountPath: /checkpoint
+            - name: fluidcr-dist
+              mountPath: /dist
+            - name: shared-mem
+              mountPath: /dev/shm
+
+      volumes:
+        - name: workspace
+          configMap:
+            name: fluidcr-ddp-train-script
+        - name: checkpoint
+          persistentVolumeClaim:
+            claimName: fluidcr-checkpoint-shared
+        - name: fluidcr-dist
+          hostPath:
+            path: /home/ubuntu/anhvt/code/FluidCR/dist
+            type: Directory
+        - name: shared-mem
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Gi
+---
+# ====================== RANK 1 =============================================
+# Identical to rank 0 except: name, fluidcr-rank label/selector, RANK=1,
+# FLUIDCR_CHECKPOINT_PATH, and the MASTER_ADDR wait loop.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: fluidcr-ddp-rank1
+  namespace: fluidcr-demo
+  labels:
+    app: fluidcr-ddp-sts
+    fluidcr-rank: "1"
+spec:
+  serviceName: fluidcr-ddp-svc
+  replicas: 1
+  updateStrategy:
+    type: OnDelete
+  selector:
+    matchLabels:
+      app: fluidcr-ddp-sts
+      fluidcr-rank: "1"
+
+  template:
+    metadata:
+      labels:
+        app: fluidcr-ddp-sts
+        fluidcr-rank: "1"
+    spec:
+      runtimeClassName: nvidia-cdi
+      nodeSelector:
+        kubernetes.io/hostname: gpu-1
+
+      containers:
+        - name: trainer
+          image: 192.168.40.246:30080/anhvt/raytrain_base:v8
+          imagePullPolicy: IfNotPresent
+
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -e
+
+              echo "--> Installing FluidCR from local wheel + transformers..."
+              pip install /dist/fluidcr-*.whl 'transformers>=4.40.0'
+
+              mkdir -p "$(dirname "$FLUIDCR_CHECKPOINT_PATH")"
+
+              # Wait until the rank-0 Service resolves -- means a pod labelled
+              # fluidcr-rank=0 exists and can host the c10d TCPStore.
+              echo "[Rank $RANK] waiting for MASTER_ADDR=$MASTER_ADDR ..."
+              until getent hosts "$MASTER_ADDR" >/dev/null; do sleep 2; done
+              echo "[Rank $RANK] MASTER_ADDR resolved."
+
+              echo "--> Rank $RANK launching fluidcr-launcher"
+              exec fluidcr-launcher --debug python -u /workspace/train_ddp.py
+
+          env:
+            - name: OMP_NUM_THREADS
+              value: "1"
+            - name: NCCL_DEBUG
+              value: "INFO"
+            - name: NCCL_SOCKET_IFNAME
+              value: "eth0"
+            - name: NCCL_IB_DISABLE
+              value: "1"
+            - name: RANK
+              value: "1"
+            - name: WORLD_SIZE
+              value: "3"
+            - name: LOCAL_RANK
+              value: "0"
+            - name: MASTER_ADDR
+              value: "fluidcr-ddp-master.fluidcr-demo.svc.cluster.local"
+            - name: MASTER_PORT
+              value: "29500"
+            - name: FLUIDCR_DISTRIBUTED
+              value: "1"
+            - name: FLUIDCR_CHECKPOINT_PATH
+              value: "/checkpoint/rank1/latest.pt"
+            - name: FLUIDCR_REGISTRY_DIR
+              value: "/tmp/fluidcr-workers"
+
+          resources:
+            requests:
+              cpu: "4"
+              memory: "16Gi"
+            limits:
+              cpu: "4"
+              memory: "16Gi"
+              nvidia.com/gpu: 1
+
+          ports:
+            - name: rendezvous
+              containerPort: 29500
+            - name: fluidcr-ctrl
+              containerPort: 8298
+
+          livenessProbe:
+            tcpSocket:
+              port: 8298
+            initialDelaySeconds: 60
+            periodSeconds: 10
+            failureThreshold: 360
+          readinessProbe:
+            tcpSocket:
+              port: 8298
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            failureThreshold: 5
+
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+            - name: checkpoint
+              mountPath: /checkpoint
+            - name: fluidcr-dist
+              mountPath: /dist
+            - name: shared-mem
+              mountPath: /dev/shm
+
+      volumes:
+        - name: workspace
+          configMap:
+            name: fluidcr-ddp-train-script
+        - name: checkpoint
+          persistentVolumeClaim:
+            claimName: fluidcr-checkpoint-shared
+        - name: fluidcr-dist
+          hostPath:
+            path: /home/ubuntu/anhvt/code/FluidCR/dist
+            type: Directory
+        - name: shared-mem
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Gi
+---
+# ====================== RANK 2 =============================================
+# Identical to rank 1 except name, rank label/selector, RANK=2 and the
+# checkpoint path.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: fluidcr-ddp-rank2
+  namespace: fluidcr-demo
+  labels:
+    app: fluidcr-ddp-sts
+    fluidcr-rank: "2"
+spec:
+  serviceName: fluidcr-ddp-svc
+  replicas: 1
+  updateStrategy:
+    type: OnDelete
+  selector:
+    matchLabels:
+      app: fluidcr-ddp-sts
+      fluidcr-rank: "2"
+
+  template:
+    metadata:
+      labels:
+        app: fluidcr-ddp-sts
+        fluidcr-rank: "2"
+    spec:
+      runtimeClassName: nvidia-cdi
+      nodeSelector:
+        kubernetes.io/hostname: gpu-3
+
+      containers:
+        - name: trainer
+          image: 192.168.40.246:30080/anhvt/raytrain_base:v8
+          imagePullPolicy: IfNotPresent
+
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -e
+
+              echo "--> Installing FluidCR from local wheel + transformers..."
+              pip install /dist/fluidcr-*.whl 'transformers>=4.40.0'
+
+              mkdir -p "$(dirname "$FLUIDCR_CHECKPOINT_PATH")"
+
+              echo "[Rank $RANK] waiting for MASTER_ADDR=$MASTER_ADDR ..."
+              until getent hosts "$MASTER_ADDR" >/dev/null; do sleep 2; done
+              echo "[Rank $RANK] MASTER_ADDR resolved."
+
+              echo "--> Rank $RANK launching fluidcr-launcher"
+              exec fluidcr-launcher --debug python -u /workspace/train_ddp.py
+
+          env:
+            - name: OMP_NUM_THREADS
+              value: "1"
+            - name: NCCL_DEBUG
+              value: "INFO"
+            - name: NCCL_SOCKET_IFNAME
+              value: "eth0"
+            - name: NCCL_IB_DISABLE
+              value: "1"
+            - name: RANK
+              value: "2"
+            - name: WORLD_SIZE
+              value: "3"
+            - name: LOCAL_RANK
+              value: "0"
+            - name: MASTER_ADDR
+              value: "fluidcr-ddp-master.fluidcr-demo.svc.cluster.local"
+            - name: MASTER_PORT
+              value: "29500"
+            - name: FLUIDCR_DISTRIBUTED
+              value: "1"
+            - name: FLUIDCR_CHECKPOINT_PATH
+              value: "/checkpoint/rank2/latest.pt"
+            - name: FLUIDCR_REGISTRY_DIR
+              value: "/tmp/fluidcr-workers"
+
+          resources:
+            requests:
+              cpu: "4"
+              memory: "16Gi"
+            limits:
+              cpu: "4"
+              memory: "16Gi"
+              nvidia.com/gpu: 1
+
+          ports:
+            - name: rendezvous
+              containerPort: 29500
+            - name: fluidcr-ctrl
+              containerPort: 8298
+
+          livenessProbe:
+            tcpSocket:
+              port: 8298
+            initialDelaySeconds: 60
+            periodSeconds: 10
+            failureThreshold: 360
+          readinessProbe:
+            tcpSocket:
+              port: 8298
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            failureThreshold: 5
+
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+            - name: checkpoint
+              mountPath: /checkpoint
+            - name: fluidcr-dist
+              mountPath: /dist
+            - name: shared-mem
+              mountPath: /dev/shm
+
+      volumes:
+        - name: workspace
+          configMap:
+            name: fluidcr-ddp-train-script
+        - name: checkpoint
+          persistentVolumeClaim:
+            claimName: fluidcr-checkpoint-shared
+        - name: fluidcr-dist
+          hostPath:
+            path: /home/ubuntu/anhvt/code/FluidCR/dist
+            type: Directory
+        - name: shared-mem
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Gi

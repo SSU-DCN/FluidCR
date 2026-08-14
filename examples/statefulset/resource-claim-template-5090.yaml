@@ -1,0 +1,67 @@
+# DRA template for the OTHER GPU model in the cluster, so a rank can be moved onto
+# it with mode: Reload.
+#
+# WHY A SECOND TEMPLATE IS REQUIRED AND NOT JUST A nodeSelector
+#   fluidcr-ddp-gpu-template (examples/ray/with-fluidcr/resource-claim-template.yaml)
+#   selects on productName.contains("V100"). A pod carrying that claim can only be
+#   scheduled where a V100 exists, so pinning it to a 5090 node with a nodeSelector
+#   leaves it Pending forever -- the scheduler has a node, but no device on it
+#   satisfies the claim. Repointing the claim is what actually moves the rank:
+#
+#     restore:
+#       mode: Reload
+#       placements:
+#         - rank: 1
+#           nodeSelector:
+#             nvidia.com/gpu.product: NVIDIA-GeForce-RTX-5090
+#           resourceClaimTemplateName: fluidcr-ddp-gpu-5090
+#
+#   Mode Reload, never CRIU: a CRIU archive is a process image tied to the node
+#   that produced it (and to that GPU's driver state). Crossing hardware means
+#   starting a fresh container that loads /checkpoint/rankN/latest.pt instead.
+#
+#   kubectl apply -f examples/statefulset/resource-claim-template-5090.yaml
+#
+# WHY deviceClassName IS hami-core-gpu.project-hami.io AND NOT gpu.nvidia.com
+#   The 5090 lives on node gpu-3, and gpu-3 publishes NO ResourceSlice for the
+#   gpu.nvidia.com driver -- only for HAMi:
+#
+#     $ kubectl get resourceslices -o custom-columns=\
+#         NAME:.metadata.name,NODE:.spec.nodeName,DRIVER:.spec.driver
+#     gpu-1-gpu.nvidia.com-q92rz                  gpu-1   gpu.nvidia.com
+#     gpu-1-hami-core-gpu.project-hami.io-85rxb   gpu-1   hami-core-gpu.project-hami.io
+#     gpu-3-hami-core-gpu.project-hami.io-m8txb   gpu-3   hami-core-gpu.project-hami.io
+#
+#   (nvidia-dra-driver-gpu's kubelet plugin is wedged on gpu-3, so it advertises
+#   nothing there.) A claim on gpu.nvidia.com therefore has no candidate device on
+#   gpu-3 and stays Pending forever, exactly like the nodeSelector-only approach
+#   above. HAMi's slice does advertise the card:
+#     device hami-gpu-0  productName "NVIDIA GeForce RTX 5090"  architecture Blackwell
+#
+#   The attribute domain in the CEL expression must match the driver name, which is
+#   why it reads device.attributes["hami-core-gpu.project-hami.io"] here.
+#
+#   The selector alone is enough to place the rank: node gpu-1 has a HAMi slice
+#   too, but its devices are V100s, so contains("5090") only matches gpu-3.
+#   ddp-statefulset.yaml keeps all three ranks on gpu-1 -- this template is what a
+#   rank switches to when it moves onto the 5090, together with dropping
+#   runtimeClassName and serving the wheel off the shared PVC (see that file's
+#   PLACEMENT header).
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: fluidcr-ddp-gpu-5090
+  namespace: fluidcr-demo
+spec:
+  spec:
+    devices:
+      requests:
+        - name: gpu
+          exactly:
+            allocationMode: ExactCount
+            count: 1
+            deviceClassName: hami-core-gpu.project-hami.io
+            selectors:
+              - cel:
+                  expression: >
+                    device.attributes["hami-core-gpu.project-hami.io"].productName.contains("5090")

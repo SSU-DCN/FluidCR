@@ -38,6 +38,41 @@
 #   Pod must reproduce or CRIU fails with "Missing bind mounts"; and random
 #   pod-name suffixes. All four are gone here.
 #
+# PLACEMENT: ALL THREE RANKS ON gpu-1 (V100)
+#   ranks 0,1,2 -> node gpu-1, claim fluidcr-ddp-gpu-template (Tesla V100-PCIE-32GB)
+#
+#   gpu-1 publishes four V100s through gpu.nvidia.com, so three single-device
+#   claims fit with one card to spare. What actually places a pod is its
+#   ResourceClaimTemplate, not the nodeSelector: only gpu-1 has V100 devices, so
+#   the claim already resolves to exactly one node. The nodeSelectors below are
+#   belt-and-braces -- they keep the intended layout readable.
+#
+#   All three blocks are therefore identical apart from name, rank label/selector,
+#   RANK and the checkpoint path: same runtimeClassName (nvidia-cdi), same
+#   hostPath wheel, same GPU model, homogeneous DDP, and NCCL never leaves the
+#   host.
+#
+#   PUTTING A RANK ON ANOTHER NODE (e.g. the RTX 5090 on gpu-3) is a separate
+#   exercise, and it is not just a nodeSelector edit -- that rank also needs
+#     * claim fluidcr-ddp-gpu-5090 instead of fluidcr-ddp-gpu-template: a
+#       contains("V100") selector can never be satisfied on gpu-3, so the pod
+#       stays Pending with "cannot allocate all claims";
+#     * NO runtimeClassName. CRI-O on gpu-3 exposes only the runc/crun handlers;
+#       asking for nvidia-cdi there fails the sandbox outright with
+#       "failed to find runtime handler nvidia-cdi from runtime list". HAMi's DRA
+#       plugin injects the GPU through a CDI spec, which CRI-O applies itself;
+#     * the wheel off the shared NFS PVC, not the hostPath. The hostPath
+#       /home/ubuntu/.../dist is this repo's checkout on gpu-1, and
+#       `type: Directory` makes kubelet hard-fail the mount on any other node;
+#     * a heterogeneous world: the 5090 (Blackwell, sm_120) and the V100 (sm_70)
+#       are both covered by the image's PyTorch build (torch 2.9.0+cu128,
+#       arch_list ['sm_70','sm_75','sm_80','sm_86','sm_90','sm_100','sm_120'],
+#       nccl (2, 27, 5)), so the mixed world trains -- but DDP syncs gradients
+#       every step, so the step time is set by the SLOWEST rank plus the
+#       inter-node hop and the fast 5090 idles.
+#   See examples/statefulset/resource-claim-template-5090.yaml for why the 5090
+#   claim uses HAMi's device class instead of gpu.nvidia.com.
+#
 # PREREQUISITES (reused as-is from the Ray example -- same namespace, no edits)
 #   kubectl apply -f examples/ray/with-fluidcr/pvc-nfs.yaml
 #   kubectl apply -f examples/ray/with-fluidcr/resource-claim-template.yaml
@@ -68,6 +103,13 @@
 # (B) CRIU + POD RECREATION. Only needed when a rank must physically MOVE to a
 #     different node. Two ranks at once, genuinely concurrent -- this is what
 #     per-rank templates buy:
+#
+#     A CRIU archive is a process image bound to the node that produced it AND to
+#     that GPU's driver state, so this path only moves a rank between nodes with
+#     IDENTICAL GPUs. A rank that has to cross V100 -> Blackwell (the 5090 on
+#     gpu-3) is relocated with `mode: Reload` instead, which starts a fresh
+#     container that loads /checkpoint/rankN/latest.pt -- see the header of
+#     examples/statefulset/resource-claim-template-5090.yaml.
 #
 #       # 1. coordinated checkpoint: both target GPUs are free after this
 #       kubectl exec -n fluidcr-demo fluidcr-ddp-rank0-0 -- \
@@ -220,8 +262,13 @@ spec:
         fluidcr-rank: "0"
     spec:
       runtimeClassName: nvidia-cdi
+      # Ranks 0 and 1 are the two gpu-1 residents. Redundant with the V100 claim
+      # (gpu-1 is the only node with V100s) but states the intended layout.
+      nodeSelector:
+        kubernetes.io/hostname: gpu-1
       # One generated ResourceClaim per pod (named <pod>-gpu, owned by the pod),
-      # so each rank gets its own V100 without duplicate-claim conflicts.
+      # so each rank gets its own V100 without duplicate-claim conflicts. gpu-1
+      # publishes four V100 devices, so ranks 0 and 1 land on two distinct cards.
       resourceClaims:
         - name: gpu
           resourceClaimTemplateName: fluidcr-ddp-gpu-template
@@ -263,6 +310,10 @@ spec:
               value: "INFO"
             - name: NCCL_SOCKET_IFNAME
               value: "eth0"
+            # Ethernet-only cluster (flannel); rank 2 is off-node, so the world now
+            # talks over TCP. Set on every rank to keep the communicator uniform.
+            - name: NCCL_IB_DISABLE
+              value: "1"
             # DDP rendezvous
             - name: RANK
               value: "0"
@@ -384,6 +435,8 @@ spec:
         fluidcr-rank: "1"
     spec:
       runtimeClassName: nvidia-cdi
+      nodeSelector:
+        kubernetes.io/hostname: gpu-1
       resourceClaims:
         - name: gpu
           resourceClaimTemplateName: fluidcr-ddp-gpu-template
@@ -419,6 +472,8 @@ spec:
               value: "INFO"
             - name: NCCL_SOCKET_IFNAME
               value: "eth0"
+            - name: NCCL_IB_DISABLE
+              value: "1"
             - name: RANK
               value: "1"
             - name: WORLD_SIZE
@@ -519,6 +574,8 @@ spec:
         fluidcr-rank: "2"
     spec:
       runtimeClassName: nvidia-cdi
+      nodeSelector:
+        kubernetes.io/hostname: gpu-1
       resourceClaims:
         - name: gpu
           resourceClaimTemplateName: fluidcr-ddp-gpu-template
@@ -552,6 +609,8 @@ spec:
               value: "INFO"
             - name: NCCL_SOCKET_IFNAME
               value: "eth0"
+            - name: NCCL_IB_DISABLE
+              value: "1"
             - name: RANK
               value: "2"
             - name: WORLD_SIZE

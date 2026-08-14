@@ -1,0 +1,505 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.20.1
+  name: trainingmigrations.fluidcr.dcnlab.com
+spec:
+  group: fluidcr.dcnlab.com
+  names:
+    kind: TrainingMigration
+    listKind: TrainingMigrationList
+    plural: trainingmigrations
+    singular: trainingmigration
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .spec.checkpoint.ranks
+      name: Ranks
+      type: string
+    - jsonPath: .spec.restore.mode
+      name: Mode
+      type: string
+    - jsonPath: .status.checkpointPhase
+      name: Checkpoint
+      type: string
+    - jsonPath: .status.restorePhase
+      name: Restore
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          TrainingMigration is the Schema for the trainingmigrations API. It runs one
+          round of partial migration end to end -- checkpoint the listed ranks, free
+          their GPUs, optionally hold, then bring them back and resume -- by owning a
+          TrainingCheckpoint and then a TrainingRestore.
+
+          The two controllers stay independently usable; this exists because sequencing
+          them by hand means watching one resource reach Completed before creating the
+          other, and because the pair is what a migration actually is.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: spec defines the desired state of TrainingMigration
+            properties:
+              checkpoint:
+                description: |-
+                  Checkpoint is the checkpoint half, passed verbatim to the child
+                  TrainingCheckpoint. Its selector and ranks define the migration.
+                properties:
+                  allRanks:
+                    description: |-
+                      AllRanks targets every rank the selector finds, which is a full checkpoint:
+                      no rank survives, nothing is left holding state in VRAM, and the world is
+                      reconstructed entirely from disk.
+
+                      This is not shorthand for typing the numbers out. A literal list means
+                      "these ranks", so a world that grows past it turns the next round into a
+                      partial migration without saying so; AllRanks means "the world as it is
+                      when the round starts". The set is expanded from the pods present at that
+                      moment and then frozen for the rest of the round, since a pod that
+                      disappears afterwards must not shrink a set that ranks have already acted
+                      on.
+
+                      Mutually exclusive with Ranks, and exactly one of the two is required --
+                      leaving both unset is rejected rather than treated as "all", because
+                      silence must never resolve to the most destructive reading.
+                    type: boolean
+                  appCheckpointTimeoutSeconds:
+                    default: 300
+                    description: AppCheckpointTimeoutSeconds bounds the coordinated
+                      /checkpoint call.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  container:
+                    description: |-
+                      Container overrides which container is checkpointed via the kubelet CRIU
+                      API. When empty, the controller resolves it from the
+                      "fluidcr.dcnlab.com/container" annotation, or the pod's sole container.
+                    type: string
+                  coordinatorRank:
+                    description: |-
+                      CoordinatorRank picks the pod that receives the coordinated checkpoint
+                      call. Any pod works, since the target manifest lives on the shared PVC.
+                      When unset the controller prefers the lowest-numbered survivor, falling
+                      back to the lowest-numbered target when every rank is a target.
+                    format: int32
+                    type: integer
+                  ctrlPort:
+                    description: |-
+                      CtrlPort overrides the in-pod FluidCR control-API port. When zero, the
+                      controller reads the target container's FLUIDCR_CTRL_PORT environment
+                      variable, falling back to 8298.
+                    format: int32
+                    maximum: 65535
+                    minimum: 0
+                    type: integer
+                  kubeletTimeoutSeconds:
+                    default: 600
+                    description: KubeletTimeoutSeconds bounds each kubelet CRIU checkpoint
+                      call.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  parkLockSlackSeconds:
+                    default: 60
+                    description: |-
+                      ParkLockSlackSeconds is the tolerance applied when deciding whether a
+                      rank's lock belongs to this round: the lock must be no older than the time
+                      since the checkpoint was declared, plus this slack. It absorbs filesystem
+                      mtime granularity, poll jitter and clock skew between the pods and the
+                      storage server holding the shared PVC.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  parkTimeoutSeconds:
+                    default: 900
+                    description: |-
+                      ParkTimeoutSeconds bounds how long the controller waits for the target
+                      ranks to save their state and release their GPUs.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  preflightPolicy:
+                    default: Enforce
+                    description: |-
+                      PreflightPolicy governs the check that runs before the round is declared:
+                      the shared PVC must carry no lock, pause-lock or migration manifest left
+                      over from an earlier round. Leftovers are dangerous rather than untidy --
+                      a pre-existing lock is indistinguishable from this round's park, so the
+                      controller could dump a container that is still training. Clear them with
+                      "fluidcr-ctrl resume --all" from any pod.
+                    enum:
+                    - Enforce
+                    - Warn
+                    - Skip
+                    type: string
+                  rankLabel:
+                    default: fluidcr-rank
+                    description: RankLabel is the pod label carrying the rank number.
+                    type: string
+                  ranks:
+                    description: |-
+                      Ranks are the ranks to checkpoint and free. The listed ranks save their
+                      state, release their GPU and exit; every other rank keeps its VRAM and
+                      parks until a restore resumes the world.
+
+                      All listed ranks are handled in ONE coordinated round: a single
+                      control-API call carries the whole list, the CRIU dumps run concurrently
+                      and each rank's own StatefulSet is scaled down independently.
+
+                      Mutually exclusive with AllRanks, and exactly one of the two is required.
+                    items:
+                      format: int32
+                      type: integer
+                    minItems: 1
+                    type: array
+                  resumeOnFailure:
+                    default: false
+                    description: |-
+                      ResumeOnFailure controls whether the controller releases the checkpoint
+                      locks (calls /resume) by itself when the round fails after the application
+                      checkpoint was declared, and when the resource is deleted mid-round.
+
+                      Defaults to false: a failure is reported and the world is left exactly as
+                      it was found. Resuming is global -- one call clears every lock on the
+                      shared PVC -- so doing it automatically can turn a recoverable failure
+                      into a dead job. If the round already scaled a rank down, the survivors
+                      would rebuild their process group waiting for a rank that is not coming
+                      back and burn the NCCL timeout; and if the leftover locks belong to
+                      another round, clearing them sabotages that one instead.
+
+                      A paused world costs nothing but time: the survivors still hold model and
+                      optimizer state in VRAM and the archives still exist, so the situation
+                      stays fixable. Release it with `fluidcr-ctrl resume --all` once the cause
+                      is understood, or set this to true to have the controller do it.
+                    type: boolean
+                  scaleDown:
+                    default: true
+                    description: |-
+                      ScaleDown controls whether each target rank's StatefulSet is scaled to
+                      zero once its CRIU archive exists. Scaling down is what actually frees
+                      the GPU and lets a restore reschedule the rank elsewhere.
+                    type: boolean
+                  scaleDownTimeoutSeconds:
+                    default: 300
+                    description: |-
+                      ScaleDownTimeoutSeconds bounds how long the controller waits for the
+                      target pods to disappear after scaling down.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  selector:
+                    description: |-
+                      Selector selects every pod of the distributed training job, survivors
+                      included. The controller reads each pod's rank from RankLabel, so the
+                      selector must match the whole world and not only the target ranks.
+                    properties:
+                      matchExpressions:
+                        description: matchExpressions is a list of label selector
+                          requirements. The requirements are ANDed.
+                        items:
+                          description: |-
+                            A label selector requirement is a selector that contains values, a key, and an operator that
+                            relates the key and values.
+                          properties:
+                            key:
+                              description: key is the label key that the selector
+                                applies to.
+                              type: string
+                            operator:
+                              description: |-
+                                operator represents a key's relationship to a set of values.
+                                Valid operators are In, NotIn, Exists and DoesNotExist.
+                              type: string
+                            values:
+                              description: |-
+                                values is an array of string values. If the operator is In or NotIn,
+                                the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                                the values array must be empty. This array is replaced during a strategic
+                                merge patch.
+                              items:
+                                type: string
+                              type: array
+                              x-kubernetes-list-type: atomic
+                          required:
+                          - key
+                          - operator
+                          type: object
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      matchLabels:
+                        additionalProperties:
+                          type: string
+                        description: |-
+                          matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                          map is equivalent to an element of matchExpressions, whose key field is "key", the
+                          operator is "In", and the values array contains only "value". The requirements are ANDed.
+                        type: object
+                    type: object
+                    x-kubernetes-map-type: atomic
+                  statusTimeoutSeconds:
+                    default: 30
+                    description: |-
+                      StatusTimeoutSeconds bounds each in-pod /status call, which the controller
+                      makes while polling for park and during preflight.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                required:
+                - selector
+                type: object
+                x-kubernetes-validations:
+                - message: 'set exactly one of spec.ranks (the ranks to free) or spec.allRanks:
+                    true (every rank of the world). Neither is not a default: a round
+                    that does not say what it targets is the one mistake that cannot
+                    be undone'
+                  rule: (has(self.ranks) && size(self.ranks) > 0) != (has(self.allRanks)
+                    && self.allRanks)
+              holdSeconds:
+                default: 0
+                description: |-
+                  HoldSeconds keeps the ranks down for this long after the checkpoint
+                  completes before restoring them. This is the GPU-lending window: the
+                  survivors hold their state in VRAM the whole time, so the cost of the wait
+                  is bounded and the job continues exactly where it stopped.
+                format: int32
+                minimum: 0
+                type: integer
+              restore:
+                description: |-
+                  Restore is the restore half. When omitted the ranks come back with every
+                  default: a CRIU restore of all of them, followed by a resume.
+                properties:
+                  consistencyPolicy:
+                    default: Enforce
+                    description: |-
+                      ConsistencyPolicy governs the check that the world about to be resumed is
+                      still one world. See TrainingRestore.spec.consistencyPolicy.
+                    enum:
+                    - Enforce
+                    - Warn
+                    - Skip
+                    type: string
+                  mode:
+                    default: CRIU
+                    description: Mode selects how the ranks come back. Defaults to
+                      CRIU.
+                    enum:
+                    - CRIU
+                    - Reload
+                    type: string
+                  placements:
+                    description: Placements redirects individual ranks to different
+                      hardware (Reload only).
+                    items:
+                      description: |-
+                        RankPlacement redirects one rank to different hardware. Only meaningful with
+                        mode Reload: a CRIU archive is readable on exactly one node, so its placement
+                        is dictated by the checkpoint and not open to choice.
+                      properties:
+                        nodeSelector:
+                          additionalProperties:
+                            type: string
+                          description: |-
+                            NodeSelector is merged into the pod template's nodeSelector. Selecting by
+                            GPU label (e.g. nvidia.com/gpu.product) expresses "move this rank onto
+                            that kind of accelerator"; kubernetes.io/hostname pins a specific machine.
+                          type: object
+                        rank:
+                          description: Rank this placement applies to.
+                          format: int32
+                          type: integer
+                        resourceClaimTemplateName:
+                          description: |-
+                            ResourceClaimTemplateName replaces the template backing the pod's "gpu"
+                            resource claim. Without it a rank cannot actually move to a different GPU
+                            model: the original claim template constrains the device (e.g. a CEL
+                            selector requiring V100), so the pod would stay Pending on a node that
+                            only has other hardware.
+                          type: string
+                      required:
+                      - rank
+                      type: object
+                    type: array
+                  ranks:
+                    description: |-
+                      Ranks restricts the restore to a subset of the checkpointed ranks. Leaving
+                      a rank out means its GPU stays free after the migration.
+                    items:
+                      format: int32
+                      type: integer
+                    type: array
+                  readyTimeoutSeconds:
+                    default: 900
+                    description: ReadyTimeoutSeconds bounds how long the restore waits
+                      for the pods.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  resume:
+                    default: true
+                    description: |-
+                      Resume controls whether the checkpoint locks are released once every rank
+                      is back.
+                    type: boolean
+                  resumeTimeoutSeconds:
+                    default: 300
+                    description: ResumeTimeoutSeconds bounds the resume call.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                type: object
+              skipRestore:
+                default: false
+                description: |-
+                  SkipRestore stops after the checkpoint. The ranks stay down and the world
+                  stays paused, which is what "free these GPUs until I say otherwise" looks
+                  like: flip it back to false (or apply a TrainingRestore) to bring them back.
+                type: boolean
+            required:
+            - checkpoint
+            type: object
+            x-kubernetes-validations:
+            - message: 'restore.placements requires restore.mode: Reload, because
+                a CRIU archive only exists on the node that produced it'
+              rule: '!has(self.restore) || !has(self.restore.placements) || size(self.restore.placements)
+                == 0 || (has(self.restore.mode) && self.restore.mode == ''Reload'')'
+          status:
+            description: status defines the observed state of TrainingMigration
+            properties:
+              checkpointName:
+                description: CheckpointName is the child TrainingCheckpoint this migration
+                  owns.
+                type: string
+              checkpointPhase:
+                description: CheckpointPhase mirrors that child's phase, so one get
+                  shows both halves.
+                type: string
+              completionTime:
+                description: CompletionTime is when the migration reached a terminal
+                  phase.
+                format: date-time
+                type: string
+              conditions:
+                description: |-
+                  Conditions represent the latest available observations of the
+                  TrainingMigration's current state.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              holdUntil:
+                description: HoldUntil is when the hold window ends and the restore
+                  starts.
+                format: date-time
+                type: string
+              message:
+                description: Message provides human-readable detail about the current
+                  state.
+                type: string
+              observedGeneration:
+                description: ObservedGeneration is the spec generation last reconciled.
+                format: int64
+                type: integer
+              phase:
+                description: Phase is the overall phase of the migration.
+                type: string
+              restoreName:
+                description: RestoreName is the child TrainingRestore this migration
+                  owns, once created.
+                type: string
+              restorePhase:
+                description: RestorePhase mirrors that child's phase.
+                type: string
+              startTime:
+                description: StartTime is when the migration started.
+                format: date-time
+                type: string
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

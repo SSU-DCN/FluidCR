@@ -17,10 +17,13 @@ limitations under the License.
 package controller
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/lehuannhatrang/fluidcr/operator/internal/ctrlapi"
 )
@@ -35,11 +38,66 @@ const (
 	AnnotationContainer = "fluidcr.dcnlab.com/container"
 	// EnvCtrlPort is the in-pod control-API port environment variable.
 	EnvCtrlPort = "FLUIDCR_CTRL_PORT"
+	// EnvCheckpointPath is the per-rank checkpoint file, whose parent directory
+	// name is how a rank's saved state is addressed on the shared PVC.
+	EnvCheckpointPath = "FLUIDCR_CHECKPOINT_PATH"
 )
 
 // isInjected reports whether the pod was wired by the FluidCR webhook.
 func isInjected(pod *corev1.Pod) bool {
 	return pod.Annotations[AnnotationInjected] == "true"
+}
+
+// listRankPods maps rank -> pod for every pod in the namespace that matches the
+// selector and carries a parseable rank label, skipping pods being deleted.
+//
+// Deliberately does not filter on pod phase: a checkpoint only cares about
+// Running pods, while a restore has to watch pods that are still starting.
+func listRankPods(ctx context.Context, c client.Client, namespace string, selector *metav1.LabelSelector, rankLabelKey string) (map[int32]*corev1.Pod, error) {
+	sel, err := metav1.LabelSelectorAsSelector(selector)
+	if err != nil {
+		return nil, fmt.Errorf("invalid selector: %w", err)
+	}
+
+	var pods corev1.PodList
+	if err := c.List(ctx, &pods,
+		client.InNamespace(namespace),
+		client.MatchingLabelsSelector{Selector: sel},
+	); err != nil {
+		return nil, err
+	}
+
+	out := make(map[int32]*corev1.Pod)
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if pod.DeletionTimestamp != nil {
+			continue
+		}
+		raw, ok := pod.Labels[rankLabelKey]
+		if !ok {
+			continue
+		}
+		rank, err := strconv.ParseInt(raw, 10, 32)
+		if err != nil {
+			continue
+		}
+		out[int32(rank)] = pod
+	}
+	return out, nil
+}
+
+// podReady reports whether a pod is Running with a true Ready condition.
+func podReady(pod *corev1.Pod) bool {
+	if pod == nil || pod.Status.Phase != corev1.PodRunning {
+		return false
+	}
+	for i := range pod.Status.Conditions {
+		c := &pod.Status.Conditions[i]
+		if c.Type == corev1.PodReady {
+			return c.Status == corev1.ConditionTrue
+		}
+	}
+	return false
 }
 
 // resolveContainerName picks the container to CRIU-checkpoint. Precedence:

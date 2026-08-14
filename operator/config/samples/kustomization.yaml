@@ -1,4 +1,7 @@
 ## Append samples of your project ##
 resources:
 - fluidcr_v1alpha1_fluidcrmigration.yaml
+- fluidcr_v1alpha1_trainingcheckpoint.yaml
+- fluidcr_v1alpha1_trainingrestore.yaml
+- fluidcr_v1alpha1_trainingmigration.yaml
 # +kubebuilder:scaffold:manifestskustomizesamples

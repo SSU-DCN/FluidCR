@@ -22,10 +22,19 @@ rules:
   - apps
   resources:
   - deployments
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - apps
+  resources:
   - statefulsets
   verbs:
   - get
   - list
+  - patch
+  - update
   - watch
 - apiGroups:
   - batch
@@ -39,6 +48,9 @@ rules:
   - fluidcr.dcnlab.com
   resources:
   - fluidcrmigrations
+  - trainingcheckpoints
+  - trainingmigrations
+  - trainingrestores
   verbs:
   - create
   - delete
@@ -51,12 +63,18 @@ rules:
   - fluidcr.dcnlab.com
   resources:
   - fluidcrmigrations/finalizers
+  - trainingcheckpoints/finalizers
+  - trainingmigrations/finalizers
+  - trainingrestores/finalizers
   verbs:
   - update
 - apiGroups:
   - fluidcr.dcnlab.com
   resources:
   - fluidcrmigrations/status
+  - trainingcheckpoints/status
+  - trainingmigrations/status
+  - trainingrestores/status
   verbs:
   - get
   - patch

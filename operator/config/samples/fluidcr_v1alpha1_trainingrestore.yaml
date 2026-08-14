@@ -1,0 +1,27 @@
+apiVersion: fluidcr.dcnlab.com/v1alpha1
+kind: TrainingRestore
+metadata:
+  labels:
+    app.kubernetes.io/name: operator
+    app.kubernetes.io/managed-by: kustomize
+  name: trainingrestore-sample
+  namespace: fluidcr-demo
+spec:
+  # Everything else is read from this TrainingCheckpoint: the per-rank archive,
+  # node, StatefulSet and container from its status, the selector and rank label
+  # from its spec.
+  checkpointRef:
+    name: trainingcheckpoint-sample
+  # CRIU (default) resumes the exact process image and is pinned back to the node
+  # that holds the archive. Reload starts a fresh container that loads
+  # /checkpoint/rankN/latest.pt and may land anywhere.
+  mode: CRIU
+  # ranks: [1]                     # optional; default is every rank of the checkpoint
+  # resume: true                   # false leaves the world paused after the ranks are back
+  # readyTimeoutSeconds: 900
+  # resumeTimeoutSeconds: 300
+  # placements:                    # mode: Reload only
+  #   - rank: 1
+  #     nodeSelector:
+  #       nvidia.com/gpu.product: NVIDIA-GeForce-RTX-5090
+  #     resourceClaimTemplateName: fluidcr-ddp-gpu-5090

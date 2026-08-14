@@ -1,0 +1,21 @@
+apiVersion: fluidcr.dcnlab.com/v1alpha1
+kind: TrainingMigration
+metadata:
+  labels:
+    app.kubernetes.io/name: operator
+    app.kubernetes.io/managed-by: kustomize
+  name: trainingmigration-sample
+  namespace: fluidcr-demo
+spec:
+  # The checkpoint half, passed verbatim to the child TrainingCheckpoint.
+  checkpoint:
+    selector:
+      matchLabels:
+        app: fluidcr-ddp-sts
+    ranks: [1]
+  # The restore half. Omit it entirely for a CRIU restore of every checkpointed
+  # rank followed by a resume, which is what these values already say.
+  restore:
+    mode: CRIU
+  # holdSeconds: 600      # keep the GPUs free for 10 minutes before restoring
+  # skipRestore: true     # checkpoint only: the ranks stay down until you say so

@@ -1,0 +1,30 @@
+apiVersion: fluidcr.dcnlab.com/v1alpha1
+kind: TrainingCheckpoint
+metadata:
+  labels:
+    app.kubernetes.io/name: operator
+    app.kubernetes.io/managed-by: kustomize
+  name: trainingcheckpoint-sample
+  namespace: fluidcr-demo
+spec:
+  # Must match the WHOLE world, survivors included: the controller reads each
+  # pod's rank from the rank label and needs the survivors to pick a coordinator.
+  selector:
+    matchLabels:
+      app: fluidcr-ddp-sts
+  # Exactly one of ranks or allRanks is required; neither is rejected rather than
+  # read as "everything". Ranks 1 and 2 free their GPU in one coordinated round;
+  # rank 0 keeps its VRAM and parks until a restore resumes the world.
+  ranks:
+    - 1
+    - 2
+  # allRanks: true                 # the whole world instead -- no survivor
+  # rankLabel: fluidcr-rank
+  # container: trainer
+  # coordinatorRank: 0
+  # scaleDown: true
+  # resumeOnFailure: false
+  # appCheckpointTimeoutSeconds: 300
+  # parkTimeoutSeconds: 900
+  # kubeletTimeoutSeconds: 600
+  # scaleDownTimeoutSeconds: 300

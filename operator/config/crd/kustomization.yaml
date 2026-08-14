@@ -3,6 +3,9 @@
 # It should be run by config/default
 resources:
 - bases/fluidcr.dcnlab.com_fluidcrmigrations.yaml
+- bases/fluidcr.dcnlab.com_trainingcheckpoints.yaml
+- bases/fluidcr.dcnlab.com_trainingrestores.yaml
+- bases/fluidcr.dcnlab.com_trainingmigrations.yaml
 # +kubebuilder:scaffold:crdkustomizeresource
 
 patches:

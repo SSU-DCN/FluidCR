@@ -1,0 +1,21 @@
+# kubectl apply -k deploy/archive-janitor
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: fluidcr-system
+
+resources:
+  - daemonset.yaml
+
+# Generated from the real script rather than a copy pasted into a ConfigMap, so the
+# manifest and archive_janitor.py (which tests/test_archive_janitor.py covers) can
+# never drift apart. The script lives here rather than in scripts/ because kustomize
+# refuses to read files outside the kustomization directory.
+configMapGenerator:
+  - name: fluidcr-archive-janitor
+    files:
+      - archive_janitor.py
+
+# The DaemonSet references the ConfigMap by its plain name, and a content hash
+# suffix would break that reference on every script change.
+generatorOptions:
+  disableNameSuffixHash: true

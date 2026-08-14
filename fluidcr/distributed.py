@@ -10,6 +10,7 @@ rendezvous key namespace. See :func:`generation_scoped_store` for why that is no
 optional.
 """
 
+import glob
 import json
 import os
 import tempfile
@@ -19,6 +20,9 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 _MANIFEST_NAME = "migration-manifest.json"
 _GENERATION_NAME = "migration-generation"
+
+# Suffix of the per-rank checkpoint metadata sidecar (see write_checkpoint_meta).
+_META_SUFFIX = ".meta.json"
 
 # Outermost store-key segment: "fluidcr-gen<N>". Bumping N moves the whole process
 # group onto virgin keys. No trailing slash -- PrefixStore inserts the separator.
@@ -82,17 +86,60 @@ def write_manifest(targets: Targets) -> str:
     return _atomic_write(manifest_path(), json.dumps(payload), ".manifest-")
 
 
-def read_migration_targets() -> Targets:
+# How long to wait for a manifest that must exist. Only used by callers that
+# already know a round was declared (see read_migration_targets).
+_MANIFEST_WAIT_SECONDS: float = float(
+    os.environ.get("FLUIDCR_MANIFEST_WAIT_SECONDS", "15")
+)
+
+
+def _refresh_dir_cache(path: str) -> None:
+    """Force a fresh directory lookup, defeating NFS negative-entry caching."""
+    try:
+        os.listdir(os.path.dirname(path) or ".")
+    except OSError:
+        pass
+
+
+def read_migration_targets(wait_seconds: float = 0.0) -> Targets:
     """Read the manifest. Returns ``"all"`` or a list of rank ints.
 
     A missing or unparseable manifest defaults to ``"all"`` (full checkpoint) --
     a bare trigger with no manifest means "everyone checkpoints".
+
+    ``wait_seconds`` exists because that default is also the most destructive
+    reading, and on a multi-node cluster the manifest can be legitimately invisible
+    for a moment: it is written by one pod and read by every other through an NFS
+    client that caches directory lookups, including negative ones. A rank that
+    reads too early sees no manifest, concludes "everyone checkpoints", drops its
+    VRAM and reloads from disk -- turning a partial migration into a full one, and
+    into a diverged world if that rank had no checkpoint to reload.
+
+    Callers that already know a round is pending (the all-reduce told them) should
+    therefore pass a timeout: the file must exist, so waiting is correct. Callers
+    that are merely looking should not, and keep the immediate legacy answer.
     """
-    try:
-        with open(manifest_path()) as fh:
-            data = json.load(fh)
-    except (FileNotFoundError, ValueError):
-        return "all"
+    path = manifest_path()
+    deadline = time.time() + max(0.0, wait_seconds)
+    waited = False
+    while True:
+        try:
+            with open(path) as fh:
+                data = json.load(fh)
+            break
+        except (FileNotFoundError, ValueError):
+            if time.time() >= deadline:
+                if waited:
+                    from fluidcr._config import warn
+
+                    warn(
+                        f"migration manifest {path} never became readable after "
+                        f"{wait_seconds:.0f}s -- falling back to a full checkpoint"
+                    )
+                return "all"
+            waited = True
+            _refresh_dir_cache(path)
+            time.sleep(0.2)
     t = data.get("targets", "all")
     if t == "all":
         return "all"
@@ -102,6 +149,88 @@ def read_migration_targets() -> Targets:
         except (TypeError, ValueError):
             return "all"
     return "all"
+
+
+# ---------------------------------------------------------------------------
+# Checkpoint metadata sidecar -- the training step a saved .pt corresponds to
+# ---------------------------------------------------------------------------
+#
+# A .pt file only reveals its training step to a reader that can `torch.load` it,
+# which no external controller (and no torch-free process) can do. Every save
+# therefore drops a tiny JSON sidecar next to the .pt, and because the per-rank
+# directories sit on the shared PVC, ONE pod can report the step of every rank in
+# the world -- which is what makes a cross-rank consistency check possible at all.
+#
+# Ranks in a data-parallel job step in lockstep, so two ranks reporting different
+# steps means their state diverged: one of them was restarted independently and
+# reloaded (or failed to reload) on its own. DDP does not notice -- the gradient
+# all_reduce only requires matching shapes -- so nothing downstream catches it.
+
+
+def meta_path(checkpoint_path: str) -> str:
+    """Absolute path of the metadata sidecar belonging to *checkpoint_path*."""
+    return checkpoint_path + _META_SUFFIX
+
+
+def write_checkpoint_meta(
+    checkpoint_path: str,
+    global_step: int,
+    step_counts: Optional[List[int]] = None,
+    rank: Optional[int] = None,
+    world_size: Optional[int] = None,
+) -> str:
+    """Record which training step *checkpoint_path* holds. Returns the sidecar path.
+
+    Written atomically and AFTER the .pt itself, so a sidecar that exists always
+    describes a complete checkpoint file.
+    """
+    payload: Dict[str, Any] = {
+        "global_step": int(global_step),
+        "step_counts": [int(c) for c in (step_counts or [])],
+        "saved_at": time.time(),
+        "generation": read_generation(),
+    }
+    resolved_rank = rank if rank is not None else _env_int("RANK")
+    if resolved_rank is not None:
+        payload["rank"] = int(resolved_rank)
+    resolved_world = world_size if world_size is not None else _env_int("WORLD_SIZE")
+    if resolved_world is not None:
+        payload["world_size"] = int(resolved_world)
+    return _atomic_write(meta_path(checkpoint_path), json.dumps(payload), ".meta-")
+
+
+def read_checkpoint_meta(checkpoint_path: str) -> Optional[Dict]:
+    """Parse the sidecar of *checkpoint_path*, or ``None`` when absent/unreadable."""
+    try:
+        with open(meta_path(checkpoint_path)) as fh:
+            data = json.load(fh)
+    except (FileNotFoundError, OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def world_checkpoint_steps(base: Optional[str] = None) -> Dict[str, int]:
+    """Map per-rank directory name -> saved global step, for every visible sidecar.
+
+    Keyed by directory basename (``rank1``) rather than by the rank number in the
+    payload: the directory layout is what the operator addresses ranks by, and an
+    older sidecar may predate the ``rank`` field.
+    """
+    root = base or _base_dir()
+    out: Dict[str, int] = {}
+    for path in sorted(glob.glob(os.path.join(root, "*", "*" + _META_SUFFIX))):
+        try:
+            with open(path) as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict) or "global_step" not in data:
+            continue
+        try:
+            out[os.path.basename(os.path.dirname(path))] = int(data["global_step"])
+        except (TypeError, ValueError):
+            continue
+    return out
 
 
 # ---------------------------------------------------------------------------

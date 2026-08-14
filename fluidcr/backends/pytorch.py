@@ -259,6 +259,17 @@ def _save_checkpoint(path: str) -> None:
     torch.save(payload, tmp_path)
     os.replace(tmp_path, path)
 
+    # Sidecar last: a reader that finds it can rely on the .pt being complete.
+    # This is the only way an external controller (or any torch-free process) can
+    # learn which step this rank is at, and therefore the only way a restore can
+    # verify that the ranks it is about to resume agree with each other.
+    try:
+        from fluidcr.distributed import write_checkpoint_meta
+
+        write_checkpoint_meta(path, global_step, step_counts)
+    except Exception as exc:  # pragma: no cover - never fail a save over metadata
+        warn(f"could not write checkpoint metadata sidecar for {path}: {exc}")
+
 
 # ---------------------------------------------------------------------------
 # Checkpoint load (auto-resume)
@@ -477,13 +488,18 @@ def _maybe_coordinated_checkpoint(opt: Any) -> None:
         return
 
     from fluidcr.distributed import (
+        _MANIFEST_WAIT_SECONDS,
         is_full,
         rank_is_target,
         read_migration_targets,
         survivor_pause_and_rebuild,
     )
 
-    targets = read_migration_targets()
+    # The all-reduce already established that a round is pending, so the manifest
+    # exists by construction -- any failure to see it is a stale directory lookup on
+    # this node's NFS client, not an absent file. Waiting is the correct answer;
+    # guessing "all" would make a rank on another node drop VRAM it should keep.
+    targets = read_migration_targets(wait_seconds=_MANIFEST_WAIT_SECONDS)
     if isinstance(targets, list) and not targets:
         warn("Migration triggered but manifest target list is empty -- no-op.")
         # This rank rendezvoused and will keep training, not exit -- so if it was

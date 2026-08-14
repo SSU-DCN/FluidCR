@@ -434,6 +434,150 @@ def resume_all_pending() -> Dict[str, str]:
 
 
 # ---------------------------------------------------------------------------
+# Status snapshot -- the readiness signal external controllers poll
+# ---------------------------------------------------------------------------
+
+
+def _status_base_dirs() -> List[str]:
+    """Directories that may hold lock / pause-lock files, without duplicates.
+
+    Mirrors :func:`resume_all_pending`: the ctrl base dir and the shared
+    checkpoint base can differ when ``FLUIDCR_CHECKPOINT_DIR`` is unset and the
+    PVC is not rooted at ``/checkpoint``.
+    """
+    from fluidcr.distributed import _base_dir
+
+    bases: List[str] = []
+    for base in (_BASE_DIR, _base_dir()):
+        if base not in bases:
+            bases.append(base)
+    return bases
+
+
+def _pending_paths(name: str) -> List[str]:
+    """Absolute path of every ``<base>/*/<name>`` file currently present."""
+    paths: List[str] = []
+    for base in _status_base_dirs():
+        paths.extend(glob.glob(os.path.join(base, "*", name)))
+    return sorted(set(paths))
+
+
+def _age_seconds(path: str) -> Optional[float]:
+    """Seconds since *path* was last modified, or ``None`` if it does not exist.
+
+    Reported as an age rather than a timestamp on purpose: the controller has to
+    decide whether a lock belongs to the round it just declared, and comparing an
+    in-pod age against its own elapsed time needs no clock agreement between the
+    node and the controller.
+    """
+    try:
+        return max(0.0, time.time() - os.path.getmtime(path))
+    except OSError:
+        return None
+
+
+def _own_lock_dir() -> str:
+    """Directory holding THIS rank's lock / pause-lock, or "" if unknown.
+
+    In distributed mode every rank sets ``FLUIDCR_CHECKPOINT_PATH`` to
+    ``<pvc>/rankN/latest.pt``, so the rank's own lock files sit next to it. In
+    single-pod mode the lock dir is named after the launcher PID and there is no
+    stable per-pod directory, hence the empty string.
+    """
+    explicit = os.environ.get("FLUIDCR_CHECKPOINT_PATH", "")
+    if explicit:
+        return os.path.dirname(explicit)
+    return ""
+
+
+def status_snapshot() -> Dict:
+    """Report what an external controller needs to sequence a migration.
+
+    The two fields that matter for automation are ``own_lock`` and
+    ``gpu_workers_alive``: together they mean "this rank saved its state, freed
+    its VRAM and its worker is gone, so the launcher is parked at the lock".
+    That is the only safe moment to take a CRIU container checkpoint -- dumping
+    earlier captures a process still holding GPU memory.
+
+    ``own_pause_lock`` is the survivor-side equivalent: this rank kept its VRAM
+    and is parked waiting to rebuild its process group.
+
+    ``own_lock_age_seconds`` exists because those two fields alone are not proof.
+    A lock left behind by an earlier, abandoned round satisfies ``own_lock``, and
+    ``gpu_workers_alive`` also reads 0 in the gap between a worker exiting and the
+    next one opening its GPU. Together those two make a stale lock look exactly
+    like a fresh park, so a controller must additionally require the lock to be
+    younger than its own request.
+
+    ``checkpoint_steps`` maps each per-rank directory to the training step its
+    saved ``.pt`` holds, for every rank visible on the shared PVC. Ranks in a
+    data-parallel job move in lockstep, so disagreement there means the world
+    diverged -- something DDP itself never reports.
+
+    Only live registrations appear in ``workers``; :func:`registered_worker_pids`
+    prunes entries whose launcher or worker has exited.
+    """
+    from fluidcr.distributed import (
+        manifest_path,
+        read_checkpoint_meta,
+        read_generation,
+        world_checkpoint_steps,
+    )
+
+    own_dir = _own_lock_dir()
+    workers: List[Dict] = []
+    gpu_workers_alive = 0
+    for launcher_pid, worker_pid in sorted(registered_worker_pids().items()):
+        uses_gpu = _pid_uses_gpu(worker_pid)
+        if uses_gpu:
+            gpu_workers_alive += 1
+        workers.append(
+            {
+                "launcher_pid": launcher_pid,
+                "worker_pid": worker_pid,
+                "uses_gpu": uses_gpu,
+            }
+        )
+
+    manifest: Optional[Dict] = None
+    try:
+        with open(manifest_path()) as fh:
+            manifest = json.load(fh)
+    except (FileNotFoundError, OSError, ValueError):
+        manifest = None
+
+    own_meta: Optional[Dict] = None
+    own_step: Optional[int] = None
+    checkpoint_path = os.environ.get("FLUIDCR_CHECKPOINT_PATH", "")
+    if checkpoint_path:
+        own_meta = read_checkpoint_meta(checkpoint_path)
+        if own_meta is not None:
+            try:
+                own_step = int(own_meta["global_step"])
+            except (KeyError, TypeError, ValueError):
+                own_step = None
+
+    return {
+        "checkpoint_dir": own_dir,
+        "own_lock": bool(own_dir) and os.path.exists(os.path.join(own_dir, "lock")),
+        "own_lock_age_seconds": _age_seconds(os.path.join(own_dir, "lock"))
+        if own_dir
+        else None,
+        "own_pause_lock": bool(own_dir)
+        and os.path.exists(os.path.join(own_dir, "pause-lock")),
+        "gpu_workers_alive": gpu_workers_alive,
+        "workers": workers,
+        "locks": _pending_paths("lock"),
+        "pause_locks": _pending_paths("pause-lock"),
+        "manifest": manifest,
+        "generation": read_generation(),
+        "own_global_step": own_step,
+        "own_checkpoint_saved_at": (own_meta or {}).get("saved_at"),
+        "checkpoint_steps": world_checkpoint_steps(),
+    }
+
+
+# ---------------------------------------------------------------------------
 # REST API server
 # ---------------------------------------------------------------------------
 
@@ -466,6 +610,12 @@ class _CtrlRequestHandler(BaseHTTPRequestHandler):
             self._handle_checkpoint()
         elif self.path == "/resume":
             self._handle_resume()
+        else:
+            self._send_json(404, {"error": "not-found"})
+
+    def do_GET(self) -> None:  # noqa: N802
+        if self.path == "/status":
+            self._send_json(200, status_snapshot())
         else:
             self._send_json(404, {"error": "not-found"})
 
@@ -609,6 +759,13 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Resume all pending checkpoints under the base directory.",
     )
 
+    # status ------------------------------------------------------------------
+    subparsers.add_parser(
+        "status",
+        help="Print this pod's control-API status snapshot as JSON (same "
+        "payload as GET /status).",
+    )
+
     # api-server --------------------------------------------------------------
     p_api = subparsers.add_parser(
         "api-server", help="Run the in-container REST control API server."
@@ -685,6 +842,10 @@ def main_cli(argv: Optional[List[str]] = None) -> int:
                 print(f"PPID {ppid}: {status}")
         else:
             parser.error("resume: one of --ppid/--all is required")
+        return 0
+
+    if args.command == "status":
+        print(json.dumps(status_snapshot(), indent=2, sort_keys=True))
         return 0
 
     if args.command == "api-server":

@@ -11,8 +11,8 @@
 #   added    resources.limits["nvidia.com/gpu"]: 1 -- the classic extended
 #            resource advertised by nvidia-device-plugin-daemonset. gpu-1 reports
 #            capacity nvidia.com/gpu: 4
-#   kept     nodeSelector kubernetes.io/hostname: gpu-1 -- but see below, it is no
-#            longer decoration
+#   kept     the per-rank nodeSelector -- but see below, it is no longer
+#            decoration. Ranks 0 and 1 pin gpu-1, rank 2 pins gpu-3
 #   Everything else (Services, labels, env, probes, volumes, OnDelete strategy) is
 #   byte-identical to ddp-statefulset.yaml; read that file for the rationale of any
 #   field this header does not mention.
@@ -25,18 +25,49 @@
 #   nodeSelector removed the scheduler may put a rank on any node that has a free
 #   nvidia.com/gpu, and the run silently becomes heterogeneous or cross-node.
 #
-#   Two further reasons this manifest must pin gpu-1 anyway:
-#     * the wheel comes off hostPath /home/ubuntu/anhvt/code/FluidCR/dist with
-#       `type: Directory` -- that path is this repo's checkout on gpu-1, and
-#       kubelet hard-fails the mount on any other node;
-#     * a CRIU archive only exists on the node that produced it, so flow (B) in
-#       ddp-statefulset.yaml needs a known node per rank regardless.
+#   One further reason each rank must name its node: a CRIU archive only exists on
+#   the node that produced it, so flow (B) in ddp-statefulset.yaml needs a known
+#   node per rank regardless.
+#
+#   RANK 2 IS ON gpu-3, NOT gpu-1 -- this is a cross-node run on purpose, and it is
+#   what the ISA pinning further down exists for. It is also why no rank mounts a
+#   hostPath any more; see THE WHEEL below.
 #
 #   Selecting by capability instead of by hostname is the other reasonable shape --
 #   gpu-1 carries both a hand-applied `gpu-pool: v100` and GPU-feature-discovery's
-#   `nvidia.com/gpu.product: Tesla-V100-PCIE-32GB`. It stops being equivalent the
-#   moment a second V100 node exists, because then the hostPath above decides the
-#   outcome instead of the scheduler.
+#   `nvidia.com/gpu.product: Tesla-V100-PCIE-32GB`, and gpu-3 the RTX 5090
+#   equivalents. It stops being equivalent the moment a second node of either model
+#   exists, because a rank's CRIU archive is then no longer where the scheduler put
+#   the replacement pod.
+#
+# THE WHEEL COMES OFF THE SHARED PVC, NOT A hostPath
+#   Every rank runs `pip install --no-index /checkpoint/dist/fluidcr-*.whl` from the
+#   RWX nfs-csi claim it already mounts at /checkpoint. The earlier hostPath
+#   (/home/ubuntu/anhvt/code/FluidCR/dist, `type: Directory`) is this repo's
+#   checkout, which exists on gpu-1 only, so rank 2 hung in ContainerCreating:
+#     MountVolume.SetUp failed for volume "fluidcr-dist": hostPath type check
+#     failed: /home/ubuntu/anhvt/code/FluidCR/dist is not a directory
+#   kubelet hard-fails that mount rather than creating the directory, and it does
+#   so on every node but the dev box. One copy on the PVC is node-independent and
+#   rules out a version skew where only some nodes see a rebuilt wheel. The cost is
+#   that the copy is manual -- re-stage it after every `make wheel`, see
+#   PREREQUISITES. If the file is missing, `set -e` kills the container inside pip
+#   ("Requirement ... looks like a filename, but the file does not exist") and all
+#   three ranks CrashLoopBackOff; wiping /checkpoint to reset the demo takes the
+#   wheel with it, so re-stage before the next apply.
+#
+# THE INSTALL IS OFFLINE -- NO transformers, NO PyPI
+#   The wheel declares no Requires-Dist and train_ddp.py imports only torch (the
+#   model is a plain nn.LSTM), so --no-index is enough and the step finishes in
+#   about a second. It used to also `pip install 'transformers>=4.40.0'`, which
+#   nothing imports: that pulled transformers 5.15.0 (11.7 MB) plus tokenizers,
+#   safetensors and hf_xet from PyPI at ~50 KB/s per pod, and because the image's
+#   /home/ray/.cache/pip is not writable ("The cache has been disabled") every pod
+#   re-downloaded the set on every restart. The ranks sat at 0/1 for minutes with
+#   the last log line `Downloading transformers-5.15.0-py3-none-any.whl (11.7 MB)`
+#   -- not hung, just waiting on a download nothing needed. Add a package here only
+#   if the training script actually imports it, and stage its wheel next to
+#   fluidcr's so the install stays offline.
 #
 # DO NOT RUN THIS AND ddp-statefulset.yaml AT THE SAME TIME
 #   The DRA driver and the device plugin hand out the SAME four physical V100s and
@@ -67,6 +98,10 @@
 # PREREQUISITES
 #   kubectl apply -f examples/ray/with-fluidcr/pvc-nfs.yaml
 #   kubectl apply -f examples/ray/with-fluidcr/training-script.yaml
+#   Stage the wheel on the claim -- any pod that mounts it will do, so the first
+#   time round bring up rank 0 alone, or borrow a pod from another job:
+#     kubectl exec -n fluidcr-demo fluidcr-ddp-rank0-0 -- mkdir -p /checkpoint/dist
+#     kubectl cp dist/fluidcr-*.whl fluidcr-demo/fluidcr-ddp-rank0-0:/checkpoint/dist/
 #   kubectl apply -f examples/statefulset/ddp-statefulset-nodeselector.yaml
 #   No resource-claim-template.yaml -- that is the point of this variant.
 # ---------------------------------------------------------------------------
@@ -158,8 +193,8 @@ spec:
             - |
               set -e
 
-              echo "--> Installing FluidCR from local wheel + transformers..."
-              pip install /dist/fluidcr-*.whl 'transformers>=4.40.0'
+              echo "--> Installing FluidCR from the wheel staged on the claim..."
+              pip install --no-index /checkpoint/dist/fluidcr-*.whl
 
               mkdir -p "$(dirname "$FLUIDCR_CHECKPOINT_PATH")"
 
@@ -191,6 +226,22 @@ spec:
               value: "/checkpoint/rank0/latest.pt"
             - name: FLUIDCR_REGISTRY_DIR
               value: "/tmp/fluidcr-workers"
+            # Cap the runtime ISA at x86-64-v3 (AVX2), the common baseline
+            # across the pool (gpu-1 is x86-64-v4/AVX-512, gpu-3 is x86-64-v3).
+            # The instruction set is chosen once at process startup and baked
+            # into the CRIU memory image, so a checkpoint taken on an AVX-512
+            # node otherwise SIGILLs when restored on an AVX2-only node. Every
+            # library that does startup CPU dispatch must be pinned here.
+            - name: GLIBC_TUNABLES
+              value: "glibc.cpu.hwcaps=-AVX512F,-AVX512BW,-AVX512CD,-AVX512DQ,-AVX512VL,-AVX512_VBMI,-AVX512_VBMI2,-AVX512_VNNI,-AVX512_BITALG,-AVX512_VPOPCNTDQ,-AVX512_IFMA,-AVX512_BF16,-AVX512_FP16"
+            - name: ATEN_CPU_CAPABILITY
+              value: "avx2"
+            - name: MKL_ENABLE_INSTRUCTIONS
+              value: "AVX2"
+            - name: OPENBLAS_CORETYPE
+              value: "Haswell"
+            - name: NPY_DISABLE_CPU_FEATURES
+              value: "AVX512F AVX512CD AVX512_SKX AVX512_CLX AVX512_CNL AVX512_ICL"
 
           # nvidia.com/gpu is an extended resource: limits only, requests are
           # copied from limits, and the value must be an integer. This is the whole
@@ -229,8 +280,6 @@ spec:
               mountPath: /workspace
             - name: checkpoint
               mountPath: /checkpoint
-            - name: fluidcr-dist
-              mountPath: /dist
             - name: shared-mem
               mountPath: /dev/shm
 
@@ -241,10 +290,6 @@ spec:
         - name: checkpoint
           persistentVolumeClaim:
             claimName: fluidcr-checkpoint-shared
-        - name: fluidcr-dist
-          hostPath:
-            path: /home/ubuntu/anhvt/code/FluidCR/dist
-            type: Directory
         - name: shared-mem
           emptyDir:
             medium: Memory
@@ -291,8 +336,8 @@ spec:
             - |
               set -e
 
-              echo "--> Installing FluidCR from local wheel + transformers..."
-              pip install /dist/fluidcr-*.whl 'transformers>=4.40.0'
+              echo "--> Installing FluidCR from the wheel staged on the claim..."
+              pip install --no-index /checkpoint/dist/fluidcr-*.whl
 
               mkdir -p "$(dirname "$FLUIDCR_CHECKPOINT_PATH")"
 
@@ -330,6 +375,18 @@ spec:
               value: "/checkpoint/rank1/latest.pt"
             - name: FLUIDCR_REGISTRY_DIR
               value: "/tmp/fluidcr-workers"
+            # See rank0: cap the ISA at x86-64-v3 (AVX2) so this rank's
+            # checkpoint restores on either gpu-1 or gpu-3 without SIGILL.
+            - name: GLIBC_TUNABLES
+              value: "glibc.cpu.hwcaps=-AVX512F,-AVX512BW,-AVX512CD,-AVX512DQ,-AVX512VL,-AVX512_VBMI,-AVX512_VBMI2,-AVX512_VNNI,-AVX512_BITALG,-AVX512_VPOPCNTDQ,-AVX512_IFMA,-AVX512_BF16,-AVX512_FP16"
+            - name: ATEN_CPU_CAPABILITY
+              value: "avx2"
+            - name: MKL_ENABLE_INSTRUCTIONS
+              value: "AVX2"
+            - name: OPENBLAS_CORETYPE
+              value: "Haswell"
+            - name: NPY_DISABLE_CPU_FEATURES
+              value: "AVX512F AVX512CD AVX512_SKX AVX512_CLX AVX512_CNL AVX512_ICL"
 
           resources:
             requests:
@@ -364,8 +421,6 @@ spec:
               mountPath: /workspace
             - name: checkpoint
               mountPath: /checkpoint
-            - name: fluidcr-dist
-              mountPath: /dist
             - name: shared-mem
               mountPath: /dev/shm
 
@@ -376,10 +431,6 @@ spec:
         - name: checkpoint
           persistentVolumeClaim:
             claimName: fluidcr-checkpoint-shared
-        - name: fluidcr-dist
-          hostPath:
-            path: /home/ubuntu/anhvt/code/FluidCR/dist
-            type: Directory
         - name: shared-mem
           emptyDir:
             medium: Memory
@@ -426,8 +477,8 @@ spec:
             - |
               set -e
 
-              echo "--> Installing FluidCR from local wheel + transformers..."
-              pip install /dist/fluidcr-*.whl 'transformers>=4.40.0'
+              echo "--> Installing FluidCR from the wheel staged on the claim..."
+              pip install --no-index /checkpoint/dist/fluidcr-*.whl
 
               mkdir -p "$(dirname "$FLUIDCR_CHECKPOINT_PATH")"
 
@@ -463,6 +514,19 @@ spec:
               value: "/checkpoint/rank2/latest.pt"
             - name: FLUIDCR_REGISTRY_DIR
               value: "/tmp/fluidcr-workers"
+            # See rank0: cap the ISA at x86-64-v3 (AVX2). rank2 already runs on
+            # the AVX2-only node gpu-3, but pinning keeps the checkpoint valid
+            # if this rank is ever rescheduled onto an AVX-512 node.
+            - name: GLIBC_TUNABLES
+              value: "glibc.cpu.hwcaps=-AVX512F,-AVX512BW,-AVX512CD,-AVX512DQ,-AVX512VL,-AVX512_VBMI,-AVX512_VBMI2,-AVX512_VNNI,-AVX512_BITALG,-AVX512_VPOPCNTDQ,-AVX512_IFMA,-AVX512_BF16,-AVX512_FP16"
+            - name: ATEN_CPU_CAPABILITY
+              value: "avx2"
+            - name: MKL_ENABLE_INSTRUCTIONS
+              value: "AVX2"
+            - name: OPENBLAS_CORETYPE
+              value: "Haswell"
+            - name: NPY_DISABLE_CPU_FEATURES
+              value: "AVX512F AVX512CD AVX512_SKX AVX512_CLX AVX512_CNL AVX512_ICL"
 
           resources:
             requests:
@@ -497,8 +561,6 @@ spec:
               mountPath: /workspace
             - name: checkpoint
               mountPath: /checkpoint
-            - name: fluidcr-dist
-              mountPath: /dist
             - name: shared-mem
               mountPath: /dev/shm
 
@@ -509,10 +571,6 @@ spec:
         - name: checkpoint
           persistentVolumeClaim:
             claimName: fluidcr-checkpoint-shared
-        - name: fluidcr-dist
-          hostPath:
-            path: /home/ubuntu/anhvt/code/FluidCR/dist
-            type: Directory
         - name: shared-mem
           emptyDir:
             medium: Memory

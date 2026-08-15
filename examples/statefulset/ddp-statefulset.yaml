@@ -1,179 +1,3 @@
-# 3-rank PyTorch DDP training with FluidCR checkpoint/restore -- Ray removed,
-# ONE StatefulSet PER RANK (replicas: 1 each).
-#
-# WHY PER-RANK TEMPLATES AND NOT ONE StatefulSet WITH replicas: 3
-#   A StatefulSet has exactly one pod template. The whole CRIU restore flow is
-#   driven by a PER-POD annotation (`checkpoint-restore.crio.io/trainer: <archive>`)
-#   and, on a multi-node cluster, a PER-POD nodeSelector -- because a CRIU archive
-#   exists only on the node that produced it. With a shared template you can
-#   encode exactly ONE archive path, so migrating two ranks at once
-#   (`fluidcr-ctrl checkpoint --rank 1,2`) forces you to serialize the pod
-#   recreations and re-patch the template between them, and it is outright
-#   impossible when the two archives live on two different nodes.
-#   One StatefulSet per rank makes each rank's template independent again -- the
-#   same property RayCluster had via its three workerGroupSpecs.
-#
-#   Three more things come back for free, all of which the shared-template
-#   version had to work around:
-#     * `fluidcr-rank: "N"` as a real per-pod LABEL, so every existing command
-#       and doc that does `-l fluidcr-rank=1` keeps working, and a
-#       selector-based Service can point at rank 0 (see fluidcr-ddp-master).
-#     * RANK as a literal in `env:` -- no downward-API POD_NAME, no
-#       `${POD_NAME##*-}` ordinal slicing in the shell.
-#     * `FLUIDCR_CHECKPOINT_PATH: /checkpoint/rankN/latest.pt`, matching the Ray
-#       example and the docs instead of a pod-name-derived path.
-#
-#   Cost: three near-identical blocks below. That is parity with
-#   examples/ray/with-fluidcr/raycluster.yaml (three workerGroupSpecs), not a
-#   regression. Pod names carry the StatefulSet's ordinal suffix, so rank 1's pod
-#   is `fluidcr-ddp-rank1-0`.
-#
-# WHY NOT RayCluster AT ALL
-#   In raycluster.yaml every worker overrides `command`, so `ray start` never
-#   runs, no pod joins the Ray cluster, and rendezvous is a plain headless
-#   Service + NCCL. Ray contributes nothing at training runtime but still costs:
-#   a head pod (1 CPU / 2Gi) that exists only so each worker's injected
-#   wait-gcs-ready init container can pass; that init container sitting on the
-#   CRIU restore path; an auto-injected emptyDir at /dev/shm that every restore
-#   Pod must reproduce or CRIU fails with "Missing bind mounts"; and random
-#   pod-name suffixes. All four are gone here.
-#
-# PLACEMENT: ALL THREE RANKS ON gpu-1 (V100)
-#   ranks 0,1,2 -> node gpu-1, claim fluidcr-ddp-gpu-template (Tesla V100-PCIE-32GB)
-#
-#   gpu-1 publishes four V100s through gpu.nvidia.com, so three single-device
-#   claims fit with one card to spare. What actually places a pod is its
-#   ResourceClaimTemplate, not the nodeSelector: only gpu-1 has V100 devices, so
-#   the claim already resolves to exactly one node. The nodeSelectors below are
-#   belt-and-braces -- they keep the intended layout readable.
-#
-#   All three blocks are therefore identical apart from name, rank label/selector,
-#   RANK and the checkpoint path: same runtimeClassName (nvidia-cdi), same
-#   hostPath wheel, same GPU model, homogeneous DDP, and NCCL never leaves the
-#   host.
-#
-#   PUTTING A RANK ON ANOTHER NODE (e.g. the RTX 5090 on gpu-3) is a separate
-#   exercise, and it is not just a nodeSelector edit -- that rank also needs
-#     * claim fluidcr-ddp-gpu-5090 instead of fluidcr-ddp-gpu-template: a
-#       contains("V100") selector can never be satisfied on gpu-3, so the pod
-#       stays Pending with "cannot allocate all claims";
-#     * NO runtimeClassName. CRI-O on gpu-3 exposes only the runc/crun handlers;
-#       asking for nvidia-cdi there fails the sandbox outright with
-#       "failed to find runtime handler nvidia-cdi from runtime list". HAMi's DRA
-#       plugin injects the GPU through a CDI spec, which CRI-O applies itself;
-#     * the wheel off the shared NFS PVC, not the hostPath. The hostPath
-#       /home/ubuntu/.../dist is this repo's checkout on gpu-1, and
-#       `type: Directory` makes kubelet hard-fail the mount on any other node;
-#     * a heterogeneous world: the 5090 (Blackwell, sm_120) and the V100 (sm_70)
-#       are both covered by the image's PyTorch build (torch 2.9.0+cu128,
-#       arch_list ['sm_70','sm_75','sm_80','sm_86','sm_90','sm_100','sm_120'],
-#       nccl (2, 27, 5)), so the mixed world trains -- but DDP syncs gradients
-#       every step, so the step time is set by the SLOWEST rank plus the
-#       inter-node hop and the fast 5090 idles.
-#   See examples/statefulset/resource-claim-template-5090.yaml for why the 5090
-#   claim uses HAMi's device class instead of gpu.nvidia.com.
-#
-# PREREQUISITES (reused as-is from the Ray example -- same namespace, no edits)
-#   kubectl apply -f examples/ray/with-fluidcr/pvc-nfs.yaml
-#   kubectl apply -f examples/ray/with-fluidcr/resource-claim-template.yaml
-#   kubectl apply -f examples/ray/with-fluidcr/training-script.yaml
-#   kubectl apply -f examples/statefulset/ddp-statefulset.yaml
-#
-# ---------------------------------------------------------------------------
-# TWO KINDS OF MIGRATION -- DO NOT CONFLATE THEM
-#
-# (A) IN-PLACE, NO CRIU, NO POD RECREATION. This is the common case and needs
-#     nothing from this manifest. Frees K ranks' GPUs while the survivors keep
-#     model+optimizer state resident in VRAM:
-#
-#       kubectl exec -n fluidcr-demo fluidcr-ddp-rank0-0 -- \
-#         fluidcr-ctrl checkpoint --rank 1,2
-#       # ranks 1,2: save .pt, free VRAM, exit(99); launchers wait at `lock`
-#       # rank 0   : barrier, destroy NCCL, KEEP VRAM, park at `pause-lock`
-#       kubectl exec -n fluidcr-demo fluidcr-ddp-rank0-0 -- fluidcr-ctrl resume --all
-#
-#     The signal is only a trigger and may be sent from ANY pod -- all_reduce(MAX)
-#     propagates "pending" to the whole world and the shared manifest on the PVC
-#     decides roles (fluidcr/ctrl.py:311). One `resume --all` from any pod
-#     unblocks everyone, because lock/pause-lock live on the shared PVC
-#     (fluidcr/ctrl.py:391). Pod recreation and CRIU are explicit non-goals of
-#     this path -- see docs/superpowers/specs/2026-07-02-multi-rank-partial-
-#     migration-design.md.
-#
-# (B) CRIU + POD RECREATION. Only needed when a rank must physically MOVE to a
-#     different node. Two ranks at once, genuinely concurrent -- this is what
-#     per-rank templates buy:
-#
-#     A CRIU archive is a process image bound to the node that produced it AND to
-#     that GPU's driver state, so this path only moves a rank between nodes with
-#     IDENTICAL GPUs. A rank that has to cross V100 -> Blackwell (the 5090 on
-#     gpu-3) is relocated with `mode: Reload` instead, which starts a fresh
-#     container that loads /checkpoint/rankN/latest.pt -- see the header of
-#     examples/statefulset/resource-claim-template-5090.yaml.
-#
-#       # 1. coordinated checkpoint: both target GPUs are free after this
-#       kubectl exec -n fluidcr-demo fluidcr-ddp-rank0-0 -- \
-#         fluidcr-ctrl checkpoint --rank 1,2
-#
-#       # 2. two CRIU dumps -- run them in parallel, different pods/containers
-#       TOKEN=$(kubectl create token checkpoint-sa --duration=1h)
-#       for p in fluidcr-ddp-rank1-0 fluidcr-ddp-rank2-0; do
-#         curl -sk -XPOST -H "Authorization: Bearer $TOKEN" \
-#           "https://localhost:10250/checkpoint/fluidcr-demo/$p/trainer?timeout=600" \
-#           -d '{}' &
-#       done; wait
-#
-#       # 3. each rank's OWN StatefulSet gets its OWN archive (and its own node
-#       #    pin, if the two archives sit on different nodes)
-#       kubectl patch statefulset fluidcr-ddp-rank1 -n fluidcr-demo --type=json -p='[
-#         {"op":"add","path":"/spec/template/metadata/annotations",
-#          "value":{"checkpoint-restore.crio.io/trainer":"/var/lib/kubelet/checkpoints/<archive-1>.tar"}},
-#         {"op":"add","path":"/spec/template/spec/nodeSelector",
-#          "value":{"kubernetes.io/hostname":"gpu-1"}}]'
-#       kubectl patch statefulset fluidcr-ddp-rank2 -n fluidcr-demo --type=json -p='[
-#         {"op":"add","path":"/spec/template/metadata/annotations",
-#          "value":{"checkpoint-restore.crio.io/trainer":"/var/lib/kubelet/checkpoints/<archive-2>.tar"}},
-#         {"op":"add","path":"/spec/template/spec/nodeSelector",
-#          "value":{"kubernetes.io/hostname":"gpu-2"}}]'
-#
-#       # 4. recreate both at once -- one command, no serialization
-#       kubectl delete pod -n fluidcr-demo fluidcr-ddp-rank1-0 fluidcr-ddp-rank2-0
-#
-#       # 5. once BOTH are Running, drop the annotations, THEN resume once
-#       for r in 1 2; do
-#         kubectl patch statefulset fluidcr-ddp-rank$r -n fluidcr-demo --type=json \
-#           -p='[{"op":"remove","path":"/spec/template/metadata/annotations"}]'
-#       done
-#       kubectl exec -n fluidcr-demo fluidcr-ddp-rank0-0 -- fluidcr-ctrl resume --all
-#
-#     Step 5 ordering matters: `resume --all` clears every lock on the PVC in one
-#     call, so running it while a target pod is still restoring leaves the other
-#     ranks blocked inside init_process_group burning the NCCL PG timeout. Wait
-#     for both pods, then resume.
-#
-#     Removing the annotation is not optional: leave it and the next recreation of
-#     that same rank (node drain, eviction) restores the OLD memory image. CRIU
-#     resumes from the image, so the pod's env is ignored and the rank silently
-#     rewinds. The blast radius is one rank here, versus any-of-three with a
-#     shared template.
-#
-#     nodeSelector, never spec.nodeName: nodeName bypasses the scheduler, and DRA
-#     allocates ResourceClaimTemplate-derived claims in the scheduler's
-#     Reserve/PreBind phase, so kubelet would hang on "ResourceClaim not created
-#     yet" forever.
-#
-#     If rank 0 is among the targets, `fluidcr-ctrl` prints a reminder to resume
-#     rank 0 first (fluidcr/ctrl.py:644) -- it hosts the c10d TCPStore.
-#
-# WORLD_SIZE is hardcoded to 3 in all three blocks. Plain DDP is not elastic:
-# targets always respawn in place with the world size unchanged. Changing the
-# rank count means editing all three blocks (and adding a fourth).
-# ---------------------------------------------------------------------------
----
-# Governing headless Service for all three StatefulSets. `serviceName` must
-# point at a Service whose selector matches the pods; one Service can govern
-# several StatefulSets, which is why all three share `app: fluidcr-ddp-sts`.
-# Gives every pod a stable A record: <pod>.fluidcr-ddp-svc.<ns>.svc.cluster.local
 apiVersion: v1
 kind: Service
 metadata:
@@ -183,9 +7,6 @@ metadata:
     app: fluidcr-ddp-sts
 spec:
   clusterIP: None
-  # Ranks 1/2 block on `getent hosts $MASTER_ADDR` at startup, and the readiness
-  # probe below has a 30s initialDelay. Without this flag no pod's A record is
-  # published until it passes, needlessly stalling rendezvous.
   publishNotReadyAddresses: true
   selector:
     app: fluidcr-ddp-sts
@@ -232,24 +53,9 @@ spec:
   serviceName: fluidcr-ddp-svc
   replicas: 1
 
-  # Template edits stay inert until you delete the pod yourself -- so patching in
-  # a checkpoint-restore annotation (or a node pin) never recreates a rank at a
-  # moment you did not choose.
-  #   With per-rank StatefulSets, RollingUpdate would also be SAFE (blast radius
-  #   is this one rank) and would collapse steps 3+4 of flow (B) into a single
-  #   patch. It is not the default here because the migration flow wants the
-  #   annotation staged and verified before the pod goes away.
   updateStrategy:
     type: OnDelete
 
-  # NOTE: no podManagementPolicy. It only orders pods WITHIN one StatefulSet, and
-  # each of these owns exactly one. The three StatefulSets are independent
-  # objects, so their pods are created concurrently -- which is what the shared
-  # template needed `Parallel` to achieve.
-
-  # The selector MUST include fluidcr-rank. Three StatefulSets in one namespace
-  # with overlapping selectors would each believe they own all three pods and
-  # fight over them; adding the rank label keeps the three selectors disjoint.
   selector:
     matchLabels:
       app: fluidcr-ddp-sts
@@ -262,16 +68,12 @@ spec:
         fluidcr-rank: "0"
     spec:
       runtimeClassName: nvidia-cdi
-      # Ranks 0 and 1 are the two gpu-1 residents. Redundant with the V100 claim
-      # (gpu-1 is the only node with V100s) but states the intended layout.
       nodeSelector:
         kubernetes.io/hostname: gpu-1
-      # One generated ResourceClaim per pod (named <pod>-gpu, owned by the pod),
-      # so each rank gets its own V100 without duplicate-claim conflicts. gpu-1
-      # publishes four V100 devices, so ranks 0 and 1 land on two distinct cards.
+
       resourceClaims:
         - name: gpu
-          resourceClaimTemplateName: fluidcr-ddp-gpu-template
+          resourceClaimTemplateName: fluidcr-ddp-gpu-v100
 
       containers:
         - name: trainer
@@ -283,26 +85,14 @@ spec:
             - |
               set -e
 
-              echo "--> Installing FluidCR from local wheel + transformers..."
-              # transformers>=4.40 has prebuilt tokenizers wheels for Py3.12.
-              # Older versions (4.18) require Rust to build tokenizers from source.
-              pip install /dist/fluidcr-*.whl 'transformers>=4.40.0'
+              echo "--> Installing FluidCR from the wheel staged on the claim..."
+              pip install --no-index /checkpoint/dist/fluidcr-*.whl
 
               mkdir -p "$(dirname "$FLUIDCR_CHECKPOINT_PATH")"
 
               echo "--> Rank $RANK launching fluidcr-launcher (MASTER)"
               exec fluidcr-launcher --debug python -u /workspace/train_ddp.py
 
-          # All FluidCR/DDP env vars live HERE, never as `export` inside the
-          # script above, so they are visible to:
-          #   * the launcher process (this container's entrypoint)
-          #   * the worker process (inherited from the launcher)
-          #   * any later `kubectl exec` session running `fluidcr-ctrl`
-          # The last one is critical: fluidcr-ctrl reads FLUIDCR_CHECKPOINT_PATH
-          # (fluidcr/ctrl.py:232) to locate the lock file, and derives the shared
-          # PVC root from it (fluidcr/distributed.py:31) to find the migration
-          # manifest. If unset, ctrl falls back to /checkpoint/<launcher_pid>/lock
-          # and the wait hangs forever.
           env:
             - name: OMP_NUM_THREADS
               value: "1"
@@ -310,8 +100,6 @@ spec:
               value: "INFO"
             - name: NCCL_SOCKET_IFNAME
               value: "eth0"
-            # Ethernet-only cluster (flannel); rank 2 is off-node, so the world now
-            # talks over TCP. Set on every rank to keep the communicator uniform.
             - name: NCCL_IB_DISABLE
               value: "1"
             # DDP rendezvous
@@ -328,17 +116,22 @@ spec:
             # FluidCR distributed mode
             - name: FLUIDCR_DISTRIBUTED
               value: "1"
-            # <base>/rankN/latest.pt -- fluidcr/distributed.py:_base_dir() strips
-            # two path components to get the shared PVC root (/checkpoint), which
-            # is where migration-manifest.json and migration-generation live. Keep
-            # the two-level shape.
             - name: FLUIDCR_CHECKPOINT_PATH
               value: "/checkpoint/rank0/latest.pt"
-            # Worker registry MUST be pod-local (not on the shared NFS), or
-            # cross-pod PID collisions (every launcher is PID 1) make
-            # fluidcr-ctrl report "no GPU-using workers".
             - name: FLUIDCR_REGISTRY_DIR
               value: "/tmp/fluidcr-workers"
+            ###
+            - name: GLIBC_TUNABLES
+              value: "glibc.cpu.hwcaps=-AVX512F,-AVX512BW,-AVX512CD,-AVX512DQ,-AVX512VL,-AVX512_VBMI,-AVX512_VBMI2,-AVX512_VNNI,-AVX512_BITALG,-AVX512_VPOPCNTDQ,-AVX512_IFMA,-AVX512_BF16,-AVX512_FP16"
+            - name: ATEN_CPU_CAPABILITY
+              value: "avx2"
+            - name: MKL_ENABLE_INSTRUCTIONS
+              value: "AVX2"
+            - name: OPENBLAS_CORETYPE
+              value: "Haswell"
+            - name: NPY_DISABLE_CPU_FEATURES
+              value: "AVX512F AVX512CD AVX512_SKX AVX512_CLX AVX512_CNL AVX512_ICL"
+            ###
 
           resources:
             requests:
@@ -378,8 +171,6 @@ spec:
               mountPath: /workspace
             - name: checkpoint
               mountPath: /checkpoint
-            - name: fluidcr-dist
-              mountPath: /dist
             - name: shared-mem
               mountPath: /dev/shm
 
@@ -393,10 +184,6 @@ spec:
         - name: checkpoint
           persistentVolumeClaim:
             claimName: fluidcr-checkpoint-shared
-        - name: fluidcr-dist
-          hostPath:
-            path: /home/ubuntu/anhvt/code/FluidCR/dist
-            type: Directory
         # Declared explicitly instead of relying on KubeRay's injection, sized to
         # the container memory limit exactly as KubeRay did. Any hand-written
         # restore Pod can read its mount list off this file rather than off a
@@ -439,7 +226,7 @@ spec:
         kubernetes.io/hostname: gpu-1
       resourceClaims:
         - name: gpu
-          resourceClaimTemplateName: fluidcr-ddp-gpu-template
+          resourceClaimTemplateName: fluidcr-ddp-gpu-v100
 
       containers:
         - name: trainer
@@ -451,8 +238,8 @@ spec:
             - |
               set -e
 
-              echo "--> Installing FluidCR from local wheel + transformers..."
-              pip install /dist/fluidcr-*.whl 'transformers>=4.40.0'
+              echo "--> Installing FluidCR from the wheel staged on the claim..."
+              pip install --no-index /checkpoint/dist/fluidcr-*.whl
 
               mkdir -p "$(dirname "$FLUIDCR_CHECKPOINT_PATH")"
 
@@ -490,6 +277,18 @@ spec:
               value: "/checkpoint/rank1/latest.pt"
             - name: FLUIDCR_REGISTRY_DIR
               value: "/tmp/fluidcr-workers"
+            ###
+            - name: GLIBC_TUNABLES
+              value: "glibc.cpu.hwcaps=-AVX512F,-AVX512BW,-AVX512CD,-AVX512DQ,-AVX512VL,-AVX512_VBMI,-AVX512_VBMI2,-AVX512_VNNI,-AVX512_BITALG,-AVX512_VPOPCNTDQ,-AVX512_IFMA,-AVX512_BF16,-AVX512_FP16"
+            - name: ATEN_CPU_CAPABILITY
+              value: "avx2"
+            - name: MKL_ENABLE_INSTRUCTIONS
+              value: "AVX2"
+            - name: OPENBLAS_CORETYPE
+              value: "Haswell"
+            - name: NPY_DISABLE_CPU_FEATURES
+              value: "AVX512F AVX512CD AVX512_SKX AVX512_CLX AVX512_CNL AVX512_ICL"
+            ###
 
           resources:
             requests:
@@ -525,8 +324,6 @@ spec:
               mountPath: /workspace
             - name: checkpoint
               mountPath: /checkpoint
-            - name: fluidcr-dist
-              mountPath: /dist
             - name: shared-mem
               mountPath: /dev/shm
 
@@ -537,10 +334,6 @@ spec:
         - name: checkpoint
           persistentVolumeClaim:
             claimName: fluidcr-checkpoint-shared
-        - name: fluidcr-dist
-          hostPath:
-            path: /home/ubuntu/anhvt/code/FluidCR/dist
-            type: Directory
         - name: shared-mem
           emptyDir:
             medium: Memory
@@ -575,10 +368,10 @@ spec:
     spec:
       runtimeClassName: nvidia-cdi
       nodeSelector:
-        kubernetes.io/hostname: gpu-1
+        kubernetes.io/hostname: gpu-3
       resourceClaims:
         - name: gpu
-          resourceClaimTemplateName: fluidcr-ddp-gpu-template
+          resourceClaimTemplateName: fluidcr-ddp-gpu-5090
 
       containers:
         - name: trainer
@@ -590,8 +383,8 @@ spec:
             - |
               set -e
 
-              echo "--> Installing FluidCR from local wheel + transformers..."
-              pip install /dist/fluidcr-*.whl 'transformers>=4.40.0'
+              echo "--> Installing FluidCR from the wheel staged on the claim..."
+              pip install --no-index /checkpoint/dist/fluidcr-*.whl
 
               mkdir -p "$(dirname "$FLUIDCR_CHECKPOINT_PATH")"
 
@@ -627,6 +420,18 @@ spec:
               value: "/checkpoint/rank2/latest.pt"
             - name: FLUIDCR_REGISTRY_DIR
               value: "/tmp/fluidcr-workers"
+            ###
+            - name: GLIBC_TUNABLES
+              value: "glibc.cpu.hwcaps=-AVX512F,-AVX512BW,-AVX512CD,-AVX512DQ,-AVX512VL,-AVX512_VBMI,-AVX512_VBMI2,-AVX512_VNNI,-AVX512_BITALG,-AVX512_VPOPCNTDQ,-AVX512_IFMA,-AVX512_BF16,-AVX512_FP16"
+            - name: ATEN_CPU_CAPABILITY
+              value: "avx2"
+            - name: MKL_ENABLE_INSTRUCTIONS
+              value: "AVX2"
+            - name: OPENBLAS_CORETYPE
+              value: "Haswell"
+            - name: NPY_DISABLE_CPU_FEATURES
+              value: "AVX512F AVX512CD AVX512_SKX AVX512_CLX AVX512_CNL AVX512_ICL"
+            ###
 
           resources:
             requests:
@@ -662,8 +467,6 @@ spec:
               mountPath: /workspace
             - name: checkpoint
               mountPath: /checkpoint
-            - name: fluidcr-dist
-              mountPath: /dist
             - name: shared-mem
               mountPath: /dev/shm
 
@@ -674,10 +477,6 @@ spec:
         - name: checkpoint
           persistentVolumeClaim:
             claimName: fluidcr-checkpoint-shared
-        - name: fluidcr-dist
-          hostPath:
-            path: /home/ubuntu/anhvt/code/FluidCR/dist
-            type: Directory
         - name: shared-mem
           emptyDir:
             medium: Memory

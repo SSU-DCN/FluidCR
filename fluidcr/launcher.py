@@ -5,12 +5,15 @@ This module contains the core Launcher implementation. It is exposed as
 the ``fluidcr-launcher`` console script entrypoint.
 """
 
+import ctypes
+import errno
 import os
 import subprocess
 import sys
 import time
 from typing import Dict, List, Optional
 
+from fluidcr._config import RESUME_FD_ENV, SAVE_FD_ENV
 from fluidcr.ctrl import ensure_api_server_started, register_worker_pid, unregister_worker_pid
 
 # ---------------------------------------------------------------------------
@@ -93,8 +96,72 @@ def _wait_for_lock_removal() -> None:
         time.sleep(POLL_INTERVAL)
 
 
-def _slurp_checkpoint() -> Optional[bytes]:
-    """Read the checkpoint into heap memory (survives CRIU)."""
+def _memfd_create(name: str) -> int:
+    """Create an anonymous in-memory file and return its descriptor.
+
+    ``os.memfd_create`` is compiled in only when CPython was *built* against
+    glibc >= 2.27. Anaconda builds against an older sysroot for manylinux
+    compatibility, so the attribute is missing there even though the running
+    kernel and libc both provide the call -- which is the common case inside ML
+    images. Going through the libc symbol keeps the handover working on those
+    interpreters rather than silently reverting to the shared volume.
+    """
+    if hasattr(os, "memfd_create"):
+        return os.memfd_create(name)
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    create = getattr(libc, "memfd_create", None)
+    if create is None:
+        raise OSError(errno.ENOSYS, "memfd_create is not available in libc")
+    create.argtypes = (ctypes.c_char_p, ctypes.c_uint)
+    create.restype = ctypes.c_int
+    fd = create(name.encode(), 0)
+    if fd < 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+    return fd
+
+
+def _open_memfd(tag: str) -> Optional[int]:
+    """Create an anonymous in-memory file, or None where memfd is unavailable.
+
+    Every caller falls back to CHECKPOINT_PATH, so a kernel or interpreter
+    without memfd keeps the original disk-based behaviour.
+    """
+    try:
+        return _memfd_create(f"fluidcr-{tag}")
+    except (AttributeError, OSError) as exc:
+        _log(f"[Launcher] memfd unavailable ({exc}); using {CHECKPOINT_PATH}.")
+        return None
+
+
+def _read_memfd(fd: int) -> bytes:
+    """Read an in-memory file from the start to EOF."""
+    os.lseek(fd, 0, os.SEEK_SET)
+    chunks = []
+    while True:
+        chunk = os.read(fd, 1 << 20)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _slurp_checkpoint(save_fd: Optional[int]) -> Optional[bytes]:
+    """Read the checkpoint into heap memory (survives CRIU).
+
+    Prefers the descriptor the Worker saved into: those bytes never reached the
+    shared volume, and the Worker is already dead, so this is the only remaining
+    reference to them. Falls back to the file whenever the Worker wrote one --
+    an unmodified checkpoint path, or a memfd the Worker could not use.
+    """
+    if save_fd is not None:
+        buf = _read_memfd(save_fd)
+        if buf:
+            size_mb = len(buf) / (1024 * 1024)
+            _log(f"[Launcher] Checkpoint buffered from memory ({size_mb:.1f} MB).")
+            return buf
+
     if not os.path.isfile(CHECKPOINT_PATH):
         _log(f"[Launcher] No checkpoint at {CHECKPOINT_PATH} to buffer.")
         return None
@@ -103,6 +170,29 @@ def _slurp_checkpoint() -> Optional[bytes]:
     size_mb = len(buf) / (1024 * 1024)
     _log(f"[Launcher] Checkpoint buffered ({size_mb:.1f} MB).")
     return buf
+
+
+def _handoff_checkpoint(buf: bytes) -> Optional[int]:
+    """Publish the buffered checkpoint on an anonymous in-memory file.
+
+    Returns a descriptor the next Worker reads instead of CHECKPOINT_PATH, or
+    None when memfd is unavailable and the caller must fall back to disk.
+    """
+    fd = _open_memfd("resume")
+    if fd is None:
+        return None
+    try:
+        view = memoryview(buf)
+        while view:
+            view = view[os.write(fd, view):]
+        os.lseek(fd, 0, os.SEEK_SET)
+    except OSError as exc:
+        os.close(fd)
+        _log(f"[Launcher] memfd write failed ({exc}); using {CHECKPOINT_PATH}.")
+        return None
+    size_mb = len(buf) / (1024 * 1024)
+    _log(f"[Launcher] Checkpoint handed over in memory ({size_mb:.1f} MB).")
+    return fd
 
 
 def _flush_checkpoint(buf: bytes) -> None:
@@ -118,11 +208,38 @@ def _flush_checkpoint(buf: bytes) -> None:
     _log(f"[Launcher] Checkpoint flushed to disk ({size_mb:.1f} MB).")
 
 
-def _spawn_worker(command: List[str], env: Dict[str, str]) -> int:
-    """Spawn the user command and return its exit code."""
+def _spawn_worker(
+    command: List[str],
+    env: Dict[str, str],
+    save_fd: Optional[int] = None,
+    resume_fd: Optional[int] = None,
+) -> int:
+    """Spawn the user command and return its exit code.
+
+    The two descriptors have deliberately different lifetimes. *save_fd* is what
+    the Worker checkpoints into, so the Launcher keeps its own reference and
+    reads it after the Worker dies. *resume_fd* is already fully written, so the
+    Launcher drops it the moment the Worker inherits it: the Worker then holds
+    the only reference and the memory comes back as soon as it finishes loading.
+    """
     _log(f"[Launcher] Spawning: {' '.join(command)}")
     launcher_pid = os.getpid()
-    proc = subprocess.Popen(command, env=env)
+
+    spawn_env = dict(env)
+    pass_fds = []
+    if save_fd is not None:
+        spawn_env[SAVE_FD_ENV] = str(save_fd)
+        pass_fds.append(save_fd)
+    if resume_fd is not None:
+        spawn_env[RESUME_FD_ENV] = str(resume_fd)
+        pass_fds.append(resume_fd)
+
+    try:
+        proc = subprocess.Popen(command, env=spawn_env, pass_fds=tuple(pass_fds))
+    finally:
+        if resume_fd is not None:
+            os.close(resume_fd)
+
     register_worker_pid(launcher_pid, proc.pid)
     try:
         proc.wait()
@@ -150,36 +267,48 @@ def main(command: List[str]) -> int:
     checkpoint_buffer: Optional[bytes] = None
 
     while True:
-        # Flush RAM buffer -> disk before (re)spawning.
+        # Hand the buffered checkpoint to the next Worker through anonymous
+        # memory. Only when that is impossible does it go back to disk, which is
+        # the one case where the Worker has nothing else to load.
+        resume_fd = _handoff_checkpoint(checkpoint_buffer) if checkpoint_buffer else None
         if checkpoint_buffer is not None:
-            _flush_checkpoint(checkpoint_buffer)
+            if resume_fd is None:
+                _flush_checkpoint(checkpoint_buffer)
             checkpoint_buffer = None
 
         iteration += 1
         _log(f"[Launcher] ---- iteration {iteration} ----")
 
-        rc = _spawn_worker(command, env)
-        _log(f"[Launcher] Worker exited with code {rc}")
+        # Opened before the spawn so the Worker inherits it, and held past the
+        # spawn so the checkpoint outlives the Worker that wrote it.
+        save_fd = _open_memfd("checkpoint")
+        try:
+            rc = _spawn_worker(command, env, save_fd, resume_fd)
+            _log(f"[Launcher] Worker exited with code {rc}")
 
-        if rc == 0:
-            _log("[Launcher] Training complete.")
-            return 0
+            if rc == 0:
+                _log("[Launcher] Training complete.")
+                return 0
 
-        if rc == SNAPSHOT_EXIT_CODE:
+            if rc != SNAPSHOT_EXIT_CODE:
+                # Unexpected failure.
+                _log(f"[Launcher] Unexpected exit code {rc}. Aborting.")
+                return rc
+
             _log("[Launcher] Worker ready for snapshot.")
+            checkpoint_buffer = _slurp_checkpoint(save_fd)
+        finally:
+            # Released before the lock goes up, and therefore before CRIU runs:
+            # the snapshot then contains the checkpoint as ordinary heap memory
+            # and nothing else, which is the shape restore already handles.
+            if save_fd is not None:
+                os.close(save_fd)
 
-            checkpoint_buffer = _slurp_checkpoint()
+        _create_lock()
+        _log(f"[Launcher] Lock at {LOCK_PATH}. Waiting for controller...")
 
-            _create_lock()
-            _log(f"[Launcher] Lock at {LOCK_PATH}. Waiting for controller...")
-
-            _wait_for_lock_removal()
-            _log("[Launcher] Snapshot complete. Resuming...")
-            continue
-
-        # Unexpected failure.
-        _log(f"[Launcher] Unexpected exit code {rc}. Aborting.")
-        return rc
+        _wait_for_lock_removal()
+        _log("[Launcher] Snapshot complete. Resuming...")
 
 
 # ---------------------------------------------------------------------------

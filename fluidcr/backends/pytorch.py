@@ -13,7 +13,16 @@ import types
 import weakref
 from typing import Any, Dict, List, Optional, Set
 
-from fluidcr._config import CHECKPOINT_PATH, log, warn
+from fluidcr._config import (
+    CHECKPOINT_PATH,
+    RESUME_FD_ENV,
+    SAVE_FD_ENV,
+    inherited_fd,
+    log,
+    open_checkpoint,
+    release_checkpoint_handover,
+    warn,
+)
 from fluidcr.backends import AbstractBackend, register
 
 # ---------------------------------------------------------------------------
@@ -255,9 +264,20 @@ def _save_checkpoint(path: str) -> None:
     if ckpt_dir:
         os.makedirs(ckpt_dir, exist_ok=True)
 
-    tmp_path = path + ".tmp"
-    torch.save(payload, tmp_path)
-    os.replace(tmp_path, path)
+    fd = inherited_fd(SAVE_FD_ENV)
+    if fd is not None:
+        # Anonymous memory the Launcher opened before spawning us. It survives
+        # this process, so the weights reach the Launcher's heap without a round
+        # trip through the shared volume. Rewind and truncate first: a second
+        # save must not leave the tail of a longer first one behind.
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.ftruncate(fd, 0)
+        with os.fdopen(os.dup(fd), "wb") as fh:
+            torch.save(payload, fh)
+    else:
+        tmp_path = path + ".tmp"
+        torch.save(payload, tmp_path)
+        os.replace(tmp_path, path)
 
     # Sidecar last: a reader that finds it can rely on the .pt being complete.
     # This is the only way an external controller (or any torch-free process) can
@@ -290,27 +310,38 @@ def _move_optimizer_state_to_device(optimizer: Any) -> None:
                     state[key] = val.to(p.device)
 
 
+def _read_checkpoint() -> Optional[Any]:
+    """Deserialize the checkpoint to resume from, or None when there is none.
+
+    Reads whatever ``open_checkpoint`` resolves to, so the Launcher's in-memory
+    handover and the file on the shared volume are the same code path.
+    """
+    import torch
+
+    with open_checkpoint() as stream:
+        if stream is None:
+            return None
+        try:
+            return torch.load(stream, map_location="cpu", weights_only=False)
+        except TypeError:
+            # Older torch without weights_only. The failed attempt consumed part
+            # of the stream, so rewind before retrying.
+            stream.seek(0)
+            return torch.load(stream, map_location="cpu")
+
+
 def peek_checkpoint_epoch_resume() -> Optional[tuple]:
     """Peek at checkpoint for epoch/step_in_epoch (no model/optimizer restore).
 
     Returns (epoch, steps_trained_in_current_epoch) if epoch-mode data exists,
     else None. Used by HF Trainer before optimizer exists.
     """
-    if not os.path.isfile(CHECKPOINT_PATH):
-        return None
     try:
-        import torch
-
-        ckpt = torch.load(
-            CHECKPOINT_PATH, map_location="cpu", weights_only=False
-        )
-    except (TypeError, Exception):
-        try:
-            import torch
-
-            ckpt = torch.load(CHECKPOINT_PATH, map_location="cpu")
-        except Exception:
-            return None
+        ckpt = _read_checkpoint()
+    except Exception:
+        return None
+    if ckpt is None:
+        return None
     epoch = ckpt.get("epoch")
     step_in_epoch = ckpt.get("step_in_epoch")
     steps_per_epoch = ckpt.get("steps_per_epoch")
@@ -332,20 +363,23 @@ def _try_load_checkpoint() -> None:
             return
         _checkpoint_loaded = True
 
-    if not os.path.isfile(CHECKPOINT_PATH):
-        return
-
     import torch
 
     # Read checkpoint -------------------------------------------------------
+    # Recorded before the read: releasing the handover clears the variable that
+    # says where the bytes came from, and a log line naming the wrong source is
+    # worse than none when the handover is what is being debugged.
+    origin = (
+        "the Launcher's memory handover"
+        if inherited_fd(RESUME_FD_ENV) is not None
+        else CHECKPOINT_PATH
+    )
     try:
-        ckpt = torch.load(
-            CHECKPOINT_PATH, map_location="cpu", weights_only=False
-        )
-    except TypeError:
-        ckpt = torch.load(CHECKPOINT_PATH, map_location="cpu")
+        ckpt = _read_checkpoint()
     except Exception as exc:
         warn(f"failed to read checkpoint: {exc}")
+        return
+    if ckpt is None:
         return
 
     # Restore models --------------------------------------------------------
@@ -411,7 +445,12 @@ def _try_load_checkpoint() -> None:
         except Exception as exc:
             warn(f"RNG state restore failed: {exc}")
 
-    log(f"Checkpoint resumed from {CHECKPOINT_PATH}")
+    # The weights are in the model now, so the handover has no further reader.
+    # Releasing it here rather than at process exit is what keeps the anonymous
+    # memory from sitting idle for the whole training run.
+    release_checkpoint_handover()
+
+    log(f"Checkpoint resumed from {origin}")
 
 
 # ---------------------------------------------------------------------------

@@ -135,77 +135,32 @@ def _open_memfd(tag: str) -> Optional[int]:
         return None
 
 
-def _read_memfd(fd: int) -> bytes:
-    """Read an in-memory file from the start to EOF."""
-    os.lseek(fd, 0, os.SEEK_SET)
-    chunks = []
-    while True:
-        chunk = os.read(fd, 1 << 20)
-        if not chunk:
-            break
-        chunks.append(chunk)
-    return b"".join(chunks)
+def _checkpoint_held(fd: Optional[int]) -> bool:
+    """True when *fd* holds a checkpoint the Worker actually wrote.
 
-
-def _slurp_checkpoint(save_fd: Optional[int]) -> Optional[bytes]:
-    """Read the checkpoint into heap memory (survives CRIU).
-
-    Prefers the descriptor the Worker saved into: those bytes never reached the
-    shared volume, and the Worker is already dead, so this is the only remaining
-    reference to them. Falls back to the file whenever the Worker wrote one --
-    an unmodified checkpoint path, or a memfd the Worker could not use.
+    An empty descriptor means the Worker saved somewhere else -- it had no
+    descriptor to use, or it exited without checkpointing at all.
     """
-    if save_fd is not None:
-        buf = _read_memfd(save_fd)
-        if buf:
-            size_mb = len(buf) / (1024 * 1024)
-            _log(f"[Launcher] Checkpoint buffered from memory ({size_mb:.1f} MB).")
-            return buf
-
-    if not os.path.isfile(CHECKPOINT_PATH):
-        _log(f"[Launcher] No checkpoint at {CHECKPOINT_PATH} to buffer.")
-        return None
-    with open(CHECKPOINT_PATH, "rb") as fh:
-        buf = fh.read()
-    size_mb = len(buf) / (1024 * 1024)
-    _log(f"[Launcher] Checkpoint buffered ({size_mb:.1f} MB).")
-    return buf
-
-
-def _handoff_checkpoint(buf: bytes) -> Optional[int]:
-    """Publish the buffered checkpoint on an anonymous in-memory file.
-
-    Returns a descriptor the next Worker reads instead of CHECKPOINT_PATH, or
-    None when memfd is unavailable and the caller must fall back to disk.
-    """
-    fd = _open_memfd("resume")
     if fd is None:
-        return None
+        return False
     try:
-        view = memoryview(buf)
-        while view:
-            view = view[os.write(fd, view):]
-        os.lseek(fd, 0, os.SEEK_SET)
-    except OSError as exc:
+        size = os.fstat(fd).st_size
+    except OSError:
+        return False
+    if size == 0:
+        return False
+    _log(f"[Launcher] Checkpoint held in memory ({size / (1024 * 1024):.1f} MB).")
+    return True
+
+
+def _close_quietly(fd: Optional[int]) -> None:
+    """Close a descriptor, ignoring one that is already gone."""
+    if fd is None:
+        return
+    try:
         os.close(fd)
-        _log(f"[Launcher] memfd write failed ({exc}); using {CHECKPOINT_PATH}.")
-        return None
-    size_mb = len(buf) / (1024 * 1024)
-    _log(f"[Launcher] Checkpoint handed over in memory ({size_mb:.1f} MB).")
-    return fd
-
-
-def _flush_checkpoint(buf: bytes) -> None:
-    """Write the buffered checkpoint back to disk with ``fsync``."""
-    ckpt_dir = os.path.dirname(CHECKPOINT_PATH)
-    if ckpt_dir and not os.path.isdir(ckpt_dir):
-        os.makedirs(ckpt_dir, exist_ok=True)
-    with open(CHECKPOINT_PATH, "wb") as fh:
-        fh.write(buf)
-        fh.flush()
-        os.fsync(fh.fileno())
-    size_mb = len(buf) / (1024 * 1024)
-    _log(f"[Launcher] Checkpoint flushed to disk ({size_mb:.1f} MB).")
+    except OSError:
+        pass
 
 
 def _spawn_worker(
@@ -264,45 +219,48 @@ def main(command: List[str]) -> int:
 
     env = _build_env()
     iteration = 0
-    checkpoint_buffer: Optional[bytes] = None
+    resume_fd: Optional[int] = None
 
     while True:
-        # Hand the buffered checkpoint to the next Worker through anonymous
-        # memory. Only when that is impossible does it go back to disk, which is
-        # the one case where the Worker has nothing else to load.
-        resume_fd = _handoff_checkpoint(checkpoint_buffer) if checkpoint_buffer else None
-        if checkpoint_buffer is not None:
-            if resume_fd is None:
-                _flush_checkpoint(checkpoint_buffer)
-            checkpoint_buffer = None
-
         iteration += 1
         _log(f"[Launcher] ---- iteration {iteration} ----")
 
-        # Opened before the spawn so the Worker inherits it, and held past the
-        # spawn so the checkpoint outlives the Worker that wrote it.
+        # A fresh descriptor for this round's checkpoint, opened before the
+        # spawn so the Worker inherits it. The Launcher keeps its own reference
+        # past the spawn, which is the whole point: the Worker's copy dies with
+        # it at os._exit, and this one is what keeps the bytes alive.
         save_fd = _open_memfd("checkpoint")
         try:
             rc = _spawn_worker(command, env, save_fd, resume_fd)
-            _log(f"[Launcher] Worker exited with code {rc}")
-
-            if rc == 0:
-                _log("[Launcher] Training complete.")
-                return 0
-
-            if rc != SNAPSHOT_EXIT_CODE:
-                # Unexpected failure.
-                _log(f"[Launcher] Unexpected exit code {rc}. Aborting.")
-                return rc
-
-            _log("[Launcher] Worker ready for snapshot.")
-            checkpoint_buffer = _slurp_checkpoint(save_fd)
         finally:
-            # Released before the lock goes up, and therefore before CRIU runs:
-            # the snapshot then contains the checkpoint as ordinary heap memory
-            # and nothing else, which is the shape restore already handles.
-            if save_fd is not None:
-                os.close(save_fd)
+            # _spawn_worker closed the resume descriptor as soon as the Worker
+            # inherited it, so the Worker now holds the only reference and the
+            # memory comes back the moment it finishes loading.
+            resume_fd = None
+        _log(f"[Launcher] Worker exited with code {rc}")
+
+        if rc == 0:
+            _close_quietly(save_fd)
+            _log("[Launcher] Training complete.")
+            return 0
+
+        if rc != SNAPSHOT_EXIT_CODE:
+            # Unexpected failure.
+            _close_quietly(save_fd)
+            _log(f"[Launcher] Unexpected exit code {rc}. Aborting.")
+            return rc
+
+        _log("[Launcher] Worker ready for snapshot.")
+
+        # The checkpoint stays where the Worker wrote it. Held open across the
+        # lock, it is what CRIU carries in the snapshot, and the same descriptor
+        # is handed to the Worker that comes back -- no copy in between.
+        if _checkpoint_held(save_fd):
+            resume_fd = save_fd
+        else:
+            # Nothing in the descriptor: the Worker saved to CHECKPOINT_PATH
+            # instead, and the next one reads it from there.
+            _close_quietly(save_fd)
 
         _create_lock()
         _log(f"[Launcher] Lock at {LOCK_PATH}. Waiting for controller...")

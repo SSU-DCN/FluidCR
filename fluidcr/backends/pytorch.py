@@ -379,6 +379,13 @@ def _try_load_checkpoint() -> None:
     except Exception as exc:
         warn(f"failed to read checkpoint: {exc}")
         return
+    finally:
+        # Released on every path out of the read, not just the successful one.
+        # The payload is fully deserialized into ``ckpt`` by this point, and the
+        # Worker holds the last reference to the handover: returning without
+        # closing it would pin the checkpoint in memory for the whole run, which
+        # is precisely what a failed read does not need.
+        release_checkpoint_handover()
     if ckpt is None:
         return
 
@@ -444,11 +451,6 @@ def _try_load_checkpoint() -> None:
             log("RNG states restored (torch/CUDA/Python/NumPy)")
         except Exception as exc:
             warn(f"RNG state restore failed: {exc}")
-
-    # The weights are in the model now, so the handover has no further reader.
-    # Releasing it here rather than at process exit is what keeps the anonymous
-    # memory from sitting idle for the whole training run.
-    release_checkpoint_handover()
 
     log(f"Checkpoint resumed from {origin}")
 

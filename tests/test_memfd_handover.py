@@ -2,10 +2,13 @@
 
 The checkpoint crosses the process boundary twice per migration round: the
 Worker saves it just before it dies, and the next Worker loads it just after it
-is spawned. Both hops used to go through the file on the shared volume. They now
-go through anonymous memory, so a round no longer pays for a volume round trip
-it does not need -- while CRIU still only ever sees the checkpoint as ordinary
-heap memory in the Launcher, which is the shape a restore already handles.
+is spawned. Both hops used to go through the file on the shared volume, and a
+round paid for a volume round trip it did not need.
+
+One anonymous in-memory file now spans the whole round. The Launcher opens it
+before the spawn, the Worker checkpoints into it, and the Launcher holds it open
+across the snapshot so the same descriptor is what the returning Worker loads
+from -- no copy at either end, and never 2x the checkpoint in memory.
 
 Runs a real Launcher-Worker loop over a real subprocess. No GPU required.
 
@@ -14,6 +17,7 @@ Runs a real Launcher-Worker loop over a real subprocess. No GPU required.
 
 import os
 import sys
+import types
 
 import pytest
 
@@ -158,20 +162,48 @@ def test_memfd_works_without_the_os_wrapper(monkeypatch):
         os.close(fd)
 
 
-def test_slurp_prefers_memory_but_still_reads_the_volume(tmp_path, monkeypatch):
-    """The Launcher reads whichever side the Worker actually wrote."""
-    ckpt = tmp_path / "latest.pt"
-    monkeypatch.setattr(launcher, "CHECKPOINT_PATH", str(ckpt))
+def test_a_failed_read_still_releases_the_handover(monkeypatch):
+    """A read that raises must not leave the checkpoint pinned in memory.
+
+    The Worker holds the last reference by then, so returning without closing
+    would hold the whole checkpoint for the rest of the training run -- hours,
+    for a payload the run has already given up on.
+    """
+    from fluidcr.backends import pytorch as backend
+
+    # Keeps the test free of torch: the read is stubbed out before it is used.
+    monkeypatch.setitem(sys.modules, "torch", types.ModuleType("torch"))
+
+    fd = launcher._memfd_create("fluidcr-test-bad")
+    os.write(fd, b"not a checkpoint")
+    monkeypatch.setenv(_config.RESUME_FD_ENV, str(fd))
+    monkeypatch.setattr(backend, "_checkpoint_loaded", False)
+
+    def _boom():
+        raise RuntimeError("truncated checkpoint")
+
+    monkeypatch.setattr(backend, "_read_checkpoint", _boom)
+    backend._try_load_checkpoint()
+
+    with pytest.raises(OSError):
+        os.fstat(fd)
+
+
+def test_an_empty_descriptor_means_the_worker_saved_elsewhere(monkeypatch):
+    """The Launcher hands the descriptor on only when it holds something.
+
+    A Worker with no descriptor saves to CHECKPOINT_PATH, and the next one has
+    to read it from there rather than from an empty handover.
+    """
     monkeypatch.setattr(launcher, "DEBUG", False)
 
-    fd = os.memfd_create("fluidcr-test")
-    os.write(fd, PAYLOAD)
-    assert launcher._slurp_checkpoint(fd) == PAYLOAD
-
-    # A Worker that saved to the path leaves the descriptor empty.
-    empty = os.memfd_create("fluidcr-test-empty")
-    ckpt.write_bytes(b"from-the-volume")
-    assert launcher._slurp_checkpoint(empty) == b"from-the-volume"
-
-    os.close(fd)
-    os.close(empty)
+    written = launcher._memfd_create("fluidcr-test")
+    empty = launcher._memfd_create("fluidcr-test-empty")
+    try:
+        os.write(written, PAYLOAD)
+        assert launcher._checkpoint_held(written) is True
+        assert launcher._checkpoint_held(empty) is False
+        assert launcher._checkpoint_held(None) is False
+    finally:
+        os.close(written)
+        os.close(empty)

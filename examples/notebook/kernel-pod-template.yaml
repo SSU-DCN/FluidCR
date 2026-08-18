@@ -1,0 +1,74 @@
+# Jupyter Enterprise Gateway kernel-pod template with FluidCR notebook mode.
+#
+# JEG renders this template for every kernel it launches, so the FluidCR
+# annotations have to live here rather than on a hand-written Pod: there is no
+# pod for a user to annotate before the kernel starts.
+#
+# Install by replacing the kernelspec's kernel-pod.yaml.j2 in the JEG image, e.g.
+#   /usr/local/share/jupyter/kernels/<kernel-name>/kernel-pod.yaml.j2
+#
+# Notebook mode injects the payload, the env and /checkpoint but deliberately
+# leaves the kernel's entrypoint alone. FluidCR crosses GPU architectures by
+# killing the process holding the CUDA context; wrapping the kernel would make
+# that process the kernel itself, so a checkpoint would destroy the session.
+# GPU work belongs to a separate worker the kernel starts via %%fluidcr.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: "{{ kernel_pod_name }}"
+  namespace: "{{ kernel_namespace }}"
+  labels:
+    kernel_id: "{{ kernel_id }}"
+    component: kernel
+    app: enterprise-gateway
+  annotations:
+    fluidcr.dcnlab.com/inject: "true"
+    fluidcr.dcnlab.com/mode: "notebook"
+    # Multi-container kernel pods must name the kernel container.
+    fluidcr.dcnlab.com/container: "kernel"
+    # Load the FluidCR magics into every kernel in this pod, so a notebook needs
+    # no %load_ext line. Works by pointing IPYTHONDIR at an injected writable
+    # profile, which REPLACES any IPython profile baked into the kernel image
+    # (custom startup files, profile config) -- hence opt-in. To keep the image's
+    # profile instead, leave this off and bake
+    # fluidcr/notebook/ipython_startup.py into the image at
+    # ~/.ipython/profile_default/startup/00-fluidcr.py.
+    fluidcr.dcnlab.com/notebook-autoload: "true"
+    # Route every ordinary cell to the GPU worker, so no cell needs a %%fluidcr
+    # marker. Cells starting with %, ! or ? still run in the kernel. Note that
+    # routed cells return plain text: rich display (inline plots, DataFrame HTML)
+    # is not available for them. Together with notebook-autoload above, this makes
+    # the whole setup pod-driven -- users write ordinary PyTorch notebooks.
+    fluidcr.dcnlab.com/notebook-auto: "true"
+    # Optional: back /checkpoint with a PVC instead of an emptyDir. Required if
+    # the checkpoint must outlive the pod (e.g. restore onto another node without
+    # relying on CRIU carrying it in the Launcher's memory).
+    # fluidcr.dcnlab.com/checkpoint-claim: "fluidcr-checkpoints"
+spec:
+  restartPolicy: Never
+  serviceAccountName: "{{ kernel_service_account_name }}"
+  containers:
+    - name: kernel
+      image: "{{ kernel_image }}"
+      # Left as the image's own entrypoint (bootstrap-kernel.sh). Notebook mode
+      # does not rewrite it; script mode would refuse this pod outright.
+      env:
+        - name: EG_RESPONSE_ADDRESS
+          value: "{{ eg_response_address }}"
+        - name: KERNEL_ID
+          value: "{{ kernel_id }}"
+        - name: KERNEL_LANGUAGE
+          value: "{{ kernel_language }}"
+        - name: KERNEL_SPARK_CONTEXT_INIT_MODE
+          value: "{{ kernel_spark_context_init_mode }}"
+        # Refuse CUDA initialisation in the kernel instead of only warning.
+        # Recommended once a workflow is established: a kernel that quietly takes
+        # a CUDA context makes the pod unmigratable, and the failure shows up much
+        # later, at checkpoint time.
+        - name: FLUIDCR_NOTEBOOK_GUARD
+          value: "warn"
+      resources:
+        limits:
+          nvidia.com/gpu: 1
+        requests:
+          nvidia.com/gpu: 1

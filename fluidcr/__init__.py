@@ -43,6 +43,43 @@ from fluidcr._config import CHECKPOINT_PATH, EXIT_CODE, log, warn
 from fluidcr._hook import install_hook
 from fluidcr.backends import get_active, get_backends
 
+# ---------------------------------------------------------------------------
+# Inert mode
+# ---------------------------------------------------------------------------
+#
+# The payload is loaded by Python's ``sitecustomize`` mechanism, which means
+# EVERY process in the container picks it up once ``PYTHONPATH`` points at the
+# payload -- including processes that must not be touched.
+#
+# A Jupyter kernel is the motivating case (see ``fluidcr.notebook``). Patching
+# ``builtins`` there would affect unrelated user code, and -- far worse --
+# installing the SIGUSR1 handler would let a stray checkpoint signal call
+# ``os._exit(99)`` on the kernel, destroying the user's whole session. In
+# notebook mode only the FluidCR worker may run the live payload; the kernel and
+# the Launcher stay inert.
+#
+# The Launcher marks the processes it spawns with ``FLUIDCR_ROLE=worker``, so the
+# distinction needs no cooperation from the user's command.
+
+
+def _is_inert() -> bool:
+    """Return True when this process must not be patched by the payload."""
+    if os.environ.get("FLUIDCR_INERT", "").strip().lower() in ("1", "true", "yes"):
+        return True
+    notebook_mode = os.environ.get("FLUIDCR_NOTEBOOK_MODE", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    if notebook_mode and os.environ.get("FLUIDCR_ROLE", "").strip() != "worker":
+        return True
+    return False
+
+
+#: True when this process is running the payload inertly (no patches, no signal
+#: handler). Read by ``fluidcr.notebook`` to report misconfiguration.
+INERT: bool = _is_inert()
+
 # Re-import all built-in backends so they auto-register.
 # PyTorch backend is optional; FluidCR works without it (e.g. before user installs torch).
 try:
@@ -99,6 +136,14 @@ def _make_enumerate_proxy():
                         )
 
             return original(iterable, start)
+
+        def __instancecheck__(self, instance):
+            # ``enumerate`` is a builtin type; keep isinstance() answering about
+            # the real one rather than about this proxy.
+            return isinstance(instance, original)
+
+        def __subclasscheck__(self, subclass):
+            return issubclass(subclass, original)
 
     # Create a dummy class object whose metaclass controls the call behavior.
     EnumerateProxy = _EnumerateMeta("enumerate", (), {})
@@ -193,12 +238,13 @@ _original_range = _builtins.range
 _USE_AST_FOR_RANGE_PATCH = os.environ.get("FLUIDCR_EPOCH_RANGE_USE_AST", "1").strip().lower() in ("1", "true", "yes")
 
 
-def _range_proxy(*args, **kwargs):
-    """Proxy for range() that transparently resumes epoch loops.
+def _resolve_range(args: Tuple, kwargs: dict, caller: Any):
+    """Shared body of the range() proxy.
 
-    Uses AST to find training loops (for X in range(...): ... for Y, Z in enumerate(...)).
-    Only patches range() calls at detected training-loop sites.
-    Set FLUIDCR_EPOCH_RANGE_USE_AST=0 for legacy first-matching-call behavior (e.g. exec/-c).
+    *caller* is the frame that called ``range``, used to decide whether the call
+    site is an epoch loop. It has to be passed in: the proxy is reached through a
+    metaclass ``__call__``, so ``f_back`` inside this function would point at the
+    proxy rather than at user code.
     """
     if len(args) != 1 or len(kwargs) != 0:
         return _original_range(*args, **kwargs)
@@ -218,9 +264,7 @@ def _range_proxy(*args, **kwargs):
 
     if use_ast:
         try:
-            frame = inspect.currentframe()
-            if frame is not None and frame.f_back is not None:
-                caller = frame.f_back
+            if caller is not None:
                 filename = caller.f_code.co_filename
                 lineno = caller.f_lineno
                 from fluidcr._ast_scan import is_training_loop_site
@@ -241,14 +285,49 @@ def _range_proxy(*args, **kwargs):
     return _original_range(*args, **kwargs)
 
 
-if _should_patch_enumerate():
-    _builtins.enumerate = _make_enumerate_proxy()  # type: ignore[assignment]
+def _range_proxy(*args, **kwargs):
+    """Function form of the range() proxy, kept for direct callers."""
+    frame = inspect.currentframe()
+    caller = frame.f_back if frame is not None else None
+    return _resolve_range(args, kwargs, caller)
 
-if _should_patch_iter():
-    _builtins.iter = _iter_proxy  # type: ignore[assignment]
 
-if _should_patch_range():
-    _builtins.range = _range_proxy  # type: ignore[assignment]
+def _make_range_proxy():
+    """Create a class-like proxy for ``range`` that transparently resumes epochs.
+
+    This has to be a *type*, not a plain function. ``range`` is a builtin type and
+    libraries use it as one -- torch's dynamo evaluates the annotation
+    ``value: slice | range`` at import time, and ``slice | <function>`` raises
+    ``TypeError: unsupported operand type(s) for |``, which breaks ``import
+    torch`` outright. A metaclass keeps ``range`` a type while still routing calls
+    through the epoch-resume logic, and the instance/subclass checks delegate to
+    the real ``range`` so ``isinstance(x, range)`` keeps working.
+    """
+
+    class _RangeMeta(type):
+        def __call__(cls, *args, **kwargs):  # type: ignore[override]
+            frame = inspect.currentframe()
+            caller = frame.f_back if frame is not None else None
+            return _resolve_range(args, kwargs, caller)
+
+        def __instancecheck__(cls, instance):
+            return isinstance(instance, _original_range)
+
+        def __subclasscheck__(cls, subclass):
+            return issubclass(subclass, _original_range)
+
+    return _RangeMeta("range", (), {})
+
+
+if not INERT:
+    if _should_patch_enumerate():
+        _builtins.enumerate = _make_enumerate_proxy()  # type: ignore[assignment]
+
+    if _should_patch_iter():
+        _builtins.iter = _iter_proxy  # type: ignore[assignment]
+
+    if _should_patch_range():
+        _builtins.range = _make_range_proxy()  # type: ignore[assignment]
 
 # ---------------------------------------------------------------------------
 # Public API
@@ -552,7 +631,7 @@ def _sigusr1_handler(signum: int, frame: Any) -> None:
     perform_checkpoint_and_exit(backend)
 
 
-if hasattr(signal, "SIGUSR1"):
+if not INERT and hasattr(signal, "SIGUSR1"):
     signal.signal(signal.SIGUSR1, _sigusr1_handler)
 
 
@@ -560,5 +639,12 @@ if hasattr(signal, "SIGUSR1"):
 # Install import hooks for all registered backends
 # ---------------------------------------------------------------------------
 
-for _backend in get_backends():
-    install_hook(_backend.target_module, _backend.apply_patches)
+if INERT:
+    log(
+        "payload inert in this process (pid %d) -- builtins, signal handler and "
+        "framework hooks left untouched." % os.getpid(),
+        level="DEBUG",
+    )
+else:
+    for _backend in get_backends():
+        install_hook(_backend.target_module, _backend.apply_patches)

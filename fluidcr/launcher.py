@@ -35,6 +35,20 @@ LOCK_PATH: str = os.path.join(os.path.dirname(CHECKPOINT_PATH), "lock")
 # Directory that contains sitecustomize.py (this script lives beside it).
 _PAYLOAD_DIR: str = os.path.dirname(os.path.abspath(__file__))
 
+# Extra directories whose contents are carried across the snapshot in RAM,
+# alongside the checkpoint file. Used by ``fluidcr.notebook`` for the session
+# directory (replay log, cell sources, job output): a notebook worker rebuilds
+# its namespace from those files after being respawned, so losing them to the
+# snapshot would lose the session.
+_BUFFER_DIRS: List[str] = [
+    p for p in os.environ.get("FLUIDCR_BUFFER_DIRS", "").split(os.pathsep) if p
+]
+
+# Safety cap on how much buffered directory content is held in RAM.
+_BUFFER_MAX_BYTES: int = int(
+    os.environ.get("FLUIDCR_BUFFER_MAX_BYTES", str(256 * 1024 * 1024))
+)
+
 # Global debug flag controlled by the ``--debug`` CLI option.
 DEBUG: bool = False
 
@@ -62,6 +76,12 @@ def _build_env() -> Dict[str, str]:
     else:
         env["PYTHONPATH"] = _PAYLOAD_DIR
     env["FLUIDCR_CHECKPOINT_PATH"] = CHECKPOINT_PATH
+
+    # Mark the child as the Worker. The payload runs fully in a process carrying
+    # this marker and stays inert elsewhere, which is what keeps a Jupyter kernel
+    # sharing the same PYTHONPATH from being patched (and from installing the
+    # SIGUSR1 handler that would exit the kernel). See fluidcr.__init__.INERT.
+    env["FLUIDCR_ROLE"] = "worker"
 
     # Propagate logging verbosity to the Worker via FLUIDCR_LOG_LEVEL so that
     # ``fluidcr._config.log()`` respects the launcher's ``--debug`` flag.
@@ -118,6 +138,77 @@ def _flush_checkpoint(buf: bytes) -> None:
     _log(f"[Launcher] Checkpoint flushed to disk ({size_mb:.1f} MB).")
 
 
+def _slurp_buffer_dirs() -> Dict[str, Dict[str, bytes]]:
+    """Read regular files under each buffered directory into heap memory.
+
+    Non-regular entries are skipped -- notably the notebook control socket,
+    which cannot be read or recreated by copying.
+    """
+    buffered: Dict[str, Dict[str, bytes]] = {}
+    total = 0
+    for base in _BUFFER_DIRS:
+        if not os.path.isdir(base):
+            continue
+        files: Dict[str, bytes] = {}
+        for dirpath, _dirnames, filenames in os.walk(base):
+            for name in filenames:
+                if name.endswith(".tmp"):
+                    continue
+                path = os.path.join(dirpath, name)
+                if not os.path.isfile(path):
+                    continue
+                try:
+                    size = os.path.getsize(path)
+                except OSError:
+                    continue
+                if total + size > _BUFFER_MAX_BYTES:
+                    _log(
+                        "[Launcher] Buffer cap %d bytes reached; skipping %s."
+                        % (_BUFFER_MAX_BYTES, path)
+                    )
+                    continue
+                try:
+                    with open(path, "rb") as fh:
+                        files[os.path.relpath(path, base)] = fh.read()
+                except OSError:
+                    continue
+                total += size
+        if files:
+            buffered[base] = files
+    if buffered:
+        _log(
+            "[Launcher] Buffered %d file(s) from %d dir(s) (%.1f MB)."
+            % (
+                sum(len(v) for v in buffered.values()),
+                len(buffered),
+                total / (1024 * 1024),
+            )
+        )
+    return buffered
+
+
+def _flush_buffer_dirs(buffered: Dict[str, Dict[str, bytes]]) -> None:
+    """Write buffered directory contents back to disk."""
+    for base, files in buffered.items():
+        for rel, data in files.items():
+            path = os.path.join(base, rel)
+            directory = os.path.dirname(path)
+            if directory and not os.path.isdir(directory):
+                os.makedirs(directory, exist_ok=True)
+            try:
+                with open(path, "wb") as fh:
+                    fh.write(data)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            except OSError as exc:
+                _log(f"[Launcher] Could not restore {path}: {exc}")
+    if buffered:
+        _log(
+            "[Launcher] Restored %d buffered file(s)."
+            % sum(len(v) for v in buffered.values())
+        )
+
+
 def _spawn_worker(command: List[str], env: Dict[str, str]) -> int:
     """Spawn the user command and return its exit code."""
     _log(f"[Launcher] Spawning: {' '.join(command)}")
@@ -148,12 +239,16 @@ def main(command: List[str]) -> int:
     env = _build_env()
     iteration = 0
     checkpoint_buffer: Optional[bytes] = None
+    dir_buffer: Optional[Dict[str, Dict[str, bytes]]] = None
 
     while True:
-        # Flush RAM buffer -> disk before (re)spawning.
+        # Flush RAM buffers -> disk before (re)spawning.
         if checkpoint_buffer is not None:
             _flush_checkpoint(checkpoint_buffer)
             checkpoint_buffer = None
+        if dir_buffer is not None:
+            _flush_buffer_dirs(dir_buffer)
+            dir_buffer = None
 
         iteration += 1
         _log(f"[Launcher] ---- iteration {iteration} ----")
@@ -169,6 +264,7 @@ def main(command: List[str]) -> int:
             _log("[Launcher] Worker ready for snapshot.")
 
             checkpoint_buffer = _slurp_checkpoint()
+            dir_buffer = _slurp_buffer_dirs()
 
             _create_lock()
             _log(f"[Launcher] Lock at {LOCK_PATH}. Waiting for controller...")
@@ -226,4 +322,10 @@ def main_cli() -> int:
 
     user_command = _normalize_command(argv)
     return main(user_command)
+
+
+if __name__ == "__main__":  # pragma: no cover - process entry point
+    # Supports `python -m fluidcr.launcher ...` when the console script is not
+    # on PATH (e.g. a notebook kernel image without /opt/fluidcr/bin in PATH).
+    raise SystemExit(main_cli())
 

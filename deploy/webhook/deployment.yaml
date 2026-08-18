@@ -18,9 +18,9 @@ spec:
       serviceAccountName: fluidcr-webhook
       containers:
       - name: webhook
-        image: docker.io/lehuannhatrang/fluidcr-webhook:v0.2
+        image: docker.io/lehuannhatrang/fluidcr-webhook:v0.4-notebook
         args:
-        - --payload-image=docker.io/lehuannhatrang/fluidcr-payload:v0.2
+        - --payload-image=docker.io/lehuannhatrang/fluidcr-payload:v0.4-notebook
         - --port=9443
         - --cert-dir=/tmp/k8s-webhook-server/serving-certs
         ports:

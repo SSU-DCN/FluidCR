@@ -1,0 +1,62 @@
+# Standalone notebook-mode pod, for verifying FluidCR without Enterprise Gateway.
+#
+# Runs a plain Jupyter kernel container. The webhook injects the payload and
+# /checkpoint but leaves the entrypoint alone, so the kernel stays CPU-only and
+# migratable; GPU work runs in the worker that %%fluidcr starts.
+#
+# Usage:
+#   kubectl apply -f examples/notebook/standalone-kernel-pod.yaml
+#   kubectl port-forward -n fluidcr-notebook pod/fluidcr-notebook-demo 8888:8888
+#   # open the printed URL, then in the first cell:
+#   #   %load_ext fluidcr.notebook
+#   #   %fluidcr status
+#
+# Trigger a migration once a training cell is running:
+#   kubectl exec -n fluidcr-notebook fluidcr-notebook-demo -- fluidcr-ctrl checkpoint --all
+#   # snapshot/restore the container via CRI-O + CRIU, then:
+#   kubectl exec -n fluidcr-notebook fluidcr-notebook-demo -- fluidcr-ctrl resume --all
+#
+# Or drive the whole flow with the operator:
+#   apiVersion: fluidcr.dcnlab.com/v1alpha1, kind: FluidCRMigration
+# The operator needs no notebook-specific configuration: it discovers pods by the
+# fluidcr.dcnlab.com/injected annotation and calls the in-pod /checkpoint API,
+# which signals the registered GPU worker.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: fluidcr-notebook
+  labels:
+    # Not strictly needed here -- the pod opts in by annotation below -- but it
+    # lets other pods in this namespace be injected without per-pod annotations.
+    fluidcr.dcnlab.com/injection: enabled
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: fluidcr-notebook-demo
+  namespace: fluidcr-notebook
+  annotations:
+    fluidcr.dcnlab.com/inject: "true"
+    fluidcr.dcnlab.com/mode: "notebook"
+spec:
+  restartPolicy: Never
+  containers:
+    - name: notebook
+      # Any image with jupyter and torch. The payload is injected, so FluidCR
+      # does not need to be baked in.
+      image: quay.io/jupyter/pytorch-notebook:cuda12-latest
+      command:
+        - jupyter
+        - lab
+        - --ip=0.0.0.0
+        - --port=8888
+        - --no-browser
+        - --ServerApp.token=fluidcr
+      ports:
+        - containerPort: 8888
+          name: http
+      resources:
+        limits:
+          nvidia.com/gpu: 1
+        requests:
+          nvidia.com/gpu: 1

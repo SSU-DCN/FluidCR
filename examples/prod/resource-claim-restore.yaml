@@ -13,4 +13,8 @@ spec:
           deviceClassName: gpu.nvidia.com
           selectors:
           - cel:
-              expression: device.attributes["gpu.nvidia.com"].uuid == "GPU-4abb9cb6-dae8-dd06-8b5c-f41d131260fb"
+              # Same device as the training claim: this node has only one GPU.
+              # The training pod is deleted before this claim is allocated, so
+              # the device is free by then. On a multi-GPU node, point this at a
+              # different UUID to exercise a real cross-GPU migration.
+              expression: device.attributes["gpu.nvidia.com"].uuid == "GPU-4331ad74-2713-3fde-e143-5e37a2fef200"

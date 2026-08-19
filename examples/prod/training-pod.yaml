@@ -4,29 +4,56 @@ metadata:
   name: fluidcr-train-pip
   namespace: fluidcr-demo
 spec:
-  runtimeClassName: nvidia-cdi
+  # runc, not crun. crun cannot be CRIU-dumped on a usrmerge system: it hands
+  # CRIU the OCI spec's mount destination unresolved, so the CDI firmware bind
+  # mount is announced as /lib/firmware/... while the kernel records
+  # /usr/lib/firmware/..., and the dump aborts at criu/mount.c:753. Stated
+  # explicitly rather than inherited from default_runtime so the manifest
+  # carries its own requirement.
+  runtimeClassName: nvidia-runc
   restartPolicy: Never
   resourceClaims:
     - name: shared-ts-gpu
       resourceClaimName: shared-time-slicing-gpu
   containers:
   - name: trainer
-    image: docker.io/deepspeed/deepspeed:v072_torch112_cu117
+    image: docker.io/pytorch/pytorch:2.13.0-cuda13.0-cudnn9-runtime
     imagePullPolicy: IfNotPresent
     command: ["/bin/bash", "-c"]
     args:
       - |
         echo "--> Installing dependencies..."
-        python -m pip install --upgrade pip;
-        pip install fluidcr transformers==4.18.0;
+        # This image ships a Debian system Python marked PEP 668
+        # externally-managed, so pip needs --break-system-packages to
+        # install alongside torch in /usr/local/lib/python3.12/dist-packages.
+        pip install --break-system-packages fluidcr transformers;
+
+        # Defensive: this image installs console scripts into /usr/local/bin
+        # (already on PATH), but a base image with a read-only site-packages
+        # makes pip fall back to a --user install under ~/.local/bin instead.
+        export PATH="$HOME/.local/bin:$PATH"
 
         echo "--> Starting FluidCR Launcher (PyPI)..."
-        fluidcr-launcher python -u /workspace/train.py
+        fluidcr-launcher --debug python -u /workspace/train.py
     resources:
       claims:
         - name: shared-ts-gpu
     env:
       - name: OMP_NUM_THREADS
+        value: "1"
+      # FluidCR ships sitecustomize.py as a top-level module in site-packages,
+      # but the launcher only puts <site-packages>/fluidcr on PYTHONPATH, and
+      # Debian images ship their own sitecustomize earlier on sys.path. Without
+      # this the payload never loads, no SIGUSR1 handler is installed, and a
+      # checkpoint request kills the worker instead (exit -10 -> 246).
+      - name: PYTHONPATH
+        value: "/usr/local/lib/python3.12/dist-packages"
+      # FluidCR patches builtins.range for epoch resume, which turns range into
+      # a function. torch 2.13 evaluates "slice | range" as a PEP 604 union at
+      # import time in torch._dynamo, and type|function is a TypeError, so
+      # importing transformers fails. train.py has no range() epoch loop -- it
+      # iterates enumerate(dataloader) -- so the patch buys nothing here.
+      - name: FLUIDCR_DISABLE_EPOCH_RANGE_PATCH
         value: "1"
     volumeMounts:
       - name: workspace

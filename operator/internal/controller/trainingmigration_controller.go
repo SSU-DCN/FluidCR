@@ -216,7 +216,6 @@ func (r *TrainingMigrationReconciler) ensureRestore(ctx context.Context, tm *flu
 		},
 	}
 	if rs := tm.Spec.Restore; rs != nil {
-		tr.Spec.Mode = rs.Mode
 		tr.Spec.Ranks = rs.Ranks
 		tr.Spec.Placements = rs.Placements
 		tr.Spec.Resume = rs.Resume

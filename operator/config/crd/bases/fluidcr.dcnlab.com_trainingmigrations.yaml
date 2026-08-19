@@ -21,9 +21,6 @@ spec:
     - jsonPath: .spec.checkpoint.ranks
       name: Ranks
       type: string
-    - jsonPath: .spec.restore.mode
-      name: Mode
-      type: string
     - jsonPath: .status.checkpointPhase
       name: Checkpoint
       type: string
@@ -306,30 +303,46 @@ spec:
                     - Warn
                     - Skip
                     type: string
-                  mode:
-                    default: CRIU
-                    description: Mode selects how the ranks come back. Defaults to
-                      CRIU.
-                    enum:
-                    - CRIU
-                    - Reload
-                    type: string
                   placements:
-                    description: Placements redirects individual ranks to different
-                      hardware (Reload only).
+                    description: |-
+                      Placements say, per rank, which resource that rank comes back into and what
+                      that resource asks for. See TrainingRestore.spec.placements.
                     items:
                       description: |-
-                        RankPlacement redirects one rank to different hardware. Only meaningful with
-                        mode Reload: a CRIU archive is readable on exactly one node, so its placement
-                        is dictated by the checkpoint and not open to choice.
+                        RankPlacement says where one rank comes back: which workload resource holds it
+                        and what that resource asks the scheduler for. Without an entry a rank goes back
+                        into the StatefulSet that checkpointed it, unchanged.
+
+                        A CRIU restore rebuilds the PROCESS from the archive, so the resource's command,
+                        args and environment are never read -- the restored process carries its own,
+                        including RANK and FLUIDCR_CHECKPOINT_PATH. What the resource decides is the
+                        sandbox that process lands in: labels, volumes, /dev/shm, resource claims,
+                        limits, runtime class.
+
+                        ONE CONSTRAINT IS NOT NEGOTIABLE. The checkpoint is the archive and the archive
+                        exists only on the node that produced it, so the restored pod has to be
+                        scheduled onto that node. A NodeSelector that cannot be satisfied there is
+                        rejected rather than applied, because the alternative is a pod that stays
+                        Pending until the readiness timeout with nothing saying why.
                       properties:
                         nodeSelector:
                           additionalProperties:
                             type: string
                           description: |-
-                            NodeSelector is merged into the pod template's nodeSelector. Selecting by
-                            GPU label (e.g. nvidia.com/gpu.product) expresses "move this rank onto
-                            that kind of accelerator"; kubernetes.io/hostname pins a specific machine.
+                            NodeSelector is merged into the pod template's nodeSelector, which is how a
+                            rank is aimed at particular hardware: kubernetes.io/hostname names a
+                            machine, a GPU label such as nvidia.com/gpu.product names a kind of
+                            accelerator.
+
+                            Every key is checked against the labels of the node holding this rank's
+                            archive, and a selector that node cannot satisfy is refused -- naming
+                            another host, or a GPU that host does not have, does not move the rank,
+                            it only makes the pod unschedulable. Stating the archive's own node
+                            explicitly is always valid, and is the normal way to write down where a
+                            rank is going.
+
+                            Keys given here belong to the caller and survive the restore: unlike the pin
+                            the controller adds by itself, Cleanup does not remove them.
                           type: object
                         rank:
                           description: Rank this placement applies to.
@@ -337,16 +350,40 @@ spec:
                           type: integer
                         resourceClaimTemplateName:
                           description: |-
-                            ResourceClaimTemplateName replaces the template backing the pod's "gpu"
-                            resource claim. Without it a rank cannot actually move to a different GPU
-                            model: the original claim template constrains the device (e.g. a CEL
-                            selector requiring V100), so the pod would stay Pending on a node that
-                            only has other hardware.
+                            ResourceClaimTemplateName repoints the pod's single resource claim at
+                            another template, which is how the rank is given a different GPU
+                            allocation.
+
+                            This is the one field nothing can validate in advance. A CRIU-restored
+                            process resumes a CUDA context that was dumped against a specific device, so
+                            a template selecting different hardware makes the restore FAIL rather than
+                            move the rank; a template selecting an equivalent device generally works.
+                            The controller applies it and records a warning on the rank, rather than
+                            pretending to know which of the two it is.
+                          type: string
+                        statefulSetName:
+                          description: |-
+                            StatefulSetName redirects this rank into another StatefulSet, which must
+                            already exist in this namespace -- the controller patches and scales
+                            workloads, it never creates them. Empty keeps the one the checkpoint
+                            recorded.
+
+                            Two requirements on whichever resource ends up holding the rank are checked
+                            before anything is scaled, because both fail silently otherwise: the pod
+                            template must declare a container with the checkpointed name (the restore
+                            annotation is keyed by it, and a runtime that finds no such container starts
+                            the pod FRESH -- the rank rewinds to step 0 with no error anywhere), and its
+                            labels must match the checkpoint's selector and carry this rank's rank label
+                            (otherwise the restored pod is invisible to the controller and the round
+                            dies at the readiness timeout instead).
                           type: string
                       required:
                       - rank
                       type: object
                     type: array
+                    x-kubernetes-list-map-keys:
+                    - rank
+                    x-kubernetes-list-type: map
                   ranks:
                     description: |-
                       Ranks restricts the restore to a subset of the checkpointed ranks. Leaving
@@ -385,11 +422,6 @@ spec:
             required:
             - checkpoint
             type: object
-            x-kubernetes-validations:
-            - message: 'restore.placements requires restore.mode: Reload, because
-                a CRIU archive only exists on the node that produced it'
-              rule: '!has(self.restore) || !has(self.restore.placements) || size(self.restore.placements)
-                == 0 || (has(self.restore.mode) && self.restore.mode == ''Reload'')'
           status:
             description: status defines the observed state of TrainingMigration
             properties:

@@ -7,17 +7,18 @@ rules:
 - apiGroups:
   - ""
   resources:
-  - nodes/checkpoint
-  verbs:
-  - create
-- apiGroups:
-  - ""
-  resources:
+  - nodes
   - pods
   verbs:
   - get
   - list
   - watch
+- apiGroups:
+  - ""
+  resources:
+  - nodes/checkpoint
+  verbs:
+  - create
 - apiGroups:
   - apps
   resources:

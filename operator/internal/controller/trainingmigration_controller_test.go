@@ -189,12 +189,7 @@ func TestTrainingMigration_CreatesRestoreAfterCheckpoint(t *testing.T) {
 	s := newTestScheme(t)
 	tm := newTrainingMigration(1)
 	tm.Spec.Restore = &fluidcrv1alpha1.MigrationRestoreSpec{
-		Mode: fluidcrv1alpha1.RestoreModeReload,
-		Placements: []fluidcrv1alpha1.RankPlacement{{
-			Rank:                      1,
-			NodeSelector:              map[string]string{"nvidia.com/gpu.product": "NVIDIA-GeForce-RTX-5090"},
-			ResourceClaimTemplateName: "fluidcr-ddp-gpu-5090",
-		}},
+		Ranks:             []int32{1},
 		ConsistencyPolicy: fluidcrv1alpha1.GuardPolicyWarn,
 	}
 	c := newMigrationClient(t, tm)
@@ -214,11 +209,8 @@ func TestTrainingMigration_CreatesRestoreAfterCheckpoint(t *testing.T) {
 	if tr.Spec.CheckpointRef.Name != migCheckpointKey.Name {
 		t.Errorf("checkpointRef = %q, want the child checkpoint", tr.Spec.CheckpointRef.Name)
 	}
-	if tr.Spec.Mode != fluidcrv1alpha1.RestoreModeReload {
-		t.Errorf("mode = %q, want Reload passed through", tr.Spec.Mode)
-	}
-	if len(tr.Spec.Placements) != 1 || tr.Spec.Placements[0].ResourceClaimTemplateName != "fluidcr-ddp-gpu-5090" {
-		t.Errorf("placements = %+v, want the claim template passed through", tr.Spec.Placements)
+	if len(tr.Spec.Ranks) != 1 || tr.Spec.Ranks[0] != 1 {
+		t.Errorf("ranks = %v, want [1] passed through", tr.Spec.Ranks)
 	}
 	if tr.Spec.ConsistencyPolicy != fluidcrv1alpha1.GuardPolicyWarn {
 		t.Errorf("consistencyPolicy = %q, want Warn passed through", tr.Spec.ConsistencyPolicy)

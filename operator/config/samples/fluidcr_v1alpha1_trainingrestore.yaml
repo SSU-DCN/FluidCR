@@ -12,16 +12,17 @@ spec:
   # from its spec.
   checkpointRef:
     name: trainingcheckpoint-sample
-  # CRIU (default) resumes the exact process image and is pinned back to the node
-  # that holds the archive. Reload starts a fresh container that loads
-  # /checkpoint/rankN/latest.pt and may land anywhere.
-  mode: CRIU
+  # Each rank resumes its exact process image from its CRIU archive, on the node
+  # that holds it. That is the only route back: the checkpoint lives in the
+  # archive, not on the volume.
   # ranks: [1]                     # optional; default is every rank of the checkpoint
+  # placements:                    # optional; per rank, where it comes back
+  #   - rank: 1                    # nodeSelector must be satisfiable on the node
+  #     nodeSelector:              # holding that rank's archive -- nothing can
+  #       kubernetes.io/hostname: gpu-1   # move the archive itself
+  #     resourceClaimTemplateName: fluidcr-ddp-gpu-v100
+  #     statefulSetName: fluidcr-ddp-rank1-spare   # default: the one that
+  #                                                # checkpointed the rank
   # resume: true                   # false leaves the world paused after the ranks are back
   # readyTimeoutSeconds: 900
   # resumeTimeoutSeconds: 300
-  # placements:                    # mode: Reload only
-  #   - rank: 1
-  #     nodeSelector:
-  #       nvidia.com/gpu.product: NVIDIA-GeForce-RTX-5090
-  #     resourceClaimTemplateName: fluidcr-ddp-gpu-5090

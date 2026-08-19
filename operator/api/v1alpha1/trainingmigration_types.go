@@ -45,18 +45,15 @@ const (
 // knob except checkpointRef, which the migration fills in with the child
 // checkpoint it created.
 type MigrationRestoreSpec struct {
-	// Mode selects how the ranks come back. Defaults to CRIU.
-	// +kubebuilder:validation:Enum=CRIU;Reload
-	// +kubebuilder:default=CRIU
-	// +optional
-	Mode RestoreMode `json:"mode,omitempty"`
-
 	// Ranks restricts the restore to a subset of the checkpointed ranks. Leaving
 	// a rank out means its GPU stays free after the migration.
 	// +optional
 	Ranks []int32 `json:"ranks,omitempty"`
 
-	// Placements redirects individual ranks to different hardware (Reload only).
+	// Placements say, per rank, which resource that rank comes back into and what
+	// that resource asks for. See TrainingRestore.spec.placements.
+	// +listType=map
+	// +listMapKey=rank
 	// +optional
 	Placements []RankPlacement `json:"placements,omitempty"`
 
@@ -91,7 +88,6 @@ type MigrationRestoreSpec struct {
 // The two halves are the child specs themselves rather than a re-listing of their
 // fields, so a migration can express anything the two controllers can and cannot
 // drift from them.
-// +kubebuilder:validation:XValidation:rule="!has(self.restore) || !has(self.restore.placements) || size(self.restore.placements) == 0 || (has(self.restore.mode) && self.restore.mode == 'Reload')",message="restore.placements requires restore.mode: Reload, because a CRIU archive only exists on the node that produced it"
 type TrainingMigrationSpec struct {
 	// Checkpoint is the checkpoint half, passed verbatim to the child
 	// TrainingCheckpoint. Its selector and ranks define the migration.
@@ -174,7 +170,6 @@ type TrainingMigrationStatus struct {
 // +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="Ranks",type=string,JSONPath=`.spec.checkpoint.ranks`
-// +kubebuilder:printcolumn:name="Mode",type=string,JSONPath=`.spec.restore.mode`
 // +kubebuilder:printcolumn:name="Checkpoint",type=string,JSONPath=`.status.checkpointPhase`
 // +kubebuilder:printcolumn:name="Restore",type=string,JSONPath=`.status.restorePhase`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`

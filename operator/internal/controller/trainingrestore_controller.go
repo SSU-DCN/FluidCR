@@ -20,8 +20,8 @@ import (
 	"context"
 	"fmt"
 	"maps"
-	"path"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,6 +30,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -78,15 +79,17 @@ type TrainingRestoreReconciler struct {
 // restoreTarget is one rank to bring back, resolved from the checkpoint status
 // and the restore spec.
 type restoreTarget struct {
-	rank        int32
+	rank int32
+	// stsName is the StatefulSet this rank is restored into: the one that
+	// checkpointed it, or the spec.placements entry that replaced it.
 	stsName     string
 	container   string
 	archivePath string
-	// archiveNode is the node holding the archive, and therefore the only node a
-	// CRIU restore of this rank can run on.
+	// archiveNode is the node holding the archive, and therefore the only node
+	// this rank can be restored on.
 	archiveNode string
-	mode        fluidcrv1alpha1.RestoreMode
-	placement   *fluidcrv1alpha1.RankPlacement
+	// placement is the caller's entry for this rank, or nil.
+	placement *fluidcrv1alpha1.RankPlacement
 }
 
 // restoreStep is one stage of the workflow. A non-nil result means "stop here
@@ -98,6 +101,7 @@ type restoreStep func(ctx context.Context, tr *fluidcrv1alpha1.TrainingRestore, 
 // +kubebuilder:rbac:groups=fluidcr.dcnlab.com,resources=trainingrestores/finalizers,verbs=update
 // +kubebuilder:rbac:groups=fluidcr.dcnlab.com,resources=trainingcheckpoints,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
 // +kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;list;watch;update;patch
 
 // Reconcile drives a TrainingRestore: prepare each rank's pod template, scale it
@@ -225,15 +229,13 @@ func (r *TrainingRestoreReconciler) reconcileTrainingRestoreDelete(ctx context.C
 // recorded for it. Errors here are configuration problems: no amount of
 // retrying fixes a rank that is not in the checkpoint.
 func buildRestoreTargets(tr *fluidcrv1alpha1.TrainingRestore, tc *fluidcrv1alpha1.TrainingCheckpoint, live map[int32]*corev1.Pod) ([]restoreTarget, error) {
-	mode := restoreMode(tr)
-
 	placements := make(map[int32]*fluidcrv1alpha1.RankPlacement, len(tr.Spec.Placements))
 	for i := range tr.Spec.Placements {
 		p := &tr.Spec.Placements[i]
+		if _, dup := placements[p.Rank]; dup {
+			return nil, fmt.Errorf("spec.placements names rank %d twice, so there is no single answer to where it goes", p.Rank)
+		}
 		placements[p.Rank] = p
-	}
-	if mode == fluidcrv1alpha1.RestoreModeCRIU && len(placements) > 0 {
-		return nil, fmt.Errorf("spec.placements requires mode: Reload, because a CRIU archive only exists on the node that produced it")
 	}
 
 	wanted := tr.Spec.Ranks
@@ -251,6 +253,7 @@ func buildRestoreTargets(tr *fluidcrv1alpha1.TrainingRestore, tc *fluidcrv1alpha
 	}
 
 	targets := make([]restoreTarget, 0, len(wanted))
+	claimedBy := make(map[string]int32, len(wanted))
 	for _, rank := range wanted {
 		cs := checkpointRankStatus(tc, rank)
 		if cs == nil {
@@ -259,19 +262,41 @@ func buildRestoreTargets(tr *fluidcrv1alpha1.TrainingRestore, tc *fluidcrv1alpha
 		if cs.StatefulSetName == "" {
 			return nil, fmt.Errorf("rank %d has no StatefulSet recorded in TrainingCheckpoint %q", rank, tc.Name)
 		}
-		if mode == fluidcrv1alpha1.RestoreModeCRIU {
-			if cs.ArchivePath == "" || cs.NodeName == "" || cs.ContainerName == "" {
-				return nil, fmt.Errorf("rank %d cannot be CRIU-restored: archive path, node or container missing "+
-					"in TrainingCheckpoint %q (use mode: Reload to start from the .pt instead)", rank, tc.Name)
-			}
+
+		// The archive is the whole checkpoint -- the process image holds the
+		// weights, so there is no second source to fall back to. Missing archive
+		// metadata is therefore terminal, not a reason to try something else.
+		if cs.ArchivePath == "" || cs.NodeName == "" || cs.ContainerName == "" {
+			return nil, fmt.Errorf("rank %d cannot be restored: archive path, node or container missing "+
+				"in TrainingCheckpoint %q, and the checkpoint exists nowhere else", rank, tc.Name)
 		}
 
-		rs := restoreRankStatus(tr, rank)
-		rs.StatefulSetName = cs.StatefulSetName
-		rs.Mode = mode
-		if mode == fluidcrv1alpha1.RestoreModeCRIU {
-			rs.ArchivePath = cs.ArchivePath
+		placement := placements[rank]
+		stsName := cs.StatefulSetName
+		if override := placementStatefulSet(placement); override != "" {
+			// A rank still running somewhere ELSE has nothing to move: its process
+			// is alive in that pod and the archive is a copy of it, not a
+			// substitute, so restoring the copy here would put one rank in the
+			// world twice. A pod the target itself created is this restore's own
+			// work on an earlier pass, which is why ownership is the question and
+			// not merely whether some pod is running.
+			if pod := live[rank]; pod != nil && pod.Status.Phase == corev1.PodRunning &&
+				statefulSetOwner(pod) != override {
+				return nil, fmt.Errorf("rank %d is still running as pod %s, so it cannot be moved into %q: "+
+					"scale it down first, or drop the target and let the resume reach the process already there",
+					rank, pod.Name, override)
+			}
+			stsName = override
 		}
+		if prev, ok := claimedBy[stsName]; ok {
+			return nil, fmt.Errorf("rank %d and rank %d are both restored into StatefulSet %q, which runs one pod, "+
+				"so the second rank would never come back", prev, rank, stsName)
+		}
+		claimedBy[stsName] = rank
+
+		rs := restoreRankStatus(tr, rank)
+		rs.StatefulSetName = stsName
+		rs.ArchivePath = cs.ArchivePath
 		if rs.Phase == "" {
 			rs.Phase = fluidcrv1alpha1.RankRestorePhasePending
 		}
@@ -286,18 +311,17 @@ func buildRestoreTargets(tr *fluidcrv1alpha1.TrainingRestore, tc *fluidcrv1alpha
 
 		targets = append(targets, restoreTarget{
 			rank:        rank,
-			stsName:     cs.StatefulSetName,
+			stsName:     stsName,
 			container:   cs.ContainerName,
 			archivePath: cs.ArchivePath,
 			archiveNode: cs.NodeName,
-			mode:        mode,
-			placement:   placements[rank],
+			placement:   placement,
 		})
 	}
 
 	for rank := range placements {
 		if !slices.Contains(wanted, rank) {
-			return nil, fmt.Errorf("spec.placements names rank %d, which is not being restored", rank)
+			return nil, fmt.Errorf("spec.placements names rank %d, which this restore is not bringing back", rank)
 		}
 	}
 	return targets, nil
@@ -308,23 +332,29 @@ func buildRestoreTargets(tr *fluidcrv1alpha1.TrainingRestore, tc *fluidcrv1alpha
 // stepPrepareTemplates writes everything the restore needs into each rank's pod
 // template. Under updateStrategy: OnDelete this is inert until the pod is
 // (re)created, which is exactly why the annotation can be staged safely.
-func (r *TrainingRestoreReconciler) stepPrepareTemplates(ctx context.Context, tr *fluidcrv1alpha1.TrainingRestore, _ *fluidcrv1alpha1.TrainingCheckpoint, targets []restoreTarget) (*ctrl.Result, error) {
+func (r *TrainingRestoreReconciler) stepPrepareTemplates(ctx context.Context, tr *fluidcrv1alpha1.TrainingRestore, tc *fluidcrv1alpha1.TrainingCheckpoint, targets []restoreTarget) (*ctrl.Result, error) {
 	pending := restoreTargetsBelow(tr, targets, fluidcrv1alpha1.RankRestorePhasePrepared)
 	if len(pending) == 0 {
 		return nil, nil
 	}
 
 	tr.Status.Phase = fluidcrv1alpha1.TRPhasePreparing
-	tr.Status.Message = fmt.Sprintf("preparing %d rank(s) for %s restore", len(pending), restoreMode(tr))
+	tr.Status.Message = fmt.Sprintf("staging the archive of %d rank(s): %s", len(pending), describeRestoreTargets(pending))
 	for _, t := range pending {
 		rs := restoreRankStatus(tr, t.rank)
-		if err := r.prepareTemplate(ctx, tr.Namespace, t, rs); err != nil {
+		warning, err := r.prepareTemplate(ctx, tc, t, rs)
+		if err != nil {
 			rs.Phase = fluidcrv1alpha1.RankRestorePhaseFailed
 			rs.Message = fmt.Sprintf("prepare: %v", err)
 			return wrapRestoreStep(r.trFailed(ctx, tr, fmt.Sprintf("rank %d: prepare: %v", t.rank, err)))
 		}
 		rs.Phase = fluidcrv1alpha1.RankRestorePhasePrepared
 		rs.Message = ""
+		// A warning is not a failure: the template is staged either way. It
+		// outlives this phase because what it predicts -- a rank that cannot be
+		// scheduled where it was sent -- surfaces much later, as a readiness
+		// timeout that otherwise says nothing about why.
+		rs.Warning = warning
 	}
 	if err := r.saveRestoreStatus(ctx, tr); err != nil {
 		return nil, err
@@ -332,79 +362,205 @@ func (r *TrainingRestoreReconciler) stepPrepareTemplates(ctx context.Context, tr
 	return nil, nil
 }
 
-// prepareTemplate patches one StatefulSet's pod template and records on the
-// status exactly what it added, so cleanup can undo that and nothing else.
-func (r *TrainingRestoreReconciler) prepareTemplate(ctx context.Context, namespace string, t restoreTarget, rs *fluidcrv1alpha1.RankRestoreStatus) error {
+// prepareTemplate patches one StatefulSet's pod template for this rank's own
+// mode and records on the status exactly what it changed, so cleanup can undo
+// that and nothing else. The returned string is a warning for the rank status,
+// not a failure.
+func (r *TrainingRestoreReconciler) prepareTemplate(ctx context.Context, tc *fluidcrv1alpha1.TrainingCheckpoint, t restoreTarget, rs *fluidcrv1alpha1.RankRestoreStatus) (string, error) {
 	var sts appsv1.StatefulSet
-	if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: t.stsName}, &sts); err != nil {
-		return err
+	if err := r.Get(ctx, types.NamespacedName{Namespace: tc.Namespace, Name: t.stsName}, &sts); err != nil {
+		return "", err
 	}
 	patch := client.MergeFrom(sts.DeepCopy())
 	tmpl := &sts.Spec.Template
+	if err := checkRestoreTemplate(tmpl, t, tc); err != nil {
+		return "", err
+	}
+	var warnings []string
 
-	if t.mode == fluidcrv1alpha1.RestoreModeCRIU {
-		key := RestoreAnnotationPrefix + t.container
-		if tmpl.Annotations == nil {
-			tmpl.Annotations = map[string]string{}
-		}
-		tmpl.Annotations[key] = t.archivePath
-		rs.AppliedAnnotation = key
-
-		// Pin to the node holding the archive. nodeSelector, never
-		// spec.nodeName: nodeName bypasses the scheduler, and DRA allocates
-		// ResourceClaimTemplate-derived claims during scheduling, so the kubelet
-		// would wait forever for a claim nobody created.
-		if tmpl.Spec.NodeSelector == nil {
-			tmpl.Spec.NodeSelector = map[string]string{}
-		}
-		if existing, ok := tmpl.Spec.NodeSelector[HostnameLabelKey]; !ok || existing != t.archiveNode {
-			tmpl.Spec.NodeSelector[HostnameLabelKey] = t.archiveNode
-			if !ok {
-				// Only a key this controller introduced may be cleaned up later.
-				rs.AppliedNodeSelectorKeys = []string{HostnameLabelKey}
+	// The caller's placement goes on first, so the archive pin below sees a
+	// hostname the caller stated and agrees with it instead of replacing it.
+	if p := t.placement; p != nil {
+		if len(p.NodeSelector) > 0 {
+			if err := r.checkPlacementReachesArchive(ctx, t); err != nil {
+				return "", err
 			}
-		}
-	} else {
-		// Reload: a leftover annotation from an earlier CRIU restore would make
-		// the runtime resurrect that old memory image instead of letting the new
-		// container load the .pt, so strip every restore annotation.
-		for key := range tmpl.Annotations {
-			if strings.HasPrefix(key, RestoreAnnotationPrefix) {
-				delete(tmpl.Annotations, key)
+			if tmpl.Spec.NodeSelector == nil {
+				tmpl.Spec.NodeSelector = map[string]string{}
 			}
+			maps.Copy(tmpl.Spec.NodeSelector, p.NodeSelector)
 		}
-		rs.AppliedAnnotation = ""
-		rs.AppliedNodeSelectorKeys = nil
-
-		if p := t.placement; p != nil {
-			if len(p.NodeSelector) > 0 {
-				if tmpl.Spec.NodeSelector == nil {
-					tmpl.Spec.NodeSelector = map[string]string{}
-				}
-				maps.Copy(tmpl.Spec.NodeSelector, p.NodeSelector)
+		if p.ResourceClaimTemplateName != "" {
+			changed, err := setClaimTemplate(tmpl, p.ResourceClaimTemplateName)
+			if err != nil {
+				return "", err
 			}
-			if p.ResourceClaimTemplateName != "" {
-				if err := setClaimTemplate(tmpl, p.ResourceClaimTemplateName); err != nil {
-					return err
-				}
+			// Only an actual change is worth warning about. Naming the template the
+			// pod already uses is how a placement writes down where a rank is
+			// going, and a warning there would cry wolf on the common case.
+			if changed {
+				warnings = append(warnings, fmt.Sprintf(
+					"resource claim repointed at %q; the restored process resumes a CUDA context dumped against the "+
+						"device it had, so an allocation that is not equivalent fails the restore rather than moving the rank",
+					p.ResourceClaimTemplateName))
 			}
 		}
 	}
 
-	return r.Patch(ctx, &sts, patch)
+	// A restore annotation for a container this rank no longer runs would make
+	// the runtime resurrect an unrelated image, so the key this round needs is
+	// written and every other one is dropped.
+	if tmpl.Annotations == nil {
+		tmpl.Annotations = map[string]string{}
+	}
+	key := RestoreAnnotationPrefix + t.container
+	for existing := range tmpl.Annotations {
+		if existing != key && strings.HasPrefix(existing, RestoreAnnotationPrefix) {
+			delete(tmpl.Annotations, existing)
+		}
+	}
+	tmpl.Annotations[key] = t.archivePath
+	rs.AppliedAnnotation = key
+
+	// Pin to the node holding the archive. nodeSelector, never spec.nodeName:
+	// nodeName bypasses the scheduler, and DRA allocates
+	// ResourceClaimTemplate-derived claims during scheduling, so the kubelet
+	// would wait forever for a claim nobody created.
+	if tmpl.Spec.NodeSelector == nil {
+		tmpl.Spec.NodeSelector = map[string]string{}
+	}
+	switch existing, ok := tmpl.Spec.NodeSelector[HostnameLabelKey]; {
+	case !ok:
+		tmpl.Spec.NodeSelector[HostnameLabelKey] = t.archiveNode
+		// Only a key this controller introduced may be deleted later.
+		rs.AppliedNodeSelectorKeys = []string{HostnameLabelKey}
+	case existing != t.archiveNode:
+		// The template pins the rank somewhere else. The archive wins for the
+		// length of the restore -- it is the only node that can read it -- but the
+		// old value is recorded so cleanup gives the rank its original home back
+		// instead of renailing it here forever.
+		tmpl.Spec.NodeSelector[HostnameLabelKey] = t.archiveNode
+		rs.OverwrittenNodeSelector = map[string]string{HostnameLabelKey: existing}
+		warnings = append(warnings, fmt.Sprintf(
+			"pinned to %s to read the archive, replacing the template's %s=%s, which cleanup restores",
+			t.archiveNode, HostnameLabelKey, existing))
+	}
+
+	return strings.Join(warnings, "; "), r.Patch(ctx, &sts, patch)
+}
+
+// checkRestoreTemplate refuses a pod template the archive could not actually be
+// restored into. Both conditions fail silently at runtime, which is why they are
+// worth a Get before anything is scaled:
+//
+//   - No container by the checkpointed name. The restore annotation is keyed by
+//     container name, so a runtime that finds no match ignores it and starts the
+//     pod FRESH. The rank rewinds to step 0 and nothing reports an error.
+//   - Labels the checkpoint's selector does not match, or the wrong rank label.
+//     The controller finds restored pods by that selector, so the pod would be
+//     invisible to it: the round would sit in WaitingForReady until the timeout
+//     and then blame a pod that was running the whole time.
+//
+// Checked for every rank, not only redirected ones: an edited original template
+// fails the same way.
+func checkRestoreTemplate(tmpl *corev1.PodTemplateSpec, t restoreTarget, tc *fluidcrv1alpha1.TrainingCheckpoint) error {
+	found := false
+	for i := range tmpl.Spec.Containers {
+		if tmpl.Spec.Containers[i].Name == t.container {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return fmt.Errorf("StatefulSet %q declares no container named %q, which is the container the archive holds: "+
+			"the restore annotation would be ignored, the pod would start fresh and the rank would rewind to step 0",
+			t.stsName, t.container)
+	}
+
+	sel, err := metav1.LabelSelectorAsSelector(tc.Spec.Selector)
+	if err != nil {
+		return fmt.Errorf("invalid selector on TrainingCheckpoint %q: %w", tc.Name, err)
+	}
+	if !sel.Matches(labels.Set(tmpl.Labels)) {
+		return fmt.Errorf("the pod template of StatefulSet %q does not match the checkpoint's selector (%s), "+
+			"so the restored pod would be invisible to this controller", t.stsName, sel.String())
+	}
+	key := rankLabel(tc)
+	want := strconv.FormatInt(int64(t.rank), 10)
+	if got := tmpl.Labels[key]; got != want {
+		return fmt.Errorf("the pod template of StatefulSet %q carries %s=%q, but it is being given the archive of "+
+			"rank %s: the restored pod would be discovered as the wrong rank", t.stsName, key, got, want)
+	}
+	return nil
+}
+
+// checkPlacementReachesArchive refuses a nodeSelector the archive's node cannot
+// satisfy. Nothing about a restore can move the checkpoint: it exists on exactly
+// one node, so a selector naming another host -- or a GPU that host does not have
+// -- does not send the rank elsewhere, it only makes the pod unschedulable and
+// the round die at the readiness timeout with nothing saying why.
+func (r *TrainingRestoreReconciler) checkPlacementReachesArchive(ctx context.Context, t restoreTarget) error {
+	sel := t.placement.NodeSelector
+	if host, ok := sel[HostnameLabelKey]; ok && host != t.archiveNode {
+		return fmt.Errorf("placement for rank %d asks for %s=%s, but its archive exists only on %s, which produced "+
+			"it: a CRIU restore reads the archive from that node's own disk, so the rank cannot come back anywhere else",
+			t.rank, HostnameLabelKey, host, t.archiveNode)
+	}
+
+	var node corev1.Node
+	if err := r.Get(ctx, types.NamespacedName{Name: t.archiveNode}, &node); err != nil {
+		return fmt.Errorf("reading node %s, which holds rank %d's archive: %w", t.archiveNode, t.rank, err)
+	}
+	for key, want := range sel {
+		got, ok := node.Labels[key]
+		if !ok {
+			return fmt.Errorf("placement for rank %d asks for %s=%s, but node %s -- the only node holding that "+
+				"rank's archive -- has no %s label, so the pod would never be scheduled",
+				t.rank, key, want, t.archiveNode, key)
+		}
+		if got != want {
+			return fmt.Errorf("placement for rank %d asks for %s=%s, but node %s -- the only node holding that "+
+				"rank's archive -- has %s=%s, so the pod would never be scheduled",
+				t.rank, key, want, t.archiveNode, key, got)
+		}
+	}
+	return nil
 }
 
 // setClaimTemplate repoints the pod's resource claim at another template, which
-// is what actually allows a rank to land on a different GPU model.
-func setClaimTemplate(tmpl *corev1.PodTemplateSpec, name string) error {
+// is what actually changes the GPU allocation a rank comes back with. Reports
+// whether that changed anything, so naming the template already in use stays
+// silent.
+func setClaimTemplate(tmpl *corev1.PodTemplateSpec, name string) (bool, error) {
 	claims := tmpl.Spec.ResourceClaims
 	if len(claims) != 1 {
-		return fmt.Errorf("expected exactly one resourceClaim in the pod template to repoint, found %d; "+
+		return false, fmt.Errorf("expected exactly one resourceClaim in the pod template to repoint, found %d; "+
 			"edit the StatefulSet directly instead", len(claims))
+	}
+	if current := claims[0].ResourceClaimTemplateName; current != nil && *current == name {
+		return false, nil
 	}
 	claims[0].ResourceClaimTemplateName = &name
 	claims[0].ResourceClaimName = nil
-	return nil
+	return true, nil
+}
+
+// placementStatefulSet returns the resource override a placement carries, or "".
+func placementStatefulSet(p *fluidcrv1alpha1.RankPlacement) string {
+	if p == nil {
+		return ""
+	}
+	return p.StatefulSetName
+}
+
+// describeRestoreTargets renders "rank 1 -> fluidcr-ddp-rank1", naming the
+// resource each rank is staged into, which is a choice now rather than a given.
+func describeRestoreTargets(targets []restoreTarget) string {
+	parts := make([]string, 0, len(targets))
+	for _, t := range targets {
+		parts = append(parts, fmt.Sprintf("rank %d -> %s", t.rank, t.stsName))
+	}
+	return strings.Join(parts, ", ")
 }
 
 // stepScaleUp returns each rank's StatefulSet to one replica.
@@ -500,11 +656,12 @@ func (r *TrainingRestoreReconciler) stepWaitForReady(ctx context.Context, tr *fl
 	return nil, nil
 }
 
-// stepCleanupTemplates removes the restore annotation and any pin the
-// controller added, before the resume. Leaving the annotation would make the
+// stepCleanupTemplates removes the restore annotation and undoes the pin the
+// controller made, before the resume. Leaving the annotation would make the
 // next recreation of that rank rewind to the old memory image; the pin would
-// keep a rank nailed to a node for an archive that no longer matters. Placement
-// the user asked for through spec.placements is never touched.
+// keep a rank nailed to a node for an archive that no longer matters, or leave
+// it stranded away from the node its own template asked for. Placement the user
+// asked for through spec.placements is never touched.
 func (r *TrainingRestoreReconciler) stepCleanupTemplates(ctx context.Context, tr *fluidcrv1alpha1.TrainingRestore, _ *fluidcrv1alpha1.TrainingCheckpoint, targets []restoreTarget) (*ctrl.Result, error) {
 	pending := restoreTargetsBelow(tr, targets, fluidcrv1alpha1.RankRestorePhaseCleaned)
 	if len(pending) == 0 {
@@ -567,7 +724,7 @@ func (r *TrainingRestoreReconciler) stepVerifyConsistency(ctx context.Context, t
 
 	problems := append(
 		survivorProblems(tc, targets, live),
-		r.stepProblems(ctx, tr, tc, targets, live)...,
+		r.stepProblems(tr, tc, targets)...,
 	)
 
 	if len(problems) == 0 {
@@ -624,10 +781,11 @@ func survivorProblems(tc *fluidcrv1alpha1.TrainingCheckpoint, targets []restoreT
 	return problems
 }
 
-// stepProblems compares the training step of every rank being restored: against
-// each other, and for Reload against the .pt the fresh container will actually
-// load. It also records each rank's step on the status.
-func (r *TrainingRestoreReconciler) stepProblems(ctx context.Context, tr *fluidcrv1alpha1.TrainingRestore, tc *fluidcrv1alpha1.TrainingCheckpoint, targets []restoreTarget, live map[int32]*corev1.Pod) []string {
+// stepProblems compares the training step of every rank being restored against
+// the others, and records each rank's step on the status. The step comes from the
+// metadata sidecar the round wrote, which is the only part of a checkpoint that
+// is readable from outside the process image.
+func (r *TrainingRestoreReconciler) stepProblems(tr *fluidcrv1alpha1.TrainingRestore, tc *fluidcrv1alpha1.TrainingCheckpoint, targets []restoreTarget) []string {
 	var problems []string
 	steps := map[int32]int64{}
 	for _, t := range targets {
@@ -660,56 +818,7 @@ func (r *TrainingRestoreReconciler) stepProblems(ctx context.Context, tr *fluidc
 		}
 	}
 
-	// The .pt on the shared PVC is the only thing a Reload rank actually loads, so
-	// a value that no longer matches the checkpoint means something else wrote it.
-	if saved := r.worldSteps(ctx, tr, tc, live); saved != nil {
-		for _, t := range targets {
-			if t.mode != fluidcrv1alpha1.RestoreModeReload {
-				continue
-			}
-			want, ok := steps[t.rank]
-			if !ok {
-				continue
-			}
-			got, ok := saved[checkpointDirKey(live[t.rank], t.container, t.rank)]
-			if !ok || got == want {
-				continue
-			}
-			problems = append(problems, fmt.Sprintf(
-				"rank %d will reload a checkpoint at step %d, but the round recorded step %d: "+
-					"the .pt was rewritten after the checkpoint", t.rank, got, want))
-		}
-	}
 	return problems
-}
-
-// worldSteps reads the per-rank saved steps off the shared PVC through any pod
-// that can answer. Nil when nothing answers: an unreachable control API is not
-// evidence of divergence, and the readiness barrier already passed.
-func (r *TrainingRestoreReconciler) worldSteps(ctx context.Context, tr *fluidcrv1alpha1.TrainingRestore, tc *fluidcrv1alpha1.TrainingCheckpoint, live map[int32]*corev1.Pod) map[string]int64 {
-	ranks := make([]int32, 0, len(live))
-	for rank := range live {
-		ranks = append(ranks, rank)
-	}
-	slices.Sort(ranks)
-
-	for _, rank := range ranks {
-		pod := live[rank]
-		if !podReady(pod) || pod.Status.PodIP == "" {
-			continue
-		}
-		container, err := resolveContainerName(pod, tc.Spec.Container)
-		if err != nil {
-			continue
-		}
-		st, err := r.CtrlClient.Status(ctx, pod.Status.PodIP,
-			resolveCtrlPort(pod, container, restoreCtrlPort(tr, tc)), restoreStatusTimeout(tr, tc))
-		if err != nil {
-			continue
-		}
-		return st.CheckpointSteps
-	}
-	return nil
 }
 
 // stepResume releases every lock with a single call, which is what unblocks the
@@ -809,7 +918,8 @@ func (r *TrainingRestoreReconciler) scaleStatefulSetToOne(ctx context.Context, n
 // stripRestoreTemplate removes exactly what prepareTemplate recorded. It is
 // idempotent, so it is safe from both the cleanup step and the finalizer.
 func (r *TrainingRestoreReconciler) stripRestoreTemplate(ctx context.Context, namespace string, rs *fluidcrv1alpha1.RankRestoreStatus) error {
-	if rs.StatefulSetName == "" || (rs.AppliedAnnotation == "" && len(rs.AppliedNodeSelectorKeys) == 0) {
+	if rs.StatefulSetName == "" ||
+		(rs.AppliedAnnotation == "" && len(rs.AppliedNodeSelectorKeys) == 0 && len(rs.OverwrittenNodeSelector) == 0) {
 		return nil
 	}
 	var sts appsv1.StatefulSet
@@ -827,11 +937,18 @@ func (r *TrainingRestoreReconciler) stripRestoreTemplate(ctx context.Context, na
 	for _, key := range rs.AppliedNodeSelectorKeys {
 		delete(tmpl.Spec.NodeSelector, key)
 	}
+	if len(rs.OverwrittenNodeSelector) > 0 {
+		if tmpl.Spec.NodeSelector == nil {
+			tmpl.Spec.NodeSelector = map[string]string{}
+		}
+		maps.Copy(tmpl.Spec.NodeSelector, rs.OverwrittenNodeSelector)
+	}
 	if err := r.Patch(ctx, &sts, patch); err != nil {
 		return err
 	}
 	rs.AppliedAnnotation = ""
 	rs.AppliedNodeSelectorKeys = nil
+	rs.OverwrittenNodeSelector = nil
 	return nil
 }
 
@@ -992,13 +1109,6 @@ func isTrainingRestoreTerminal(p fluidcrv1alpha1.TrainingRestorePhase) bool {
 	return p == fluidcrv1alpha1.TRPhaseCompleted || p == fluidcrv1alpha1.TRPhaseFailed
 }
 
-func restoreMode(tr *fluidcrv1alpha1.TrainingRestore) fluidcrv1alpha1.RestoreMode {
-	if tr.Spec.Mode == fluidcrv1alpha1.RestoreModeReload {
-		return fluidcrv1alpha1.RestoreModeReload
-	}
-	return fluidcrv1alpha1.RestoreModeCRIU
-}
-
 func shouldRestoreResume(tr *fluidcrv1alpha1.TrainingRestore) bool {
 	return tr.Spec.Resume == nil || *tr.Spec.Resume
 }
@@ -1017,27 +1127,6 @@ func restoreStatusTimeout(tr *fluidcrv1alpha1.TrainingRestore, tc *fluidcrv1alph
 		return time.Duration(tr.Spec.StatusTimeoutSeconds) * time.Second
 	}
 	return statusTimeout(tc)
-}
-
-// checkpointDirKey is the key a rank's saved step appears under in a /status
-// snapshot: the name of its directory on the shared PVC. Read from the pod's own
-// FLUIDCR_CHECKPOINT_PATH when available, since that env var is what decided the
-// layout; the rankN convention is only the fallback.
-func checkpointDirKey(pod *corev1.Pod, container string, rank int32) string {
-	if pod != nil {
-		for i := range pod.Spec.Containers {
-			c := &pod.Spec.Containers[i]
-			if container != "" && c.Name != container {
-				continue
-			}
-			for _, e := range c.Env {
-				if e.Name == EnvCheckpointPath && e.Value != "" {
-					return path.Base(path.Dir(e.Value))
-				}
-			}
-		}
-	}
-	return fmt.Sprintf("rank%d", rank)
 }
 
 // describeRankSteps renders "rank 1 at 14270, rank 2 at 720" deterministically.

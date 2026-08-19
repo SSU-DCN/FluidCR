@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -153,14 +154,24 @@ func newRankPod(rank int32, podIP, hostIP string) *corev1.Pod {
 func newRankStatefulSet(rank int32) *appsv1.StatefulSet {
 	one := int32(1)
 	name := fmt.Sprintf("fluidcr-ddp-rank%d", rank)
+	rankLabels := map[string]string{
+		"app":            "fluidcr-ddp-sts",
+		DefaultRankLabel: strconv.FormatInt(int64(rank), 10),
+	}
 	return &appsv1.StatefulSet{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
 		Spec: appsv1.StatefulSetSpec{
 			Replicas: &one,
-			Selector: &metav1.LabelSelector{MatchLabels: map[string]string{
-				"app":            "fluidcr-ddp-sts",
-				DefaultRankLabel: strconv.FormatInt(int64(rank), 10),
-			}},
+			Selector: &metav1.LabelSelector{MatchLabels: maps.Clone(rankLabels)},
+			// The pod template carries what a restore actually inspects before it
+			// stages an archive into this resource: the labels the controller
+			// discovers pods by, and the container the annotation is keyed to.
+			Template: corev1.PodTemplateSpec{
+				ObjectMeta: metav1.ObjectMeta{Labels: maps.Clone(rankLabels)},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "trainer"}},
+				},
+			},
 		},
 	}
 }

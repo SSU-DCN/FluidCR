@@ -20,21 +20,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// RestoreMode selects how a checkpointed rank comes back.
-type RestoreMode string
-
-const (
-	// RestoreModeCRIU recreates the rank from its CRIU archive, resuming the
-	// exact process image. The archive exists only on the node that produced
-	// it, so the rank is pinned back to that node.
-	RestoreModeCRIU RestoreMode = "CRIU"
-	// RestoreModeReload starts a fresh container that loads the application
-	// checkpoint (<base>/rankN/latest.pt) from the shared PVC on its first
-	// optimizer creation. Slower to warm up than CRIU, but free to land on
-	// another node and another GPU model.
-	RestoreModeReload RestoreMode = "Reload"
-)
-
 // TrainingRestorePhase is the overall phase of a TrainingRestore workflow.
 type TrainingRestorePhase string
 
@@ -99,31 +84,74 @@ type CheckpointReference struct {
 	Name string `json:"name"`
 }
 
-// RankPlacement redirects one rank to different hardware. Only meaningful with
-// mode Reload: a CRIU archive is readable on exactly one node, so its placement
-// is dictated by the checkpoint and not open to choice.
+// RankPlacement says where one rank comes back: which workload resource holds it
+// and what that resource asks the scheduler for. Without an entry a rank goes back
+// into the StatefulSet that checkpointed it, unchanged.
+//
+// A CRIU restore rebuilds the PROCESS from the archive, so the resource's command,
+// args and environment are never read -- the restored process carries its own,
+// including RANK and FLUIDCR_CHECKPOINT_PATH. What the resource decides is the
+// sandbox that process lands in: labels, volumes, /dev/shm, resource claims,
+// limits, runtime class.
+//
+// ONE CONSTRAINT IS NOT NEGOTIABLE. The checkpoint is the archive and the archive
+// exists only on the node that produced it, so the restored pod has to be
+// scheduled onto that node. A NodeSelector that cannot be satisfied there is
+// rejected rather than applied, because the alternative is a pod that stays
+// Pending until the readiness timeout with nothing saying why.
 type RankPlacement struct {
 	// Rank this placement applies to.
 	// +required
 	Rank int32 `json:"rank"`
 
-	// NodeSelector is merged into the pod template's nodeSelector. Selecting by
-	// GPU label (e.g. nvidia.com/gpu.product) expresses "move this rank onto
-	// that kind of accelerator"; kubernetes.io/hostname pins a specific machine.
+	// StatefulSetName redirects this rank into another StatefulSet, which must
+	// already exist in this namespace -- the controller patches and scales
+	// workloads, it never creates them. Empty keeps the one the checkpoint
+	// recorded.
+	//
+	// Two requirements on whichever resource ends up holding the rank are checked
+	// before anything is scaled, because both fail silently otherwise: the pod
+	// template must declare a container with the checkpointed name (the restore
+	// annotation is keyed by it, and a runtime that finds no such container starts
+	// the pod FRESH -- the rank rewinds to step 0 with no error anywhere), and its
+	// labels must match the checkpoint's selector and carry this rank's rank label
+	// (otherwise the restored pod is invisible to the controller and the round
+	// dies at the readiness timeout instead).
+	// +optional
+	StatefulSetName string `json:"statefulSetName,omitempty"`
+
+	// NodeSelector is merged into the pod template's nodeSelector, which is how a
+	// rank is aimed at particular hardware: kubernetes.io/hostname names a
+	// machine, a GPU label such as nvidia.com/gpu.product names a kind of
+	// accelerator.
+	//
+	// Every key is checked against the labels of the node holding this rank's
+	// archive, and a selector that node cannot satisfy is refused -- naming
+	// another host, or a GPU that host does not have, does not move the rank,
+	// it only makes the pod unschedulable. Stating the archive's own node
+	// explicitly is always valid, and is the normal way to write down where a
+	// rank is going.
+	//
+	// Keys given here belong to the caller and survive the restore: unlike the pin
+	// the controller adds by itself, Cleanup does not remove them.
 	// +optional
 	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
 
-	// ResourceClaimTemplateName replaces the template backing the pod's "gpu"
-	// resource claim. Without it a rank cannot actually move to a different GPU
-	// model: the original claim template constrains the device (e.g. a CEL
-	// selector requiring V100), so the pod would stay Pending on a node that
-	// only has other hardware.
+	// ResourceClaimTemplateName repoints the pod's single resource claim at
+	// another template, which is how the rank is given a different GPU
+	// allocation.
+	//
+	// This is the one field nothing can validate in advance. A CRIU-restored
+	// process resumes a CUDA context that was dumped against a specific device, so
+	// a template selecting different hardware makes the restore FAIL rather than
+	// move the rank; a template selecting an equivalent device generally works.
+	// The controller applies it and records a warning on the rank, rather than
+	// pretending to know which of the two it is.
 	// +optional
 	ResourceClaimTemplateName string `json:"resourceClaimTemplateName,omitempty"`
 }
 
 // TrainingRestoreSpec defines the desired state of TrainingRestore.
-// +kubebuilder:validation:XValidation:rule="!has(self.placements) || size(self.placements) == 0 || (has(self.mode) && self.mode == 'Reload')",message="placements requires mode: Reload, because a CRIU archive only exists on the node that produced it"
 type TrainingRestoreSpec struct {
 	// CheckpointRef is the TrainingCheckpoint to restore. Its status carries the
 	// per-rank archive path, node, StatefulSet and container, and its spec
@@ -131,18 +159,21 @@ type TrainingRestoreSpec struct {
 	// +required
 	CheckpointRef CheckpointReference `json:"checkpointRef"`
 
-	// Mode selects how the ranks come back. Defaults to CRIU.
-	// +kubebuilder:validation:Enum=CRIU;Reload
-	// +kubebuilder:default=CRIU
-	// +optional
-	Mode RestoreMode `json:"mode,omitempty"`
-
 	// Ranks restricts the restore to a subset of the checkpoint's ranks. When
 	// empty every rank the checkpoint recorded is restored.
 	// +optional
 	Ranks []int32 `json:"ranks,omitempty"`
 
-	// Placements redirects individual ranks to different hardware (Reload only).
+	// Placements say, per rank, which resource that rank comes back into and what
+	// that resource asks for: the StatefulSet, its nodeSelector, and the
+	// ResourceClaimTemplate behind its GPU. A rank with no entry goes back into
+	// the StatefulSet that checkpointed it, unchanged.
+	//
+	// Keyed by rank, so one rank cannot be sent to two places. Two ranks may not
+	// name the same StatefulSet either: it runs a single pod, so the second rank
+	// would never be created.
+	// +listType=map
+	// +listMapKey=rank
 	// +optional
 	Placements []RankPlacement `json:"placements,omitempty"`
 
@@ -201,7 +232,9 @@ type RankRestoreStatus struct {
 	// +required
 	Rank int32 `json:"rank"`
 
-	// StatefulSetName is the per-rank StatefulSet being scaled back up.
+	// StatefulSetName is the StatefulSet this rank is actually being restored
+	// into, and therefore the one cleanup and the finalizer undo: the one the
+	// checkpoint recorded, or the spec.placements entry that replaced it.
 	// +optional
 	StatefulSetName string `json:"statefulSetName,omitempty"`
 
@@ -213,17 +246,12 @@ type RankRestoreStatus struct {
 	// +optional
 	NodeName string `json:"nodeName,omitempty"`
 
-	// Mode is the effective restore mode for this rank.
-	// +optional
-	Mode RestoreMode `json:"mode,omitempty"`
-
-	// ArchivePath is the CRIU archive this rank was restored from, if any.
+	// ArchivePath is the CRIU archive this rank was restored from.
 	// +optional
 	ArchivePath string `json:"archivePath,omitempty"`
 
-	// GlobalStep is the training step this rank comes back at: the step recorded
-	// by the checkpoint for a CRIU restore (the process image carries it), or the
-	// step in the .pt the fresh container loads for a Reload.
+	// GlobalStep is the training step this rank comes back at, as recorded by the
+	// checkpoint: the process image in the archive carries that step.
 	// +optional
 	GlobalStep *int64 `json:"globalStep,omitempty"`
 
@@ -234,10 +262,28 @@ type RankRestoreStatus struct {
 	AppliedAnnotation string `json:"appliedAnnotation,omitempty"`
 
 	// AppliedNodeSelectorKeys are the nodeSelector keys the controller added to
-	// pin this rank at its archive. Placement chosen by the user through
-	// spec.placements is never recorded here, because it is never cleaned up.
+	// pin this rank at its archive, and therefore the only ones cleanup deletes.
+	// A key the pod template already carried is never listed here; if its value
+	// had to be replaced it goes to OverwrittenNodeSelector instead, which cleanup
+	// puts back rather than removes.
 	// +optional
 	AppliedNodeSelectorKeys []string `json:"appliedNodeSelectorKeys,omitempty"`
+
+	// OverwrittenNodeSelector holds the nodeSelector entries that were already
+	// on the pod template with a different value when the controller pinned this
+	// rank at its archive. Cleanup puts them back, so a CRIU restore borrows the
+	// pin for the length of the restore instead of permanently renailing the
+	// rank to whichever node happened to hold that round's archive.
+	// +optional
+	OverwrittenNodeSelector map[string]string `json:"overwrittenNodeSelector,omitempty"`
+
+	// Warning records something about this rank the controller noticed while
+	// preparing it, did not refuse, and cannot fix by itself -- most usefully a
+	// placement the pod template's own node pin will stop from landing. Unlike
+	// Message it is not cleared as the rank advances, because the consequence
+	// only shows up later, as a readiness timeout with no stated cause.
+	// +optional
+	Warning string `json:"warning,omitempty"`
 
 	// Phase is the per-rank phase.
 	// +optional
@@ -303,7 +349,6 @@ type TrainingRestoreStatus struct {
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
-// +kubebuilder:printcolumn:name="Mode",type=string,JSONPath=`.spec.mode`
 // +kubebuilder:printcolumn:name="Checkpoint",type=string,JSONPath=`.spec.checkpointRef.name`
 // +kubebuilder:printcolumn:name="Message",type=string,JSONPath=`.status.message`,priority=1
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`

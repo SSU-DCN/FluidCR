@@ -1,131 +1,165 @@
-# Operator-driven restore of the ranks a TrainingCheckpoint freed.
+# Bring back the ranks a TrainingCheckpoint freed, on the resource you choose.
 #
-# This is the automated form of steps 4-6 of flow (B) in ddp-statefulset.yaml:
+# One TrainingRestore replaces steps 4-6 of flow (B) in ddp-statefulset.yaml, for
+# every rank at once:
 #
 #   kubectl patch statefulset ... checkpoint-restore.crio.io/trainer=<archive>
 #   kubectl patch statefulset ... nodeSelector kubernetes.io/hostname=<node>
-#   kubectl scale statefulset ... --replicas=1     # wait for Ready
+#   kubectl scale statefulset ... --replicas=1        # wait for Ready
 #   kubectl patch statefulset ... remove annotations
 #   fluidcr-ctrl resume --all
 #
-# Nothing is repeated from the checkpoint: spec.checkpointRef pulls the per-rank
-# archive path, node, StatefulSet and container out of that resource's status,
-# and the selector plus rank label out of its spec.
+# Nothing is repeated from the checkpoint: spec.checkpointRef reads the per-rank
+# archive path, node, StatefulSet and container out of that resource's status, and
+# the selector plus rank label out of its spec.
 #
-# WHAT THE CONTROLLER DOES, IN ORDER
-#   Preparing         Stages the restore into each rank's pod template. Under
-#                     updateStrategy: OnDelete a template edit is inert until the
-#                     pod is created, which is why the annotation can be written
-#                     before the scale-up rather than racing it.
-#   ScalingUp         replicas=1 per rank. A rank whose pod never went away (the
-#                     checkpoint ran with scaleDown: false) skips both steps: its
-#                     process is alive, only parked, so it just needs the resume.
-#   WaitingForReady   Barrier over ALL ranks: pod Running, Ready condition true,
-#                     and its control API answering. Resuming while one rank is
-#                     still missing blocks every survivor inside
-#                     init_process_group until the NCCL timeout kills the job.
-#   Cleanup           Removes the restore annotation and the node pin the
-#                     controller added. Not optional: leave the annotation and the
-#                     next recreation of that rank (drain, eviction) restores the
-#                     OLD memory image and the rank silently rewinds. Placement
-#                     you asked for via spec.placements is never touched.
-#   Verifying         Is the world about to resume still ONE world? Two ways it
-#                     might not be, neither of which announces itself, because DDP
-#                     only requires matching gradient shapes and will happily
-#                     all-reduce across ranks at different training steps:
-#                       * A survivor was replaced. Its state lived in VRAM, and a
-#                         survivor never writes a .pt, so a new pod for that rank
-#                         starts from step 0 while the restored ranks come back at
-#                         step N. Checked by pod UID, because an in-memory step is
-#                         not readable from outside the process -- same pod means
-#                         same state.
-#                       * The restored ranks disagree about their step, or (Reload
-#                         only) a rank's .pt was rewritten since the checkpoint,
-#                         meaning something trained that rank on its own.
-#                     On failure nothing is resumed and nothing is scaled down.
-#                     spec.consistencyPolicy: Warn resumes anyway and records what
-#                     it found.
-#   Resuming          ONE resume call, preferably through a survivor, clearing
-#                     every lock and pause-lock on the shared PVC at once.
+# ============================================================================
+# THE TWO DECISIONS
+# ============================================================================
+# TrainingCheckpoint chose WHICH RANKS leave (spec.ranks there, [1,2] in
+# trainingcheckpoint.yaml). This resource chooses which of them come back
+# (spec.ranks here) and WHERE each one comes back (spec.placements):
 #
-# ON FAILURE the workload is deliberately left paused and nothing is scaled back
-# down: the survivors still hold model+optimizer state in VRAM and the archives
-# still exist, so the situation stays fixable. Fix the cause, then re-apply.
+#   nodeSelector                what the pod asks the scheduler for
+#   resourceClaimTemplateName   the ResourceClaimTemplate behind its GPU
+#   statefulSetName             a different StatefulSet entirely
 #
-# AFTER Completed -- DELETE THE PER-RANK .pt
-#   kubectl exec -n fluidcr-demo fluidcr-ddp-rank0-0 -- \
-#     bash -c 'rm -f /checkpoint/rank*/latest.pt /checkpoint/rank*/latest.pt.meta.json'
+# A rank with no placement goes back into the StatefulSet that checkpointed it,
+# unchanged. Keys you write are yours: Cleanup only removes the pin the controller
+# added by itself.
 #
-#   The state is back in the running processes at this point, so those files are
-#   spent. Leaving them behind is what makes a later COLD start inconsistent: a
-#   survivor never writes a .pt, so if the whole job is recreated, the ranks that
-#   still have one resume at step N while the rest begin at 0 -- and DDP keeps
-#   all-reducing across them without a word, because the gradient shapes match.
-#   Deleting them means a cold start begins from zero on every rank instead.
+# THE ONE THING A PLACEMENT CANNOT DO: CHANGE THE NODE
+#   The checkpoint IS the CRIU archive -- the Worker saves into an anonymous memfd
+#   the Launcher holds open, and the dump captures that memory with the process, so
+#   nothing is written to the volume for a restore to read. An archive is a file on
+#   one node's disk, so the pod has to be scheduled onto that node.
 #
-#   The trade-off is real: until the next checkpoint there is nothing on disk to
-#   recover from, so a crash costs the whole run. Keep the files if that matters
-#   more, but then recreate the job from all of them or none.
+#   Every key of your nodeSelector is therefore checked against the LABELS of the
+#   node holding that rank's archive, and a selector that node cannot satisfy is
+#   refused before anything is scaled. On this cluster gpu-1 is
+#   nvidia.com/gpu.product=Tesla-V100-PCIE-32GB and gpu-3 is
+#   NVIDIA-GeForce-RTX-5090, so for ranks archived on gpu-1:
 #
-# PREREQUISITES
-#   * A TrainingCheckpoint in phase Completed (see trainingcheckpoint.yaml).
-#   * The manager running with the TrainingRestore controller. Unlike the
-#     checkpoint side this needs no kubelet access at all -- the container runtime
-#     performs the CRIU restore when it sees the annotation.
+#     {kubernetes.io/hostname: gpu-1}                     -> valid, and is what
+#                                                            the spec below says
+#     {nvidia.com/gpu.product: Tesla-V100-PCIE-32GB}      -> valid, same node
+#     {kubernetes.io/hostname: gpu-3}                     -> REFUSED, the archive
+#                                                            is only on gpu-1
+#     {nvidia.com/gpu.product: NVIDIA-GeForce-RTX-5090}   -> REFUSED, gpu-1 has
+#                                                            no such GPU
 #
+#   Refusing is the point: applied, either would leave the pod Pending until
+#   readyTimeoutSeconds expired and the failure would blame the timeout instead of
+#   the selector. Moving a rank to another machine would need the archive to be
+#   readable there, and nothing stages it across nodes today.
+#
+#   resourceClaimTemplateName is the one field nothing can check in advance. A
+#   restored process resumes a CUDA context dumped against the device it had, so an
+#   equivalent allocation generally works while different hardware makes the
+#   restore FAIL rather than move the rank. Naming the template the pod already
+#   uses -- as below -- changes nothing and is simply how you write down where the
+#   rank is going. A real change is reported in status.ranks[].warning.
+#
+# ============================================================================
+# CHECK THESE BEFORE YOU RUN
+# ============================================================================
+#   1. THE INSTALLED CRD IS UP TO DATE. The cluster keeps the schema, and an older
+#      one rejects this file outright:
+#
+#        The TrainingRestore "ddp-restore-rank12" is invalid: spec: Invalid value:
+#        placements requires mode: Reload, because a CRIU archive only exists on
+#        the node that produced it
+#
+#      That message is the OLD schema talking: spec.mode is gone, and placements no
+#      longer needs it. An older schema without placements at all is worse -- it
+#      PRUNES the field and the restore looks like it ignored you. Either way:
+#
+#        cd operator && make install       # then restart the manager
+#        kubectl apply --dry-run=server -f examples/statefulset/trainingrestore.yaml
+#
+#      The dry-run must report "configured"/"created" with no complaint. It writes
+#      nothing, so it is the cheapest way to prove the schema took.
+#
+#   2. The checkpoint is Completed and recorded an archive per rank:
+#        kubectl get trainingcheckpoint ddp-migrate-rank12 -n fluidcr-demo -o jsonpath=\
+#        '{range .status.ranks[*]}{.rank}{"\t"}{.nodeName}{"\t"}{.globalStep}{"\t"}{.archivePath}{"\n"}{end}'
+#      Every rank must show a node, a step and a path. Steps must AGREE -- the
+#      Verifying phase refuses to resume a round whose ranks disagree.
+#
+#   3. THE SURVIVOR STILL HOLDS ITS STATE. This is the check that is easy to skip
+#      and expensive to skip. A survivor keeps model and optimizer state in VRAM
+#      and writes nothing to disk, so if its process died the state is gone -- and
+#      a restarted container leaves the POD intact, which is all the controller can
+#      see. Its own consistency check compares pod UIDs and will pass anyway.
+#        kubectl get pod fluidcr-ddp-rank0-0 -n fluidcr-demo \
+#          -o jsonpath='{.status.containerStatuses[0].restartCount}{"\n"}'
+#        kubectl exec -n fluidcr-demo fluidcr-ddp-rank0-0 -- fluidcr-ctrl status
+#      restartCount must be what it was when the checkpoint completed, and status
+#      must show own_pause_lock: true with own_global_step NOT null. A null step on
+#      a survivor means a fresh process is parked there: the ranks would come back
+#      at step N and rendezvous with a rank starting from zero, and DDP would
+#      all-reduce across them without a word. Nothing on disk can fix that -- clear
+#      the locks with `fluidcr-ctrl resume --all` and start the run again.
+#
+# ============================================================================
 # RUN
+# ============================================================================
 #   kubectl apply -f examples/statefulset/trainingrestore.yaml
 #   kubectl get trainingrestore -n fluidcr-demo -w
-#   kubectl describe trainingrestore ddp-restore-rank12 -n fluidcr-demo
+#
+#   Per-rank detail, including where each landed and anything the controller wants
+#   to say about it:
+#     kubectl get trainingrestore ddp-restore-rank12 -n fluidcr-demo -o jsonpath=\
+#     '{range .status.ranks[*]}{.rank}{"\t"}{.phase}{"\t"}{.statefulSetName}{"\t"}{.nodeName}{"\t"}{.warning}{"\n"}{end}'
 #
 #   Then confirm the world actually came back:
 #     kubectl exec -n fluidcr-demo fluidcr-ddp-rank0-0 -- fluidcr-ctrl status
 #   locks and pause_locks must both be empty and manifest null again, and the
-#   trainer logs should print rising step numbers on every rank.
+#   trainer logs must show rising step numbers on EVERY rank, survivors included --
+#   that is the only evidence the process group rebuilt.
 #
-# CROSS-NODE MIGRATION -- USE mode: Reload
-#   A CRIU archive lives on exactly one node (/var/lib/kubelet/checkpoints), so
-#   mode: CRIU always pins the rank back to that node and spec.placements is
-#   rejected. To move a rank onto different hardware, restore from the
-#   application checkpoint instead: a fresh container loads
-#   /checkpoint/rankN/latest.pt on its first optimizer creation.
+# WHAT THE CONTROLLER DOES, IN ORDER
+#   Preparing         Applies your placement, then stages
+#                     checkpoint-restore.crio.io/trainer=<archive> and the archive
+#                     node pin into each rank's pod template. Under
+#                     updateStrategy: OnDelete a template edit is inert until the
+#                     pod is created, so this cannot race the scale-up.
+#   ScalingUp         replicas=1 per rank. A rank whose pod never went away (the
+#                     checkpoint ran with scaleDown: false) skips both steps and
+#                     only needs the resume.
+#   WaitingForReady   Barrier over every rank this restore brings back: Running,
+#                     Ready, and its control API answering. Resuming with one
+#                     still missing blocks every survivor inside
+#                     init_process_group until the NCCL timeout kills the job.
+#   Cleanup           Removes the annotation and the pin it added, and puts back
+#                     any pin whose value it had to replace. Not optional: leave
+#                     the annotation and the next recreation of that rank (drain,
+#                     eviction) restores the OLD memory image and the rank
+#                     silently rewinds.
+#   Verifying         Survivors still the same pods, and the restored ranks agree
+#                     on their step. On failure nothing is resumed and nothing is
+#                     scaled down. consistencyPolicy: Warn resumes anyway and
+#                     records what it found in status.consistencyResult.
+#   Resuming          ONE resume call, preferably through a survivor, clearing
+#                     every lock and pause-lock on the shared PVC at once.
 #
-#     spec:
-#       checkpointRef: {name: ddp-migrate-rank12}
-#       mode: Reload
-#       placements:
-#         - rank: 1
-#           nodeSelector:
-#             nvidia.com/gpu.product: NVIDIA-GeForce-RTX-5090
-#           resourceClaimTemplateName: fluidcr-ddp-gpu-5090
+# ON FAILURE the world is left paused and nothing is scaled back down: the
+# survivors still hold their state and the archives still exist, so it stays
+# fixable. Fix the cause and re-apply. Deleting the resource mid-flight strips the
+# staged annotation and gives back any pin it replaced, but does NOT resume.
 #
-#   resourceClaimTemplateName is not decoration. The rank's original claim
-#   template constrains the device -- fluidcr-ddp-gpu-template selects on
-#   productName.contains("V100") -- so a node pin alone leaves the pod Pending
-#   forever on a machine that has no V100. Create the second template first:
-#
-#     apiVersion: resource.k8s.io/v1
-#     kind: ResourceClaimTemplate
-#     metadata: {name: fluidcr-ddp-gpu-5090, namespace: fluidcr-demo}
-#     spec:
-#       spec:
-#         devices:
-#           requests:
-#             - name: gpu
-#               exactly:
-#                 allocationMode: ExactCount
-#                 count: 1
-#                 deviceClassName: gpu.nvidia.com
-#                 selectors:
-#                   - cel:
-#                       expression: >
-#                         device.attributes["gpu.nvidia.com"].productName.contains("5090")
-#
-#   Reload trades CRIU's instant process resurrection for a fresh warm-up
-#   (imports, CUDA context, first optimizer step), and it is the only mode that
-#   can change GPU model. Unlike mode: CRIU, placements survive the restore --
-#   they are your decision, so the rank stays on that hardware if it is ever
-#   rescheduled.
+# SAFER VARIANTS
+#   Bring the ranks back but leave the world paused, to look before resuming
+#   (finish with `fluidcr-ctrl resume --all`):
+#     spec: {checkpointRef: {name: ddp-migrate-rank12}, resume: false}
+#   One rank only. The readiness barrier covers just the ranks named here, so a
+#   partial restore plus a resume releases the locks while the rest of the world is
+#   still absent -- pair it with resume: false:
+#     spec: {checkpointRef: {name: ddp-migrate-rank12}, ranks: [1], resume: false}
+#   A rank the checkpoint never took fails before touching anything, which makes it
+#   a safe way to prove the controller is running:
+#     spec: {checkpointRef: {name: ddp-migrate-rank12}, ranks: [99]}
+---
 apiVersion: fluidcr.dcnlab.com/v1alpha1
 kind: TrainingRestore
 metadata:
@@ -133,21 +167,46 @@ metadata:
   namespace: fluidcr-demo
 spec:
   # The checkpoint being undone. Same namespace, and it must have reached
-  # Completed.
+  # Completed: a Failed one has nothing consistent to restore, and any earlier
+  # phase means the archives are not finished.
   checkpointRef:
     name: ddp-migrate-rank12
 
-  # CRIU resumes the exact process image from the archive and is therefore pinned
-  # back to the node that produced it. Use Reload to land somewhere else.
-  mode: CRIU
+  # Both ranks the checkpoint freed. Unset would mean the same thing here; spelling
+  # it out keeps the resource honest if the checkpoint is ever widened.
+  ranks: [0]
 
-  # Every option below carries the value shown as a CRD default, so
-  # `kubectl get trainingrestore <name> -o yaml` shows what is actually in effect.
+  # WHERE EACH RANK COMES BACK.
   #
-  # ranks: [1]                     # unset restores every rank of the checkpoint
-  # resume: true                   # false brings the pods back but leaves the world paused
+  # Both archives are on gpu-1, so both ranks are stated as going there with the
+  # V100 claim their StatefulSets already use -- valid, explicit, and exactly what
+  # the controller would have done on its own. Change either value and the
+  # controller checks it against gpu-1's labels before touching a workload; see the
+  # refusal table above.
+  placements:
+    - rank: 0
+      nodeSelector:
+        kubernetes.io/hostname: gpu-1
+      resourceClaimTemplateName: fluidcr-ddp-gpu-v100
+    # - rank: 2
+    #   nodeSelector:
+    #     kubernetes.io/hostname: gpu-1
+    #   resourceClaimTemplateName: fluidcr-ddp-gpu-v100
+
+    # Sending a rank into a different resource instead. The StatefulSet must
+    # already exist, declare a container named trainer, carry the rank labels the
+    # checkpoint's selector matches, and mount the volume set that was
+    # checkpointed -- the controller patches and scales workloads, it never
+    # creates them:
+    # - rank: 2
+    #   statefulSetName: fluidcr-ddp-rank2-spare
+
+  # Everything below is optional and carries the value shown as a CRD default, so
+  # `kubectl get trainingrestore <name> -o yaml` always shows what is in effect.
+  #
+  # resume: true                   # false brings the pods back and stops there
   # consistencyPolicy: Enforce     # Warn resumes a diverged world and records it;
-  #                                # Skip does not check. See the Verifying phase.
+  #                                # Skip does not look
   # ctrlPort: 8298                 # 0/unset takes the checkpoint's, then the pod env
   # readyTimeoutSeconds: 900       # covers image pull plus the CRIU restore itself
   # resumeTimeoutSeconds: 300

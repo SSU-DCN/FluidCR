@@ -368,10 +368,10 @@ spec:
     spec:
       runtimeClassName: nvidia-cdi
       nodeSelector:
-        kubernetes.io/hostname: gpu-3
+        kubernetes.io/hostname: gpu-1
       resourceClaims:
         - name: gpu
-          resourceClaimTemplateName: fluidcr-ddp-gpu-5090
+          resourceClaimTemplateName: fluidcr-ddp-gpu-v100
 
       containers:
         - name: trainer

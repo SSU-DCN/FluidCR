@@ -1,0 +1,33 @@
+apiVersion: fluidcr.dcnlab.com/v1alpha1
+kind: FluidCRCheckpoint
+metadata:
+  name: train-pip-free-gpu
+  namespace: fluidcr-demo
+spec:
+  # The workload to checkpoint and then remove. Identical in shape to
+  # FluidCRMigration's: kind Pod targets that pod, while Deployment, StatefulSet
+  # and Job fan out to every Running, FluidCR-injected pod they own.
+  #
+  # namespace is optional and defaults to this resource's own namespace; it is
+  # spelled out here because a resource that deletes pods should say which pods.
+  workloadRef:
+    apiVersion: v1
+    kind: Pod
+    name: fluidcr-train-pip
+    namespace: fluidcr-demo
+
+  # Everything below is optional and carries the value shown as a CRD default, so
+  # `kubectl get fluidcrcheckpoint <name> -o yaml` always shows what is in effect.
+  #
+  # container: trainer                 # auto-resolved while the pod has one
+  #                                    # container, or read from the
+  #                                    # fluidcr.dcnlab.com/container annotation
+  # ctrlPort: 8298                     # 0/unset reads FLUIDCR_CTRL_PORT from the pod
+  # appCheckpointTimeoutSeconds: 300   # bounds the in-pod /checkpoint call; raise
+  #                                    # it for large models on slow NFS
+  # kubeletTimeoutSeconds: 600         # bounds the kubelet CRIU dump
+  # teardownTimeoutSeconds: 300        # bounds the wait for the pod object to
+  #                                    # disappear. Expiring means the archive is
+  #                                    # fine but the GPU is still held -- usually
+  #                                    # a pod wedged in Terminating, which needs a
+  #                                    # look at the node rather than a longer wait

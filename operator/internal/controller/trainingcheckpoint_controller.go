@@ -25,13 +25,11 @@ import (
 	"sync"
 	"time"
 
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -455,12 +453,12 @@ func (r *TrainingCheckpointReconciler) stepScaleDown(ctx context.Context, tc *fl
 	var waiting []string
 	for _, t := range pending {
 		rs := rankStatus(tc, t.rank)
-		if err := r.scaleStatefulSetToZero(ctx, tc.Namespace, t.stsName); err != nil {
+		if err := scaleStatefulSetToZero(ctx, r.Client, tc.Namespace, t.stsName); err != nil {
 			rs.Message = fmt.Sprintf("scale down: %v", err)
 			waiting = append(waiting, fmt.Sprintf("rank %d: %v", t.rank, err))
 			continue
 		}
-		gone, err := r.podGone(ctx, tc.Namespace, t.podName)
+		gone, err := podGone(ctx, r.Client, tc.Namespace, t.podName)
 		if err != nil {
 			rs.Message = fmt.Sprintf("checking pod: %v", err)
 			waiting = append(waiting, fmt.Sprintf("rank %d: %v", t.rank, err))
@@ -834,41 +832,6 @@ func (r *TrainingCheckpointReconciler) rollbackResume(ctx context.Context, tc *f
 }
 
 // ---- workload mutation ----
-
-// scaleStatefulSetToZero is idempotent: an already-zeroed StatefulSet is left
-// untouched so requeues do not generate pointless writes.
-func (r *TrainingCheckpointReconciler) scaleStatefulSetToZero(ctx context.Context, namespace, name string) error {
-	if name == "" {
-		return fmt.Errorf("no StatefulSet recorded")
-	}
-	var sts appsv1.StatefulSet
-	if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &sts); err != nil {
-		return err
-	}
-	if sts.Spec.Replicas != nil && *sts.Spec.Replicas == 0 {
-		return nil
-	}
-	patch := client.MergeFrom(sts.DeepCopy())
-	zero := int32(0)
-	sts.Spec.Replicas = &zero
-	return r.Patch(ctx, &sts, patch)
-}
-
-// podGone reports whether the pod object has actually disappeared.
-func (r *TrainingCheckpointReconciler) podGone(ctx context.Context, namespace, name string) (bool, error) {
-	if name == "" {
-		return true, nil
-	}
-	var pod corev1.Pod
-	err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, &pod)
-	if apierrors.IsNotFound(err) {
-		return true, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	return false, nil
-}
 
 // ---- status transitions ----
 

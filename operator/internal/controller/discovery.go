@@ -21,10 +21,14 @@ import (
 	"fmt"
 	"strconv"
 
+	appsv1 "k8s.io/api/apps/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	fluidcrv1alpha1 "github.com/lehuannhatrang/fluidcr/operator/api/v1alpha1"
 	"github.com/lehuannhatrang/fluidcr/operator/internal/ctrlapi"
 )
 
@@ -41,6 +45,14 @@ const (
 	// EnvCheckpointPath is the per-rank checkpoint file, whose parent directory
 	// name is how a rank's saved state is addressed on the shared PVC.
 	EnvCheckpointPath = "FLUIDCR_CHECKPOINT_PATH"
+)
+
+// Workload kinds a WorkloadReference may name, matching the CRD's own enum.
+const (
+	kindPod         = "Pod"
+	kindDeployment  = "Deployment"
+	kindStatefulSet = "StatefulSet"
+	kindJob         = "Job"
 )
 
 // isInjected reports whether the pod was wired by the FluidCR webhook.
@@ -152,4 +164,114 @@ func resolveCtrlPort(pod *corev1.Pod, containerName string, override int32) int 
 		}
 	}
 	return ctrlapi.DefaultCtrlPort
+}
+
+// ---- workloadRef resolution ----
+//
+// Shared by every controller whose spec carries a WorkloadReference, so the four
+// supported kinds mean the same thing everywhere. A resource that resolved
+// "StatefulSet" differently from its neighbour would be a silent difference in
+// which pods get checkpointed, which is not a difference anyone would look for.
+
+// resolveWorkloadPods lists the pods owned by the referenced workload that
+// satisfy eligible. A Pod reference resolves to that single pod directly; every
+// other kind fans out through the workload's own pod selector.
+//
+// eligible is the caller's own answer to "which pods can I act on", because the
+// two callers do not agree: see isRunningPod and isInjectedPod.
+//
+// defaultNamespace applies when the reference names none, so a resource that
+// omits it targets its own namespace.
+func resolveWorkloadPods(ctx context.Context, c client.Client, ref fluidcrv1alpha1.WorkloadReference, defaultNamespace string, eligible func(*corev1.Pod) bool) ([]corev1.Pod, error) {
+	ns := refNamespace(ref, defaultNamespace)
+
+	if ref.Kind == kindPod {
+		var pod corev1.Pod
+		if err := c.Get(ctx, types.NamespacedName{Namespace: ns, Name: ref.Name}, &pod); err != nil {
+			return nil, err
+		}
+		if !eligible(&pod) {
+			return nil, nil
+		}
+		return []corev1.Pod{pod}, nil
+	}
+
+	selector, err := workloadPodSelector(ctx, c, ref, ns)
+	if err != nil {
+		return nil, err
+	}
+	sel, err := metav1.LabelSelectorAsSelector(selector)
+	if err != nil {
+		return nil, fmt.Errorf("invalid workload selector: %w", err)
+	}
+
+	var podList corev1.PodList
+	if err := c.List(ctx, &podList,
+		client.InNamespace(ns),
+		client.MatchingLabelsSelector{Selector: sel},
+	); err != nil {
+		return nil, err
+	}
+
+	var pods []corev1.Pod
+	for i := range podList.Items {
+		p := podList.Items[i]
+		if !eligible(&p) {
+			continue
+		}
+		pods = append(pods, p)
+	}
+	return pods, nil
+}
+
+// refNamespace returns the namespace the referenced workload lives in,
+// defaulting to the referring resource's own namespace.
+func refNamespace(ref fluidcrv1alpha1.WorkloadReference, defaultNamespace string) string {
+	if ref.Namespace != "" {
+		return ref.Namespace
+	}
+	return defaultNamespace
+}
+
+// isRunningPod reports whether a pod is up and not on its way out. This is all
+// FluidCRCheckpoint asks of a target: what a checkpoint needs is the launcher's
+// control API, and the launcher can equally be installed by the pod itself --
+// from a wheel on the shared volume, say -- with no webhook in the picture. A
+// pod that has no control API fails the application-checkpoint call with a
+// connection error, which says more than never being a target silently does.
+func isRunningPod(p *corev1.Pod) bool {
+	return p.DeletionTimestamp == nil && p.Status.Phase == corev1.PodRunning
+}
+
+// isInjectedPod additionally requires the webhook's marker, which is what
+// FluidCRMigration targets on.
+func isInjectedPod(p *corev1.Pod) bool {
+	return isRunningPod(p) && isInjected(p)
+}
+
+// workloadPodSelector resolves the pod selector of the referenced workload.
+func workloadPodSelector(ctx context.Context, c client.Client, ref fluidcrv1alpha1.WorkloadReference, ns string) (*metav1.LabelSelector, error) {
+	key := types.NamespacedName{Namespace: ns, Name: ref.Name}
+	switch ref.Kind {
+	case kindDeployment:
+		var d appsv1.Deployment
+		if err := c.Get(ctx, key, &d); err != nil {
+			return nil, err
+		}
+		return d.Spec.Selector, nil
+	case kindStatefulSet:
+		var s appsv1.StatefulSet
+		if err := c.Get(ctx, key, &s); err != nil {
+			return nil, err
+		}
+		return s.Spec.Selector, nil
+	case kindJob:
+		var j batchv1.Job
+		if err := c.Get(ctx, key, &j); err != nil {
+			return nil, err
+		}
+		return j.Spec.Selector, nil
+	default:
+		return nil, fmt.Errorf("unsupported workload kind %q", ref.Kind)
+	}
 }

@@ -42,6 +42,9 @@ type fakeCtrl struct {
 	checkpointCalls []string
 	resumeCalls     []string
 	checkpointErr   map[string]error
+	// resumeErr fails every resume, standing in for a pod that came back but
+	// cannot be talked to.
+	resumeErr error
 }
 
 func (f *fakeCtrl) Checkpoint(_ context.Context, podIP string, _ int, _ time.Duration) (map[string]string, error) {
@@ -58,6 +61,9 @@ func (f *fakeCtrl) Resume(_ context.Context, podIP string, _ int, _ time.Duratio
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.resumeCalls = append(f.resumeCalls, podIP)
+	if f.resumeErr != nil {
+		return nil, f.resumeErr
+	}
 	return map[string]string{"lock": "lock-removed"}, nil
 }
 
@@ -298,6 +304,41 @@ func TestReconcile_WaitsWhenNoPods(t *testing.T) {
 	}
 	if got.Status.Phase != fluidcrv1alpha1.PhasePending {
 		t.Errorf("phase = %q, want Pending (waiting for pods)", got.Status.Phase)
+	}
+}
+
+// TestReconcile_NonInjectedPodWaits pins down where FluidCRMigration differs
+// from FluidCRCheckpoint: a migration rebuilds the pod on the far side, so it
+// only moves pods the webhook wired. FluidCRCheckpoint deliberately does not
+// require the marker.
+func TestReconcile_NonInjectedPodWaits(t *testing.T) {
+	pod := newTestPod("p0", "10.0.0.1", "192.168.0.1")
+	delete(pod.Annotations, AnnotationInjected)
+	m := newTestMigration()
+	m.Spec.WorkloadRef = fluidcrv1alpha1.WorkloadReference{APIVersion: "v1", Kind: "Pod", Name: "p0"}
+
+	s := newTestScheme(t)
+	c := fake.NewClientBuilder().WithScheme(s).
+		WithObjects(pod, m).
+		WithStatusSubresource(&fluidcrv1alpha1.FluidCRMigration{}).
+		Build()
+	r := &FluidCRMigrationReconciler{Client: c, Scheme: s, CtrlClient: &fakeCtrl{}, KubeletClient: &fakeKubelet{}}
+
+	ctx := context.Background()
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "mig"}}
+	// First reconcile adds the finalizer; second runs the workflow.
+	for range 2 {
+		if _, err := r.Reconcile(ctx, req); err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+	}
+
+	var got fluidcrv1alpha1.FluidCRMigration
+	if err := c.Get(ctx, req.NamespacedName, &got); err != nil {
+		t.Fatalf("get migration: %v", err)
+	}
+	if got.Status.Phase != fluidcrv1alpha1.PhasePending {
+		t.Errorf("phase = %q, want Pending for a pod the webhook never wired", got.Status.Phase)
 	}
 }
 

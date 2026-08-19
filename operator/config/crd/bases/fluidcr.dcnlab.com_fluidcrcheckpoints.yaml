@@ -1,0 +1,318 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.20.1
+  name: fluidcrcheckpoints.fluidcr.dcnlab.com
+spec:
+  group: fluidcr.dcnlab.com
+  names:
+    kind: FluidCRCheckpoint
+    listKind: FluidCRCheckpointList
+    plural: fluidcrcheckpoints
+    singular: fluidcrcheckpoint
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .spec.workloadRef.name
+      name: Workload
+      type: string
+    - jsonPath: .status.message
+      name: Message
+      priority: 1
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          FluidCRCheckpoint is the Schema for the fluidcrcheckpoints API. It takes an
+          application-level checkpoint of a workload, dumps its container with CRIU, and
+          then removes the pod so the devices it held -- GPUs above all -- are free for
+          something else to claim.
+
+          It is the counterpart of FluidCRMigration, which exists to leave the workload
+          running in place. There is deliberately no resume knob here: a resource that
+          both freed a GPU and offered to put the workload back would have to answer
+          "back onto what?", and the answer is a restore, not a field.
+
+          Nothing is deleted unless every archive was produced. A failure leaves the
+          pods alive and parked at their locks, holding their state in VRAM, because
+          that state is recoverable and killing a pod whose dump failed converts a bad
+          archive into lost work. Such a workload stays PAUSED until someone runs
+          `fluidcr-ctrl resume --all`.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: spec defines the desired state of FluidCRCheckpoint
+            properties:
+              appCheckpointTimeoutSeconds:
+                default: 300
+                description: AppCheckpointTimeoutSeconds bounds each in-pod /checkpoint
+                  call.
+                format: int32
+                minimum: 1
+                type: integer
+              container:
+                description: |-
+                  Container overrides which container is checkpointed via the kubelet CRIU
+                  API. When empty, the controller resolves it from the
+                  "fluidcr.dcnlab.com/container" annotation, or the pod's sole container.
+                type: string
+              ctrlPort:
+                description: |-
+                  CtrlPort overrides the in-pod FluidCR control-API port. When zero, the
+                  controller reads the target container's FLUIDCR_CTRL_PORT environment
+                  variable, falling back to 8298.
+                format: int32
+                maximum: 65535
+                minimum: 0
+                type: integer
+              kubeletTimeoutSeconds:
+                default: 600
+                description: KubeletTimeoutSeconds bounds each kubelet CRIU checkpoint
+                  call.
+                format: int32
+                minimum: 1
+                type: integer
+              teardownTimeoutSeconds:
+                default: 300
+                description: |-
+                  TeardownTimeoutSeconds bounds how long the controller waits for the target
+                  pods to disappear after it has halted their owner and deleted them.
+
+                  Expiring means the archives are fine but the devices are still held, which
+                  is usually a pod wedged in Terminating rather than a slow one -- a case for
+                  looking at the node, not for a longer timeout.
+                format: int32
+                minimum: 1
+                type: integer
+              workloadRef:
+                description: |-
+                  WorkloadRef references the workload to checkpoint and then remove. The
+                  controller resolves the workload's pod selector and fans out to every
+                  Running pod it owns; a Pod reference targets that single pod directly.
+                properties:
+                  apiVersion:
+                    description: APIVersion of the workload, e.g. "apps/v1", "batch/v1"
+                      or "v1" (Pod).
+                    minLength: 1
+                    type: string
+                  kind:
+                    description: |-
+                      Kind of the workload. A Pod reference targets that single pod directly;
+                      the other kinds fan out to every pod the workload owns.
+                    enum:
+                    - Deployment
+                    - StatefulSet
+                    - Job
+                    - Pod
+                    type: string
+                  name:
+                    description: Name of the workload.
+                    minLength: 1
+                    type: string
+                  namespace:
+                    description: |-
+                      Namespace of the workload. Defaults to the FluidCRMigration's own
+                      namespace when empty.
+                    type: string
+                required:
+                - apiVersion
+                - kind
+                - name
+                type: object
+            required:
+            - workloadRef
+            type: object
+          status:
+            description: status defines the observed state of FluidCRCheckpoint
+            properties:
+              completionTime:
+                description: CompletionTime is when the workflow reached a terminal
+                  phase.
+                format: date-time
+                type: string
+              conditions:
+                description: |-
+                  Conditions represent the latest available observations of the
+                  FluidCRCheckpoint's current state.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              message:
+                description: Message provides human-readable detail about the current
+                  state.
+                type: string
+              observedGeneration:
+                description: ObservedGeneration is the spec generation last reconciled.
+                format: int64
+                type: integer
+              phase:
+                description: Phase is the overall phase of the workflow.
+                type: string
+              pods:
+                description: |-
+                  Pods tracks the per-pod progress of the workflow. Once the teardown begins
+                  this list, not the cluster, is the round's record of which pods it targeted:
+                  by then the pods are being deleted on purpose, so looking them up again
+                  would report an empty workload.
+                items:
+                  description: |-
+                    PodCheckpointStatus tracks one target pod. Together the fields are what a
+                    restore needs: which node holds the archive, which container annotation to
+                    set, and which archive to point it at.
+                  properties:
+                    appCheckpointResult:
+                      description: AppCheckpointResult summarizes the in-pod /checkpoint
+                        response.
+                      type: string
+                    checkpointFiles:
+                      description: CheckpointFiles lists the CRIU archives produced
+                        for this pod.
+                      items:
+                        description: CheckpointFile records a CRIU checkpoint archive
+                          produced for a container.
+                        properties:
+                          checkpointTime:
+                            description: CheckpointTime is when the checkpoint archive
+                              was created.
+                            format: date-time
+                            type: string
+                          containerName:
+                            description: ContainerName is the container that was checkpointed.
+                            type: string
+                          filePath:
+                            description: |-
+                              FilePath is the absolute path of the checkpoint archive on the host
+                              node, e.g. /var/lib/kubelet/checkpoints/checkpoint-<ns>_<pod>-<container>-<ts>.tar.
+                            type: string
+                        required:
+                        - containerName
+                        - filePath
+                        type: object
+                      type: array
+                    containerName:
+                      description: |-
+                        ContainerName is the checkpointed container, which is also the suffix of
+                        the checkpoint-restore.crio.io/<container> annotation a restore sets.
+                      type: string
+                    message:
+                      description: Message provides per-pod detail, including the
+                        error on failure.
+                      type: string
+                    nodeName:
+                      description: |-
+                        NodeName is the node that ran the pod, and therefore the only node holding
+                        the CRIU archive.
+                      type: string
+                    phase:
+                      description: Phase is the per-pod phase.
+                      type: string
+                    podIP:
+                      description: PodIP is the pod IP used for the in-pod control-API
+                        calls.
+                      type: string
+                    podName:
+                      description: PodName is the target pod's name.
+                      type: string
+                  required:
+                  - podName
+                  type: object
+                type: array
+              startTime:
+                description: StartTime is when the workflow started.
+                format: date-time
+                type: string
+              teardownStartedTime:
+                description: |-
+                  TeardownStartedTime is when the controller began removing the pods. It
+                  bounds the wait for them to disappear, and it survives a controller
+                  restart so a resumed round does not restart the clock.
+                format: date-time
+                type: string
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

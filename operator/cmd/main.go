@@ -195,6 +195,23 @@ func main() {
 		setupLog.Error(err, "Failed to create controller", "controller", "fluidcrmigration")
 		os.Exit(1)
 	}
+	if err := (&controller.FluidCRCheckpointReconciler{
+		Client:        mgr.GetClient(),
+		Scheme:        mgr.GetScheme(),
+		CtrlClient:    ctrlapi.NewClient(),
+		KubeletClient: kubeletClient,
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "fluidcrcheckpoint")
+		os.Exit(1)
+	}
+	if err := (&controller.FluidCRRestoreReconciler{
+		Client:     mgr.GetClient(),
+		Scheme:     mgr.GetScheme(),
+		CtrlClient: ctrlapi.NewClient(),
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "fluidcrrestore")
+		os.Exit(1)
+	}
 	if err := (&controller.TrainingCheckpointReconciler{
 		Client:        mgr.GetClient(),
 		Scheme:        mgr.GetScheme(),

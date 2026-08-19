@@ -8,7 +8,6 @@ rules:
   - ""
   resources:
   - nodes
-  - pods
   verbs:
   - get
   - list
@@ -20,16 +19,19 @@ rules:
   verbs:
   - create
 - apiGroups:
-  - apps
+  - ""
   resources:
-  - deployments
+  - pods
   verbs:
+  - create
+  - delete
   - get
   - list
   - watch
 - apiGroups:
   - apps
   resources:
+  - deployments
   - statefulsets
   verbs:
   - get
@@ -44,11 +46,15 @@ rules:
   verbs:
   - get
   - list
+  - patch
+  - update
   - watch
 - apiGroups:
   - fluidcr.dcnlab.com
   resources:
+  - fluidcrcheckpoints
   - fluidcrmigrations
+  - fluidcrrestores
   - trainingcheckpoints
   - trainingmigrations
   - trainingrestores
@@ -63,20 +69,22 @@ rules:
 - apiGroups:
   - fluidcr.dcnlab.com
   resources:
-  - fluidcrmigrations/finalizers
-  - trainingcheckpoints/finalizers
-  - trainingmigrations/finalizers
-  - trainingrestores/finalizers
-  verbs:
-  - update
-- apiGroups:
-  - fluidcr.dcnlab.com
-  resources:
+  - fluidcrcheckpoints/status
   - fluidcrmigrations/status
+  - fluidcrrestores/status
   - trainingcheckpoints/status
   - trainingmigrations/status
   - trainingrestores/status
   verbs:
   - get
   - patch
+  - update
+- apiGroups:
+  - fluidcr.dcnlab.com
+  resources:
+  - fluidcrmigrations/finalizers
+  - trainingcheckpoints/finalizers
+  - trainingmigrations/finalizers
+  - trainingrestores/finalizers
+  verbs:
   - update

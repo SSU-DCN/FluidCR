@@ -1,0 +1,28 @@
+apiVersion: fluidcr.dcnlab.com/v1alpha1
+kind: FluidCRRestore
+metadata:
+  labels:
+    app.kubernetes.io/name: operator
+    app.kubernetes.io/managed-by: kustomize
+  name: fluidcrrestore-sample
+spec:
+  archive:
+    path: /var/lib/kubelet/checkpoints/checkpoint-fluidcr-train-pip_default-trainer-2026-08-20T00:04:46+09:00.tar
+    node: gpu-1
+    container: trainer
+  podName: fluidcr-restore-sample
+  template:
+    metadata:
+      labels:
+        app: fluidcr-train-pip
+    spec:
+      restartPolicy: Never
+      resourceClaims:
+        - name: shared-ts-gpu
+          resourceClaimName: shared-time-slicing-gpu-restore
+      containers:
+        - name: trainer
+          image: deepspeed:v072_torch112_cu117
+          resources:
+            claims:
+              - name: shared-ts-gpu

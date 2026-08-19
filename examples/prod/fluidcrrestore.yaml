@@ -1,0 +1,80 @@
+apiVersion: fluidcr.dcnlab.com/v1alpha1
+kind: FluidCRRestore
+metadata:
+  name: restore-train-pip
+  namespace: fluidcr-demo
+spec:
+  # The archive to come back from. FluidCRCheckpoint reports both halves in its
+  # terminal message and in status.pods[]: the path, and the node whose disk
+  # holds it. A CRIU archive is a local file, not a cluster object, so the node
+  # is not optional -- the controller pins the pod there and nowhere else.
+  archive:
+    path: /var/lib/kubelet/checkpoints/checkpoint-fluidcr-train-pip_fluidcr-demo-trainer-2026-08-20T00:04:46+09:00.tar
+    node: gpu-1
+    # container: trainer   # auto-resolved while the template has one container,
+    #                      # or read from the fluidcr.dcnlab.com/container annotation
+
+  # The pod to create. Defaults to this resource's own name.
+  podName: fluidcr-restore-demo
+
+  # The sandbox the restored process lands in. Written exactly as the pod would
+  # be written by hand, minus the two things the controller owns: the
+  # checkpoint-restore.crio.io/<container> annotation and the hostname pin.
+  #
+  # command and args are never executed -- CRIU rebuilds the process from the
+  # archive, and it carries its own. They are kept here so the manifest still
+  # describes what the container is.
+  template:
+    metadata:
+      labels:
+        app: fluidcr-train-pip
+    spec:
+      runtimeClassName: nvidia-cdi
+      restartPolicy: Never
+      # This is the point of restoring somewhere else: the same process comes
+      # back holding a different claim.
+      resourceClaims:
+        - name: shared-ts-gpu
+          resourceClaimName: shared-time-slicing-gpu-restore
+      containers:
+        - name: trainer
+          image: 192.168.40.246:30080/gpu-images/deepspeed:v072_torch112_cu117
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              echo "--> Installing dependencies..."
+              python -m pip install --upgrade pip;
+              pip install /checkpoint/dist/fluidcr-*.whl transformers==4.18.0;
+
+              echo "--> Starting FluidCR Launcher (PyPI)..."
+              exec fluidcr-launcher --debug python -u /workspace/train.py
+          resources:
+            claims:
+              - name: shared-ts-gpu
+          env:
+            - name: OMP_NUM_THREADS
+              value: "1"
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+            - name: checkpoint-storage
+              mountPath: /checkpoint
+      volumes:
+        - name: workspace
+          configMap:
+            name: train-script
+        - name: checkpoint-storage
+          persistentVolumeClaim:
+            claimName: fluidcr-checkpoint-shared
+
+  # Everything below is optional and carries the value shown as a CRD default.
+  #
+  # resume: true                 # release the checkpoint lock once the pod is
+  #                              # Ready. false leaves the restored process
+  #                              # parked for inspection; `fluidcr-ctrl resume
+  #                              # --all` from the pod finishes the job
+  # ctrlPort: 8298               # 0/unset reads FLUIDCR_CTRL_PORT from the template
+  # readyTimeoutSeconds: 900     # covers scheduling, image pull and the CRIU
+  #                              # restore itself
+  # resumeTimeoutSeconds: 300    # bounds the resume call

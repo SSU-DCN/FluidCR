@@ -174,7 +174,7 @@ spec:
 
   # Both ranks the checkpoint freed. Unset would mean the same thing here; spelling
   # it out keeps the resource honest if the checkpoint is ever widened.
-  ranks: [0]
+  ranks: [1,2]
 
   # WHERE EACH RANK COMES BACK.
   #
@@ -184,14 +184,14 @@ spec:
   # controller checks it against gpu-1's labels before touching a workload; see the
   # refusal table above.
   placements:
-    - rank: 0
+    - rank: 1
       nodeSelector:
         kubernetes.io/hostname: gpu-1
       resourceClaimTemplateName: fluidcr-ddp-gpu-v100
-    # - rank: 2
-    #   nodeSelector:
-    #     kubernetes.io/hostname: gpu-1
-    #   resourceClaimTemplateName: fluidcr-ddp-gpu-v100
+    - rank: 2
+      nodeSelector:
+        kubernetes.io/hostname: gpu-1
+      resourceClaimTemplateName: fluidcr-ddp-gpu-v100
 
     # Sending a rank into a different resource instead. The StatefulSet must
     # already exist, declare a container named trainer, carry the rank labels the

@@ -157,7 +157,7 @@ spec:
   # Ranks 1 and 2 free their GPUs in ONE coordinated round -- genuinely
   # concurrent, because each rank owns its own StatefulSet and therefore its own
   # pod template and node pin. Rank 0 keeps its VRAM and parks.
-  ranks: [0]
+  ranks: [1,2]
 
   # allRanks: true
   #

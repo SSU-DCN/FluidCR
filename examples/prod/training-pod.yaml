@@ -3,8 +3,7 @@ kind: Pod
 metadata:
   name: fluidcr-train-pip
   namespace: fluidcr-demo
-  annotations:
-    fluidcr.dcnlab.com/inject: "true"
+
 spec:
   runtimeClassName: nvidia-cdi
   restartPolicy: Never
@@ -20,10 +19,9 @@ spec:
       - |
         echo "--> Installing dependencies..."
         python -m pip install --upgrade pip;
-        pip install fluidcr transformers==4.18.0;
-
+        pip install /checkpoint/dist/fluidcr-*.whl transformers==4.18.0;
         echo "--> Starting FluidCR Launcher (PyPI)..."
-        fluidcr-launcher python -u /workspace/train.py
+        exec fluidcr-launcher --debug python -u /workspace/train.py
     resources:
       claims:
         - name: shared-ts-gpu
@@ -40,4 +38,5 @@ spec:
       configMap:
         name: train-script
     - name: checkpoint-storage
-      emptyDir: {}
+      persistentVolumeClaim:
+        claimName: fluidcr-checkpoint-shared

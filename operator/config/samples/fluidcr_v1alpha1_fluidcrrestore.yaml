@@ -8,7 +8,6 @@ metadata:
 spec:
   archive:
     path: /var/lib/kubelet/checkpoints/checkpoint-fluidcr-train-pip_default-trainer-2026-08-20T00:04:46+09:00.tar
-    node: gpu-1
     container: trainer
   podName: fluidcr-restore-sample
   template:

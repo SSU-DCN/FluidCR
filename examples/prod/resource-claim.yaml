@@ -13,5 +13,5 @@ spec:
           deviceClassName: gpu.nvidia.com
           selectors:
           - cel:
-              expression: device.attributes["gpu.nvidia.com"].uuid == "GPU-8b22cd1c-83b5-d862-1680-c8a9a6b3a3f4" # GPU-1
-              # expression: device.attributes["gpu.nvidia.com"].uuid == "GPU-7ee58073-64f3-b5c7-860d-4f8cdb7c3f4e" # GPU-0
+              # expression: device.attributes["gpu.nvidia.com"].uuid == "GPU-8b22cd1c-83b5-d862-1680-c8a9a6b3a3f4" # GPU-1
+              expression: device.attributes["gpu.nvidia.com"].productName.contains("V100")

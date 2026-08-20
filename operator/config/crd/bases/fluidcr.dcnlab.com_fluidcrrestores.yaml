@@ -21,7 +21,7 @@ spec:
     - jsonPath: .status.podName
       name: Pod
       type: string
-    - jsonPath: .spec.archive.node
+    - jsonPath: .status.nodeName
       name: Node
       type: string
     - jsonPath: .status.message
@@ -90,26 +90,17 @@ spec:
                       work rewinds with no error anywhere -- which is why the controller refuses
                       a name the template does not declare rather than passing it on.
                     type: string
-                  node:
-                    description: |-
-                      Node is the node whose disk holds Path, and therefore the only node this
-                      restore can run on. The controller pins the pod there with
-                      kubernetes.io/hostname; it does not schedule the pod anywhere else, because
-                      the archive would not be there to read.
-                    minLength: 1
-                    type: string
                   path:
                     description: |-
-                      Path is the absolute path of the CRIU archive on Node, as written by the
-                      kubelet checkpoint API. CRI-O produces a .tar; anything else is passed
-                      through but recorded as a warning, because a runtime handed an archive it
-                      cannot open reports it as a container-create error rather than as a bad
-                      path.
+                      Path is the absolute path of the CRIU archive on whichever node the pod
+                      lands on, as written by the kubelet checkpoint API. CRI-O produces a
+                      .tar; anything else is passed through but recorded as a warning, because
+                      a runtime handed an archive it cannot open reports it as a
+                      container-create error rather than as a bad path.
                     minLength: 1
                     pattern: ^/
                     type: string
                 required:
-                - node
                 - path
                 type: object
               ctrlPort:
@@ -162,14 +153,14 @@ spec:
                   carries its own. What the template decides is the sandbox that process
                   lands in, which is the point of restoring somewhere other than where the
                   checkpoint was taken: a different resourceClaim, a different PVC, different
-                  limits.
+                  limits -- and, unlike FluidCRRestore's older behavior, which node: this
+                  resource no longer pins one, so nodeSelector/resourceClaims/affinity in the
+                  template are exactly what decides where the pod lands. Whatever node that
+                  turns out to be is expected to already have Archive.Path on its disk; this
+                  resource does not verify that in advance.
 
-                  Two fields are the controller's, not the caller's. The
-                  checkpoint-restore.crio.io/<container> annotation is set from Archive, and
-                  nodeSelector["kubernetes.io/hostname"] is set to Archive.Node. A template
-                  that pins itself somewhere the archive is not is refused rather than
-                  applied, because the alternative is a pod that sits Pending until the
-                  readiness timeout with nothing saying why.
+                  One field is the controller's, not the caller's: the
+                  checkpoint-restore.crio.io/<container> annotation is set from Archive.
 
                   A restored container must not be restarted: a restart re-runs the image's
                   command and starts the work over from scratch, silently. An empty

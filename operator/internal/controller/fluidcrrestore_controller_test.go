@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"maps"
 	"strings"
 	"testing"
 	"time"
@@ -35,33 +36,21 @@ import (
 
 var fluidcrRestoreKey = types.NamespacedName{Namespace: "default", Name: "fr"}
 
-// archiveNode is the node that produced the archive in these fixtures, and
-// therefore the only node the restore can run on.
-const archiveNode = "gpu-1"
+// restoreNode is the node this test's fake scheduler assigns the restore pod
+// to, standing in for whatever a real scheduler picks via resourceClaims or
+// nodeSelector -- this controller no longer has an opinion on it.
+const restoreNode = "gpu-1"
 
 const testArchivePath = "/var/lib/kubelet/checkpoints/checkpoint-fluidcr-train-pip_default-trainer-2026-08-20T00:04:46+09:00.tar"
 
-func newArchiveNode() *corev1.Node {
-	return &corev1.Node{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: archiveNode,
-			Labels: map[string]string{
-				HostnameLabelKey:        archiveNode,
-				"nvidia.com/gpu.family": "volta",
-			},
-		},
-	}
-}
-
-// newFluidCRRestore is the shape of a hand-written restore: an archive on a
-// node, and the sandbox the process comes back into.
+// newFluidCRRestore is the shape of a hand-written restore: an archive path,
+// and the sandbox the process comes back into.
 func newFluidCRRestore() *fluidcrv1alpha1.FluidCRRestore {
 	return &fluidcrv1alpha1.FluidCRRestore{
 		ObjectMeta: metav1.ObjectMeta{Name: "fr", Namespace: "default", Generation: 1},
 		Spec: fluidcrv1alpha1.FluidCRRestoreSpec{
 			Archive: fluidcrv1alpha1.ArchiveSource{
 				Path: testArchivePath,
-				Node: archiveNode,
 			},
 			PodName:  "fluidcr-restore-demo",
 			Template: restoreTemplate(),
@@ -102,7 +91,7 @@ func newFluidCRRestoreReconciler(t *testing.T, objs ...client.Object) (*FluidCRR
 }
 
 // driveFluidCRRestore reconciles until a terminal phase, standing in for the
-// kubelet: a created pod lands on the node its template pins and comes up Ready.
+// kubelet: a created pod lands on restoreNode and comes up Ready.
 func driveFluidCRRestore(t *testing.T, r *FluidCRRestoreReconciler, c client.Client, maxIters int) fluidcrv1alpha1.FluidCRRestore {
 	t.Helper()
 	ctx := context.Background()
@@ -140,7 +129,7 @@ func markRestorePodReady(t *testing.T, c client.Client, podName string) {
 	if podReady(&pod) {
 		return
 	}
-	pod.Spec.NodeName = pod.Spec.NodeSelector[HostnameLabelKey]
+	pod.Spec.NodeName = restoreNode
 	if err := c.Update(ctx, &pod); err != nil {
 		t.Fatalf("schedule restore pod: %v", err)
 	}
@@ -162,7 +151,7 @@ func getRestorePod(t *testing.T, c client.Client, name string) *corev1.Pod {
 }
 
 func TestFluidCRRestore_HappyPath(t *testing.T) {
-	r, c, fc := newFluidCRRestoreReconciler(t, newArchiveNode(), newFluidCRRestore())
+	r, c, fc := newFluidCRRestoreReconciler(t, newFluidCRRestore())
 
 	got := driveFluidCRRestore(t, r, c, 8)
 
@@ -172,8 +161,8 @@ func TestFluidCRRestore_HappyPath(t *testing.T) {
 	if got.Status.PodName != "fluidcr-restore-demo" {
 		t.Errorf("status.podName = %q, want fluidcr-restore-demo", got.Status.PodName)
 	}
-	if got.Status.NodeName != archiveNode {
-		t.Errorf("status.nodeName = %q, want %q", got.Status.NodeName, archiveNode)
+	if got.Status.NodeName != restoreNode {
+		t.Errorf("status.nodeName = %q, want %q", got.Status.NodeName, restoreNode)
 	}
 	if got.Status.ArchivePath != testArchivePath {
 		t.Errorf("status.archivePath = %q, want the spec archive", got.Status.ArchivePath)
@@ -188,8 +177,13 @@ func TestFluidCRRestore_HappyPath(t *testing.T) {
 
 // The annotation is the entire mechanism: without it the pod starts fresh from
 // the image command and the work rewinds, reporting nothing wrong.
-func TestFluidCRRestore_PodCarriesRestoreAnnotationAndPin(t *testing.T) {
-	r, c, _ := newFluidCRRestoreReconciler(t, newArchiveNode(), newFluidCRRestore())
+func TestFluidCRRestore_PodCarriesRestoreAnnotation(t *testing.T) {
+	fr := newFluidCRRestore()
+	// A caller-provided nodeSelector is the caller's placement decision now --
+	// the controller must pass it through untouched rather than adding or
+	// overriding anything.
+	fr.Spec.Template.Spec.NodeSelector = map[string]string{"nvidia.com/gpu.family": "volta"}
+	r, c, _ := newFluidCRRestoreReconciler(t, fr)
 
 	driveFluidCRRestore(t, r, c, 8)
 	pod := getRestorePod(t, c, "fluidcr-restore-demo")
@@ -198,8 +192,8 @@ func TestFluidCRRestore_PodCarriesRestoreAnnotationAndPin(t *testing.T) {
 	if pod.Annotations[wantKey] != testArchivePath {
 		t.Errorf("annotation %s = %q, want %q", wantKey, pod.Annotations[wantKey], testArchivePath)
 	}
-	if pod.Spec.NodeSelector[HostnameLabelKey] != archiveNode {
-		t.Errorf("nodeSelector[%s] = %q, want %q", HostnameLabelKey, pod.Spec.NodeSelector[HostnameLabelKey], archiveNode)
+	if want := map[string]string{"nvidia.com/gpu.family": "volta"}; !maps.Equal(pod.Spec.NodeSelector, want) {
+		t.Errorf("nodeSelector = %v, want the template's %v passed through untouched", pod.Spec.NodeSelector, want)
 	}
 	if pod.Labels[LabelRestore] != "fr" {
 		t.Errorf("label %s = %q, want fr", LabelRestore, pod.Labels[LabelRestore])
@@ -218,7 +212,7 @@ func TestFluidCRRestore_PodCarriesRestoreAnnotationAndPin(t *testing.T) {
 func TestFluidCRRestore_ExplicitRestartPolicyKept(t *testing.T) {
 	fr := newFluidCRRestore()
 	fr.Spec.Template.Spec.RestartPolicy = corev1.RestartPolicyOnFailure
-	r, c, _ := newFluidCRRestoreReconciler(t, newArchiveNode(), fr)
+	r, c, _ := newFluidCRRestoreReconciler(t, fr)
 
 	driveFluidCRRestore(t, r, c, 8)
 
@@ -230,7 +224,7 @@ func TestFluidCRRestore_ExplicitRestartPolicyKept(t *testing.T) {
 func TestFluidCRRestore_DefaultsPodNameToResourceName(t *testing.T) {
 	fr := newFluidCRRestore()
 	fr.Spec.PodName = ""
-	r, c, _ := newFluidCRRestoreReconciler(t, newArchiveNode(), fr)
+	r, c, _ := newFluidCRRestoreReconciler(t, fr)
 
 	got := driveFluidCRRestore(t, r, c, 8)
 
@@ -245,7 +239,7 @@ func TestFluidCRRestore_DefaultsPodNameToResourceName(t *testing.T) {
 func TestFluidCRRestore_UnknownContainerRefused(t *testing.T) {
 	fr := newFluidCRRestore()
 	fr.Spec.Archive.Container = "not-there"
-	r, c, fc := newFluidCRRestoreReconciler(t, newArchiveNode(), fr)
+	r, c, fc := newFluidCRRestoreReconciler(t, fr)
 
 	got := driveFluidCRRestore(t, r, c, 4)
 
@@ -265,7 +259,7 @@ func TestFluidCRRestore_ResolvesContainerFromAnnotation(t *testing.T) {
 	fr := newFluidCRRestore()
 	fr.Spec.Template.Spec.Containers = append(fr.Spec.Template.Spec.Containers, corev1.Container{Name: "sidecar"})
 	fr.Spec.Template.Metadata.Annotations = map[string]string{AnnotationContainer: "trainer"}
-	r, c, _ := newFluidCRRestoreReconciler(t, newArchiveNode(), fr)
+	r, c, _ := newFluidCRRestoreReconciler(t, fr)
 
 	got := driveFluidCRRestore(t, r, c, 8)
 
@@ -277,91 +271,13 @@ func TestFluidCRRestore_ResolvesContainerFromAnnotation(t *testing.T) {
 	}
 }
 
-// A selector the archive's node cannot satisfy does not move the restore
-// anywhere; it only produces a pod that never gets scheduled.
-func TestFluidCRRestore_UnsatisfiableNodeSelectorRefused(t *testing.T) {
-	fr := newFluidCRRestore()
-	fr.Spec.Template.Spec.NodeSelector = map[string]string{"nvidia.com/gpu.family": "ampere"}
-	r, c, _ := newFluidCRRestoreReconciler(t, newArchiveNode(), fr)
-
-	got := driveFluidCRRestore(t, r, c, 4)
-
-	if got.Status.Phase != fluidcrv1alpha1.FRPhaseFailed {
-		t.Fatalf("phase = %q, want Failed", got.Status.Phase)
-	}
-	if !strings.Contains(got.Status.Message, "Pending") {
-		t.Errorf("message %q does not explain that the pod would never be scheduled", got.Status.Message)
-	}
-	assertNoRestorePod(t, c, "fluidcr-restore-demo")
-}
-
-func TestFluidCRRestore_ConflictingHostnamePinRefused(t *testing.T) {
-	fr := newFluidCRRestore()
-	fr.Spec.Template.Spec.NodeSelector = map[string]string{HostnameLabelKey: "gpu-3"}
-	r, c, _ := newFluidCRRestoreReconciler(t, newArchiveNode(), fr)
-
-	got := driveFluidCRRestore(t, r, c, 4)
-
-	if got.Status.Phase != fluidcrv1alpha1.FRPhaseFailed {
-		t.Fatalf("phase = %q, want Failed (message %q)", got.Status.Phase, got.Status.Message)
-	}
-	if !strings.Contains(got.Status.Message, archiveNode) {
-		t.Errorf("message %q does not name the node that holds the archive", got.Status.Message)
-	}
-}
-
-// Restating the archive's own node, or any selector it does satisfy, is the
-// normal way to write down where a restore is going.
-func TestFluidCRRestore_SatisfiableNodeSelectorAccepted(t *testing.T) {
-	fr := newFluidCRRestore()
-	fr.Spec.Template.Spec.NodeSelector = map[string]string{
-		HostnameLabelKey:        archiveNode,
-		"nvidia.com/gpu.family": "volta",
-	}
-	r, c, _ := newFluidCRRestoreReconciler(t, newArchiveNode(), fr)
-
-	got := driveFluidCRRestore(t, r, c, 8)
-
-	if got.Status.Phase != fluidcrv1alpha1.FRPhaseCompleted {
-		t.Fatalf("phase = %q, want Completed (message %q)", got.Status.Phase, got.Status.Message)
-	}
-	if sel := getRestorePod(t, c, "fluidcr-restore-demo").Spec.NodeSelector; sel["nvidia.com/gpu.family"] != "volta" {
-		t.Errorf("nodeSelector = %v, want the caller's key kept", sel)
-	}
-}
-
-func TestFluidCRRestore_MissingNodeWaits(t *testing.T) {
-	r, c, _ := newFluidCRRestoreReconciler(t, newFluidCRRestore())
-	ctx := context.Background()
-
-	res, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: fluidcrRestoreKey})
-	if err != nil {
-		t.Fatalf("reconcile: %v", err)
-	}
-	if res.RequeueAfter == 0 {
-		t.Error("a missing node should requeue rather than settle")
-	}
-
-	var got fluidcrv1alpha1.FluidCRRestore
-	if err := c.Get(ctx, fluidcrRestoreKey, &got); err != nil {
-		t.Fatalf("get: %v", err)
-	}
-	if got.Status.Phase != fluidcrv1alpha1.FRPhasePending {
-		t.Fatalf("phase = %q, want Pending", got.Status.Phase)
-	}
-	if !strings.Contains(got.Status.Message, archiveNode) {
-		t.Errorf("message %q does not name the missing node", got.Status.Message)
-	}
-	assertNoRestorePod(t, c, "fluidcr-restore-demo")
-}
-
 // A name already taken by something else is a pod this restore must not touch.
 func TestFluidCRRestore_ForeignPodNameRefused(t *testing.T) {
 	foreign := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "fluidcr-restore-demo", Namespace: "default"},
 		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "unrelated"}}},
 	}
-	r, c, _ := newFluidCRRestoreReconciler(t, newArchiveNode(), foreign, newFluidCRRestore())
+	r, c, _ := newFluidCRRestoreReconciler(t, foreign, newFluidCRRestore())
 
 	got := driveFluidCRRestore(t, r, c, 4)
 
@@ -389,11 +305,10 @@ func TestFluidCRRestore_AdoptsItsOwnPod(t *testing.T) {
 			Annotations: map[string]string{RestoreAnnotationPrefix + "trainer": testArchivePath},
 		},
 		Spec: corev1.PodSpec{
-			NodeSelector: map[string]string{HostnameLabelKey: archiveNode},
-			Containers:   []corev1.Container{{Name: "trainer"}},
+			Containers: []corev1.Container{{Name: "trainer"}},
 		},
 	}
-	r, c, fc := newFluidCRRestoreReconciler(t, newArchiveNode(), mine, fr)
+	r, c, fc := newFluidCRRestoreReconciler(t, mine, fr)
 
 	got := driveFluidCRRestore(t, r, c, 8)
 
@@ -410,7 +325,7 @@ func TestFluidCRRestore_AdoptsItsOwnPod(t *testing.T) {
 func TestFluidCRRestore_ResumeDisabledLeavesPodPaused(t *testing.T) {
 	fr := newFluidCRRestore()
 	fr.Spec.Resume = ptrTo(false)
-	r, c, fc := newFluidCRRestoreReconciler(t, newArchiveNode(), fr)
+	r, c, fc := newFluidCRRestoreReconciler(t, fr)
 
 	got := driveFluidCRRestore(t, r, c, 8)
 
@@ -454,7 +369,7 @@ func TestFluidCRRestore_ReadyTimeoutReportsRuntimeError(t *testing.T) {
 			}},
 		},
 	}
-	r, c, _ := newFluidCRRestoreReconciler(t, newArchiveNode(), stuck, fr)
+	r, c, _ := newFluidCRRestoreReconciler(t, stuck, fr)
 
 	if _, err := r.Reconcile(context.Background(), reconcile.Request{NamespacedName: fluidcrRestoreKey}); err != nil {
 		t.Fatalf("reconcile: %v", err)
@@ -475,7 +390,7 @@ func TestFluidCRRestore_ReadyTimeoutReportsRuntimeError(t *testing.T) {
 // The restore worked; only the last step did not. The fix is one command, not
 // another round from the archive, and the message has to say so.
 func TestFluidCRRestore_ResumeFailureKeepsThePod(t *testing.T) {
-	r, c, fc := newFluidCRRestoreReconciler(t, newArchiveNode(), newFluidCRRestore())
+	r, c, fc := newFluidCRRestoreReconciler(t, newFluidCRRestore())
 	fc.resumeErr = context.DeadlineExceeded
 
 	got := driveFluidCRRestore(t, r, c, 8)
@@ -492,7 +407,7 @@ func TestFluidCRRestore_ResumeFailureKeepsThePod(t *testing.T) {
 func TestFluidCRRestore_NonTarArchiveWarnsButProceeds(t *testing.T) {
 	fr := newFluidCRRestore()
 	fr.Spec.Archive.Path = "/var/lib/kubelet/checkpoints/checkpoint-trainer.tar.gz"
-	r, c, _ := newFluidCRRestoreReconciler(t, newArchiveNode(), fr)
+	r, c, _ := newFluidCRRestoreReconciler(t, fr)
 
 	got := driveFluidCRRestore(t, r, c, 8)
 
@@ -506,7 +421,7 @@ func TestFluidCRRestore_NonTarArchiveWarnsButProceeds(t *testing.T) {
 
 // Single-shot: a completed round must not create a second pod on every requeue.
 func TestFluidCRRestore_TerminalRoundIsInert(t *testing.T) {
-	r, c, fc := newFluidCRRestoreReconciler(t, newArchiveNode(), newFluidCRRestore())
+	r, c, fc := newFluidCRRestoreReconciler(t, newFluidCRRestore())
 	ctx := context.Background()
 
 	driveFluidCRRestore(t, r, c, 8)
@@ -529,7 +444,7 @@ func TestFluidCRRestore_TerminalRoundIsInert(t *testing.T) {
 }
 
 func TestFluidCRRestore_DeletionDoesNotTouchThePod(t *testing.T) {
-	r, c, _ := newFluidCRRestoreReconciler(t, newArchiveNode(), newFluidCRRestore())
+	r, c, _ := newFluidCRRestoreReconciler(t, newFluidCRRestore())
 	ctx := context.Background()
 
 	driveFluidCRRestore(t, r, c, 8)

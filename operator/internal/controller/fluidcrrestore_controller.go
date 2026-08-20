@@ -20,7 +20,6 @@ import (
 	"context"
 	"fmt"
 	"maps"
-	"sort"
 	"strings"
 	"time"
 
@@ -72,7 +71,6 @@ type FluidCRRestoreReconciler struct {
 type restorePlan struct {
 	podName   string
 	container string
-	node      string
 	path      string
 	port      int
 	// warning is something true about this round that is not worth refusing but
@@ -83,10 +81,8 @@ type restorePlan struct {
 // +kubebuilder:rbac:groups=fluidcr.dcnlab.com,resources=fluidcrrestores,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=fluidcr.dcnlab.com,resources=fluidcrrestores/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;create;delete
-// +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
 
-// Reconcile drives a FluidCRRestore from an archive on a node to a pod running
-// again.
+// Reconcile drives a FluidCRRestore from a CRIU archive to a pod running again.
 func (r *FluidCRRestoreReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
@@ -108,7 +104,7 @@ func (r *FluidCRRestoreReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, nil
 	}
 
-	log.Info("Reconciling FluidCRRestore", "archive", fr.Spec.Archive.Path, "node", fr.Spec.Archive.Node, "phase", fr.Status.Phase)
+	log.Info("Reconciling FluidCRRestore", "archive", fr.Spec.Archive.Path, "phase", fr.Status.Phase)
 	return r.reconcileWorkflow(ctx, &fr)
 }
 
@@ -189,7 +185,6 @@ func (r *FluidCRRestoreReconciler) plan(ctx context.Context, fr *fluidcrv1alpha1
 	plan := &restorePlan{
 		podName:   podName,
 		container: container,
-		node:      fr.Spec.Archive.Node,
 		path:      fr.Spec.Archive.Path,
 		port:      resolveCtrlPort(probe, container, fr.Spec.CtrlPort),
 	}
@@ -198,59 +193,7 @@ func (r *FluidCRRestoreReconciler) plan(ctx context.Context, fr *fluidcrv1alpha1
 			"and a runtime handed anything else reports it as a container-create error rather than as a bad path", plan.path)
 	}
 
-	// The archive is a file on one machine's disk. Everything below exists to
-	// make a pod that cannot reach it fail here, with a reason, rather than in
-	// fifteen minutes as an unexplained readiness timeout.
-	var node corev1.Node
-	if err := r.Get(ctx, types.NamespacedName{Name: plan.node}, &node); err != nil {
-		if !apierrors.IsNotFound(err) {
-			return nil, &ctrl.Result{}, err
-		}
-		res, err := r.frWaiting(ctx, fr, fmt.Sprintf(
-			"node %q holds the archive but is not registered in this cluster; nothing else can restore it", plan.node))
-		return nil, &res, err
-	}
-
-	if conflict := placementConflict(&fr.Spec.Template.Spec, &node); conflict != "" {
-		res, err := r.frFailed(ctx, fr, conflict)
-		return nil, &res, err
-	}
-
 	return plan, nil, nil
-}
-
-// placementConflict reports why the template cannot be scheduled onto the node
-// holding the archive, or "" when it can.
-//
-// The restore has exactly one node available to it, so a template that aims
-// somewhere else is not expressing a preference the scheduler can weigh -- it is
-// asking for a pod that will never be scheduled. Refusing it is the only way the
-// caller finds out which of the two placements they actually meant.
-func placementConflict(spec *corev1.PodSpec, node *corev1.Node) string {
-	if spec.NodeName != "" && spec.NodeName != node.Name {
-		return fmt.Sprintf("spec.template pins nodeName %q, but the archive only exists on node %q",
-			spec.NodeName, node.Name)
-	}
-	keys := make([]string, 0, len(spec.NodeSelector))
-	for k := range spec.NodeSelector {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		want := spec.NodeSelector[k]
-		if k == HostnameLabelKey {
-			if want != node.Name {
-				return fmt.Sprintf("spec.template pins %s=%q, but the archive only exists on node %q",
-					HostnameLabelKey, want, node.Name)
-			}
-			continue
-		}
-		if got, ok := node.Labels[k]; !ok || got != want {
-			return fmt.Sprintf("spec.template requires nodeSelector %s=%q, which node %s -- the only node holding the archive -- does not satisfy; the pod would stay Pending",
-				k, want, node.Name)
-		}
-	}
-	return ""
 }
 
 // createPod creates the restore pod, or adopts one this resource already
@@ -259,13 +202,13 @@ func (r *FluidCRRestoreReconciler) createPod(ctx context.Context, fr *fluidcrv1a
 	log := logf.FromContext(ctx)
 
 	fr.Status.Phase = fluidcrv1alpha1.FRPhaseCreating
-	fr.Status.Message = fmt.Sprintf("creating pod %s on node %s from %s", plan.podName, plan.node, plan.path)
+	fr.Status.Message = fmt.Sprintf("creating pod %s from %s", plan.podName, plan.path)
 
 	pod := buildRestorePod(fr, plan)
 	err := r.Create(ctx, pod)
 	switch {
 	case err == nil:
-		log.Info("Restore pod created", "pod", plan.podName, "node", plan.node,
+		log.Info("Restore pod created", "pod", plan.podName,
 			"container", plan.container, "archive", plan.path)
 	case apierrors.IsAlreadyExists(err):
 		// Either this round already created it and the status write lost the race,
@@ -297,8 +240,8 @@ func (r *FluidCRRestoreReconciler) createPod(ctx context.Context, fr *fluidcrv1a
 //
 // Everything the controller adds is what the caller cannot know at write time
 // and what a hand-written restore pod always ends up carrying anyway: the
-// annotation naming the archive, the pin to its node, and a restart policy that
-// will not silently undo the restore.
+// annotation naming the archive, and a restart policy that will not silently
+// undo the restore.
 func buildRestorePod(fr *fluidcrv1alpha1.FluidCRRestore, plan *restorePlan) *corev1.Pod {
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -319,11 +262,6 @@ func buildRestorePod(fr *fluidcrv1alpha1.FluidCRRestore, plan *restorePlan) *cor
 		pod.Annotations = map[string]string{}
 	}
 	pod.Annotations[RestoreAnnotationPrefix+plan.container] = plan.path
-
-	if pod.Spec.NodeSelector == nil {
-		pod.Spec.NodeSelector = map[string]string{}
-	}
-	pod.Spec.NodeSelector[HostnameLabelKey] = plan.node
 
 	// A restarted container re-runs the image's command, which starts the work
 	// from scratch while reporting nothing worse than a restart.
@@ -471,18 +409,6 @@ func (r *FluidCRRestoreReconciler) SetupWithManager(mgr ctrl.Manager) error {
 }
 
 // ---- status transitions ----
-
-// frWaiting records a non-terminal Pending state and requeues.
-func (r *FluidCRRestoreReconciler) frWaiting(ctx context.Context, fr *fluidcrv1alpha1.FluidCRRestore, msg string) (ctrl.Result, error) {
-	fr.Status.Phase = fluidcrv1alpha1.FRPhasePending
-	fr.Status.Message = msg
-	fr.Status.ObservedGeneration = fr.Generation
-	setRestoreCondition(fr, metav1.ConditionFalse, "WaitingForNode", msg)
-	if err := r.saveRestoreStatus(ctx, fr); err != nil {
-		return ctrl.Result{}, err
-	}
-	return ctrl.Result{RequeueAfter: waitRequeueInterval}, nil
-}
 
 // frFailed records a terminal failure.
 func (r *FluidCRRestoreReconciler) frFailed(ctx context.Context, fr *fluidcrv1alpha1.FluidCRRestore, msg string) (ctrl.Result, error) {

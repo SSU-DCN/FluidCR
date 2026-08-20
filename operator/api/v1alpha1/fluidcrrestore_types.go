@@ -25,9 +25,6 @@ import (
 type FluidCRRestorePhase string
 
 const (
-	// FRPhasePending means the restore is not startable yet, most often because
-	// the node holding the archive is not registered.
-	FRPhasePending FluidCRRestorePhase = "Pending"
 	// FRPhaseCreating means the controller is creating the restore pod.
 	FRPhaseCreating FluidCRRestorePhase = "Creating"
 	// FRPhaseWaitingForReady means the pod exists and the controller is waiting
@@ -45,29 +42,23 @@ const (
 
 // ArchiveSource locates one CRIU archive.
 //
-// A CRIU archive is a file on a node's local disk, not an object in the cluster,
-// so naming it takes both halves: the path, and the machine that path is valid
-// on. FluidCRCheckpoint reports both in its status -- status.pods[].nodeName and
-// status.pods[].checkpointFiles[].filePath -- and its terminal message repeats
-// the paths for exactly this reason.
+// A CRIU archive is a file on a node's local disk, not an object in the
+// cluster, so naming it takes only the path -- where the pod actually lands is
+// decided by spec.template (nodeSelector, resourceClaims, affinity, ...), and
+// whatever node it lands on is expected to already have Path on its disk. This
+// resource does not verify that; a node that cannot find the file reports it
+// through the runtime as a container-create error, surfaced the same way any
+// other CRIU restore failure is.
 type ArchiveSource struct {
-	// Path is the absolute path of the CRIU archive on Node, as written by the
-	// kubelet checkpoint API. CRI-O produces a .tar; anything else is passed
-	// through but recorded as a warning, because a runtime handed an archive it
-	// cannot open reports it as a container-create error rather than as a bad
-	// path.
+	// Path is the absolute path of the CRIU archive on whichever node the pod
+	// lands on, as written by the kubelet checkpoint API. CRI-O produces a
+	// .tar; anything else is passed through but recorded as a warning, because
+	// a runtime handed an archive it cannot open reports it as a
+	// container-create error rather than as a bad path.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:Pattern=`^/`
 	// +required
 	Path string `json:"path"`
-
-	// Node is the node whose disk holds Path, and therefore the only node this
-	// restore can run on. The controller pins the pod there with
-	// kubernetes.io/hostname; it does not schedule the pod anywhere else, because
-	// the archive would not be there to read.
-	// +kubebuilder:validation:MinLength=1
-	// +required
-	Node string `json:"node"`
 
 	// Container is the container the archive was dumped from, which is also the
 	// suffix of the checkpoint-restore.crio.io/<container> annotation the
@@ -137,14 +128,14 @@ type FluidCRRestoreSpec struct {
 	// carries its own. What the template decides is the sandbox that process
 	// lands in, which is the point of restoring somewhere other than where the
 	// checkpoint was taken: a different resourceClaim, a different PVC, different
-	// limits.
+	// limits -- and, unlike FluidCRRestore's older behavior, which node: this
+	// resource no longer pins one, so nodeSelector/resourceClaims/affinity in the
+	// template are exactly what decides where the pod lands. Whatever node that
+	// turns out to be is expected to already have Archive.Path on its disk; this
+	// resource does not verify that in advance.
 	//
-	// Two fields are the controller's, not the caller's. The
-	// checkpoint-restore.crio.io/<container> annotation is set from Archive, and
-	// nodeSelector["kubernetes.io/hostname"] is set to Archive.Node. A template
-	// that pins itself somewhere the archive is not is refused rather than
-	// applied, because the alternative is a pod that sits Pending until the
-	// readiness timeout with nothing saying why.
+	// One field is the controller's, not the caller's: the
+	// checkpoint-restore.crio.io/<container> annotation is set from Archive.
 	//
 	// A restored container must not be restarted: a restart re-runs the image's
 	// command and starts the work over from scratch, silently. An empty
@@ -259,7 +250,7 @@ type FluidCRRestoreStatus struct {
 // +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="Pod",type=string,JSONPath=`.status.podName`
-// +kubebuilder:printcolumn:name="Node",type=string,JSONPath=`.spec.archive.node`
+// +kubebuilder:printcolumn:name="Node",type=string,JSONPath=`.status.nodeName`
 // +kubebuilder:printcolumn:name="Message",type=string,JSONPath=`.status.message`,priority=1
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 

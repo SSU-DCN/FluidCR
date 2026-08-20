@@ -4,13 +4,8 @@ metadata:
   name: restore-train-pip
   namespace: fluidcr-demo
 spec:
-  # The archive to come back from. FluidCRCheckpoint reports both halves in its
-  # terminal message and in status.pods[]: the path, and the node whose disk
-  # holds it. A CRIU archive is a local file, not a cluster object, so the node
-  # is not optional -- the controller pins the pod there and nowhere else.
   archive:
-    path: /var/lib/kubelet/checkpoints/checkpoint-fluidcr-train-pip_fluidcr-demo-trainer-2026-08-20T00:04:46+09:00.tar
-    node: gpu-1
+    path: /var/lib/kubelet/checkpoints/checkpoint-fluidcr-train-pip_fluidcr-demo-trainer-2026-08-20T11:33:10+09:00.tar
     # container: trainer   # auto-resolved while the template has one container,
     #                      # or read from the fluidcr.dcnlab.com/container annotation
 
@@ -18,8 +13,9 @@ spec:
   podName: fluidcr-restore-demo
 
   # The sandbox the restored process lands in. Written exactly as the pod would
-  # be written by hand, minus the two things the controller owns: the
-  # checkpoint-restore.crio.io/<container> annotation and the hostname pin.
+  # be written by hand, minus the one thing the controller owns: the
+  # checkpoint-restore.crio.io/<container> annotation. Placement -- nodeSelector,
+  # resourceClaims, affinity -- is entirely this template's call.
   #
   # command and args are never executed -- CRIU rebuilds the process from the
   # archive, and it carries its own. They are kept here so the manifest still

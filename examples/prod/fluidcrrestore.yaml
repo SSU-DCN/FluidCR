@@ -5,21 +5,12 @@ metadata:
   namespace: fluidcr-demo
 spec:
   archive:
-    path: /var/lib/kubelet/checkpoints/checkpoint-fluidcr-train-pip_fluidcr-demo-trainer-2026-08-20T11:33:10+09:00.tar
+    path: /var/lib/kubelet/checkpoints/checkpoint-fluidcr-train-pip_fluidcr-demo-trainer-2026-08-20T13:31:58+09:00.tar
     # container: trainer   # auto-resolved while the template has one container,
     #                      # or read from the fluidcr.dcnlab.com/container annotation
 
   # The pod to create. Defaults to this resource's own name.
   podName: fluidcr-restore-demo
-
-  # The sandbox the restored process lands in. Written exactly as the pod would
-  # be written by hand, minus the one thing the controller owns: the
-  # checkpoint-restore.crio.io/<container> annotation. Placement -- nodeSelector,
-  # resourceClaims, affinity -- is entirely this template's call.
-  #
-  # command and args are never executed -- CRIU rebuilds the process from the
-  # archive, and it carries its own. They are kept here so the manifest still
-  # describes what the container is.
   template:
     metadata:
       labels:
@@ -34,7 +25,7 @@ spec:
           resourceClaimName: shared-time-slicing-gpu-restore
       containers:
         - name: trainer
-          image: 192.168.40.246:30080/gpu-images/deepspeed:v072_torch112_cu117
+          image: anhvtssu/raytrain_base:v8
           imagePullPolicy: IfNotPresent
           command: ["/bin/bash", "-c"]
           args:
@@ -51,6 +42,18 @@ spec:
           env:
             - name: OMP_NUM_THREADS
               value: "1"
+            ###
+            # - name: GLIBC_TUNABLES
+            #   value: "glibc.cpu.hwcaps=-AVX512F,-AVX512BW,-AVX512CD,-AVX512DQ,-AVX512VL,-AVX512_VBMI,-AVX512_VBMI2,-AVX512_VNNI,-AVX512_BITALG,-AVX512_VPOPCNTDQ,-AVX512_IFMA,-AVX512_BF16,-AVX512_FP16"
+            # - name: ATEN_CPU_CAPABILITY
+            #   value: "avx2"
+            # - name: MKL_ENABLE_INSTRUCTIONS
+            #   value: "AVX2"
+            # - name: OPENBLAS_CORETYPE
+            #   value: "Haswell"
+            # - name: NPY_DISABLE_CPU_FEATURES
+            #   value: "AVX512F AVX512CD AVX512_SKX AVX512_CLX AVX512_CNL AVX512_ICL"
+            ###
           volumeMounts:
             - name: workspace
               mountPath: /workspace

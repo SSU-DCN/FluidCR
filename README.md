@@ -19,7 +19,11 @@ It targets PyTorch today and is structured to support additional backends
 
 ## Quick Start Guide
 
-### Step 1: Install CRIU and CRI-O with GPU support
+Choose one of two workflows below:
+- **Workflow A: Manual Wheel Installation** — Build and stage the wheel to NFS, deploy pods manually.
+- **Workflow B: Webhook-based Injection** — Deploy an admission webhook that automatically injects FluidCR into opted-in pods via annotation.
+
+### Prerequisite (Both Workflows)
 
 Install the patched versions of CRIU and CRI-O on your cluster nodes:
 
@@ -38,7 +42,11 @@ Also ensure:
 - NVIDIA drivers and container runtime configured
 - `kubectl` access to the cluster
 
-### Step 2: Build and stage the FluidCR wheel
+---
+
+## Workflow A: Manual Wheel Installation
+
+### Step 1: Build and stage the FluidCR wheel
 
 Clone the FluidCR repository and build the distribution package:
 
@@ -51,7 +59,7 @@ python -m build
 
 This generates a `/dist` folder containing the FluidCR wheel. Copy this folder to your NFS shared storage where Kubernetes pods can access it.
 
-### Step 3: Deploy and checkpoint training
+### Step 2: Deploy and checkpoint training
 
 Apply the Kubernetes manifests to set up the namespace, resource claims, training script, and training pod:
 
@@ -68,7 +76,7 @@ Wait for the training pod to enter the training state. Then trigger a checkpoint
 kubectl apply -f examples/prod/fluidcrcheckpoint.yaml
 ```
 
-### Step 4: Restore training on a different GPU
+### Step 3: Restore training on a different GPU
 
 Apply the restore resource claim and FluidCR restore configuration:
 
@@ -78,3 +86,64 @@ kubectl apply -f examples/prod/fluidcrrestore.yaml
 ```
 
 Your training job will resume from the checkpoint on the new GPU, transparent to your training script.
+
+---
+
+## Workflow B: Webhook-based Injection
+
+This workflow uses a Kubernetes mutating admission webhook to automatically inject FluidCR into opted-in pods.
+
+### Step 1: Deploy the FluidCR webhook
+
+Update the image references in `deploy/webhook/deployment.yaml`, then apply the manifests:
+
+```bash
+kubectl apply -f deploy/webhook/namespace.yaml
+kubectl apply -f deploy/webhook/rbac.yaml
+kubectl apply -f deploy/webhook/cert-manager.yaml         # or gen-certs.sh if no cert-manager
+kubectl apply -f deploy/webhook/service.yaml
+kubectl apply -f deploy/webhook/deployment.yaml
+kubectl apply -f deploy/webhook/mutatingwebhookconfiguration.yaml
+```
+
+### Step 2: Deploy training pod with injection annotation
+
+Create the namespace and deploy the training pod with the injection annotation:
+
+```bash
+kubectl apply -f examples/prod/ns.yaml
+kubectl apply -f examples/prod/resource-claim.yaml
+kubectl apply -f examples/prod/training-script.yaml
+kubectl apply -f examples/prod/whook-training-pod-inject.yaml
+```
+
+The webhook automatically injects the FluidCR payload into the container without requiring manual wheel staging.
+
+Wait for the training pod to enter the training state. Then trigger a checkpoint:
+
+```bash
+kubectl apply -f examples/prod/fluidcrcheckpoint-whook-pod.yaml
+```
+
+### Step 3: Restore training on a different GPU
+
+Apply the restore resource claim and restore pod with the injection annotation:
+
+```bash
+kubectl apply -f examples/prod/resource-claim-restore.yaml
+kubectl apply -f examples/prod/fluidcrrestore-whook-pod.yaml
+```
+
+Your training job will resume from the checkpoint on the new GPU with FluidCR automatically injected by the webhook.
+
+---
+
+## Choosing Between Workflows
+
+| Aspect | Workflow A (Manual) | Workflow B (Webhook) |
+|--------|-----------|----------|
+| **Setup Complexity** | Simpler | Requires webhook deployment |
+| **Scalability** | Per-pod manual wheel staging | Automatic for all opted-in pods |
+| **NFS Requirement** | Required for wheel storage | Not required |
+| **Per-pod Control** | Manual manifest editing | Annotation-based opt-in |
+| **Multi-team** | Difficult to coordinate | Easy namespace-level control |

@@ -32,10 +32,23 @@ spec:
     schema:
       openAPIV3Schema:
         description: |-
-          FluidCRCheckpoint is the Schema for the fluidcrcheckpoints API. It takes an
-          application-level checkpoint of a workload, dumps its container with CRIU, and
-          then removes the pod so the devices it held -- GPUs above all -- are free for
+          FluidCRCheckpoint is the Schema for the fluidcrcheckpoints API. Given one pod,
+          it runs "fluidcr-ctrl checkpoint --rank all" inside it, waits for the pod to
+          save its state and release its GPU, dumps the container with CRIU, and then
+          removes the pod so the devices it held -- GPUs above all -- are free for
           something else to claim.
+
+          The trigger is delivered ONCE, by exec into the one target container. That is
+          not a shortcut: the in-pod CLI advances the shared migration generation and
+          writes the target manifest to the shared volume before signalling, and
+          all_reduce propagates "pending" to every rank of the job. Triggering per pod
+          would rewrite that manifest once per pod and bump the generation repeatedly,
+          leaving survivors rebuilding on the outgoing generation's rendezvous keys.
+
+          The corollary is a limit worth knowing: a multi-rank job spread across several
+          single-replica workloads has every rank park, while this resource only dumps
+          and removes its own pod. The other ranks stay paused with no archive. Use
+          TrainingCheckpoint, which owns the whole world, for that topology.
 
           It is the counterpart of FluidCRMigration, which exists to leave the workload
           running in place. There is deliberately no resume knob here: a resource that
@@ -70,8 +83,10 @@ spec:
             properties:
               appCheckpointTimeoutSeconds:
                 default: 300
-                description: AppCheckpointTimeoutSeconds bounds each in-pod /checkpoint
-                  call.
+                description: |-
+                  AppCheckpointTimeoutSeconds bounds the "fluidcr-ctrl checkpoint --rank all"
+                  exec. The command signals and returns, so this bounds the call itself, not
+                  the checkpoint -- see ParkTimeoutSeconds for that.
                 format: int32
                 minimum: 1
                 type: integer
@@ -81,19 +96,37 @@ spec:
                   API. When empty, the controller resolves it from the
                   "fluidcr.dcnlab.com/container" annotation, or the pod's sole container.
                 type: string
-              ctrlPort:
-                description: |-
-                  CtrlPort overrides the in-pod FluidCR control-API port. When zero, the
-                  controller reads the target container's FLUIDCR_CTRL_PORT environment
-                  variable, falling back to 8298.
-                format: int32
-                maximum: 65535
-                minimum: 0
-                type: integer
               kubeletTimeoutSeconds:
                 default: 600
                 description: KubeletTimeoutSeconds bounds each kubelet CRIU checkpoint
                   call.
+                format: int32
+                minimum: 1
+                type: integer
+              parkLockSlackSeconds:
+                default: 60
+                description: |-
+                  ParkLockSlackSeconds is the tolerance applied when deciding whether the
+                  pod's checkpoint lock belongs to THIS round. A lock older than the round
+                  plus this slack predates it and is ignored, because treating an abandoned
+                  lock as a park would dump a container that never stopped training.
+
+                  The slack absorbs shared-volume mtime granularity and node clock skew, not
+                  a slow checkpoint -- that is what ParkTimeoutSeconds is for. An explicit 0
+                  means no tolerance at all.
+                format: int32
+                minimum: 0
+                type: integer
+              parkTimeoutSeconds:
+                default: 900
+                description: |-
+                  ParkTimeoutSeconds bounds how long the controller waits for the pod to
+                  finish its application checkpoint: state written, GPU released, launcher
+                  parked at its lock. The wait covers a full save of model and optimizer
+                  state to the shared volume, so it is generous by default.
+
+                  Expiring leaves the pod alive and paused with nothing deleted. Release it
+                  with "fluidcr-ctrl resume --all", which also clears the target manifest.
                 format: int32
                 minimum: 1
                 type: integer
@@ -111,9 +144,16 @@ spec:
                 type: integer
               workloadRef:
                 description: |-
-                  WorkloadRef references the workload to checkpoint and then remove. The
-                  controller resolves the workload's pod selector and fans out to every
-                  Running pod it owns; a Pod reference targets that single pod directly.
+                  WorkloadRef references the workload to checkpoint and then remove. A Pod
+                  reference targets that pod; every other kind is resolved through the
+                  workload's own pod selector.
+
+                  The reference must resolve to exactly ONE Running pod -- a Pod, or a
+                  StatefulSet/Deployment/Job scaled to a single replica. A workload with more
+                  Running pods is rejected rather than partly checkpointed: this resource
+                  dumps one container, so a second pod would be left parked with no archive
+                  of its own and the job could not be restored as a whole. Use
+                  TrainingCheckpoint for a multi-rank job.
                 properties:
                   apiVersion:
                     description: APIVersion of the workload, e.g. "apps/v1", "batch/v1"
@@ -150,6 +190,14 @@ spec:
           status:
             description: status defines the observed state of FluidCRCheckpoint
             properties:
+              appCheckpointRequestedTime:
+                description: |-
+                  AppCheckpointRequestedTime is when the checkpoint trigger was delivered. It
+                  bounds the wait for the pod to park and dates the round, so a checkpoint
+                  lock left over from an earlier one is not mistaken for this round's park.
+                  It survives a controller restart, so a resumed round keeps its clock.
+                format: date-time
+                type: string
               completionTime:
                 description: CompletionTime is when the workflow reached a terminal
                   phase.
@@ -241,8 +289,9 @@ spec:
                     set, and which archive to point it at.
                   properties:
                     appCheckpointResult:
-                      description: AppCheckpointResult summarizes the in-pod /checkpoint
-                        response.
+                      description: |-
+                        AppCheckpointResult summarizes what "fluidcr-ctrl checkpoint --rank all"
+                        printed, which is one line per signalled worker PID.
                       type: string
                     checkpointFiles:
                       description: CheckpointFiles lists the CRIU archives produced

@@ -387,6 +387,68 @@ func TestFluidCRRestore_ReadyTimeoutReportsRuntimeError(t *testing.T) {
 	}
 }
 
+// A restore pod that opted into the FluidCR webhook carries fluidcr-inject as
+// an init container, staging the /opt/fluidcr payload the archive expects to
+// find mounted. That container runs before the restored one, so when its image
+// cannot be pulled nothing in ContainerStatuses has a reason yet -- and a
+// timeout that reports only "phase Pending" sends the reader to the archive for
+// a failure the kubelet named on the first attempt.
+func TestFluidCRRestore_ReadyTimeoutReportsInitContainerError(t *testing.T) {
+	fr := newFluidCRRestore()
+	fr.Spec.ReadyTimeoutSeconds = 1
+	stale := metav1.NewTime(time.Now().Add(-time.Hour))
+	fr.Status = fluidcrv1alpha1.FluidCRRestoreStatus{
+		Phase:              fluidcrv1alpha1.FRPhaseWaitingForReady,
+		ObservedGeneration: 1,
+		PodName:            "fluidcr-restore-demo",
+		PodCreatedTime:     &stale,
+	}
+	stuck := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "fluidcr-restore-demo", Namespace: "default",
+			Labels: map[string]string{LabelRestore: "fr"},
+		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "trainer"}}},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodPending,
+			InitContainerStatuses: []corev1.ContainerStatus{{
+				Name: "fluidcr-inject",
+				State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{
+					Reason:  "ImagePullBackOff",
+					Message: `Back-off pulling image "fluidcr/payload:v8"`,
+				}},
+			}},
+			// The restored container has not been attempted yet, which is exactly
+			// why the init container is the only thing that can explain the wait.
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name:  "trainer",
+				State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "PodInitializing"}},
+			}},
+		},
+	}
+	r, c, _ := newFluidCRRestoreReconciler(t, stuck, fr)
+
+	if _, err := r.Reconcile(context.Background(), reconcile.Request{NamespacedName: fluidcrRestoreKey}); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+
+	var got fluidcrv1alpha1.FluidCRRestore
+	if err := c.Get(context.Background(), fluidcrRestoreKey, &got); err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.Status.Phase != fluidcrv1alpha1.FRPhaseFailed {
+		t.Fatalf("phase = %q, want Failed", got.Status.Phase)
+	}
+	if !strings.Contains(got.Status.Message, "ImagePullBackOff") {
+		t.Errorf("message %q drops the init container's explanation", got.Status.Message)
+	}
+	// "init " is what distinguishes the payload image from the trainer image;
+	// both can fail to pull, and only one means the archive was never opened.
+	if !strings.Contains(got.Status.Message, "init fluidcr-inject") {
+		t.Errorf("message %q does not mark the failure as the init container's", got.Status.Message)
+	}
+}
+
 // The restore worked; only the last step did not. The fix is one command, not
 // another round from the archive, and the message has to say so.
 func TestFluidCRRestore_ResumeFailureKeepsThePod(t *testing.T) {

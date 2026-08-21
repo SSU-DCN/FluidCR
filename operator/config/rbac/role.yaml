@@ -16,6 +16,7 @@ rules:
   - ""
   resources:
   - nodes/checkpoint
+  - pods/exec
   verbs:
   - create
 - apiGroups:

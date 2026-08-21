@@ -1,0 +1,82 @@
+
+apiVersion: fluidcr.dcnlab.com/v1alpha1
+kind: FluidCRRestore
+metadata:
+  name: restore-train-whook
+  namespace: fluidcr-demo
+spec:
+  archive:
+    path: /var/lib/kubelet/checkpoints/checkpoint-fluidcr-train-pip-inject-whook_fluidcr-demo-trainer-2026-08-21T22:57:23+09:00.tar
+
+  podName: fluidcr-train-pip-inject-whook-restore
+
+  template:
+    metadata:
+      labels:
+        app: fluidcr-train-pip-inject-whook
+      annotations:
+        fluidcr.dcnlab.com/inject: "true"
+        fluidcr.dcnlab.com/command: "--debug python -u /workspace/train.py"
+
+    spec:
+      runtimeClassName: nvidia-cdi
+      restartPolicy: Never
+      nodeSelector:
+        kubernetes.io/hostname: gpu-1
+
+      resourceClaims:
+        - name: shared-ts-gpu
+          resourceClaimName: shared-time-slicing-gpu
+
+      containers:
+        - name: trainer
+          image: 192.168.40.246:30080/anhvt/raytrain_base:v8
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-u", "/workspace/train.py"]
+
+          resources:
+            claims:
+              - name: shared-ts-gpu
+
+          env:
+            - name: OMP_NUM_THREADS
+              value: "1"
+            - name: PATH
+              value: "/home/ray/anaconda3/bin:/opt/conda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+          # These must match the training pod exactly, same mount paths and same
+          # sources. They were part of the process's mount namespace when CRIU
+          # dumped it, so a missing or moved one fails the restore rather than
+          # degrading it.
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+            - name: checkpoint-storage
+              mountPath: /checkpoint
+
+      volumes:
+        - name: workspace
+          configMap:
+            name: train-script
+        - name: checkpoint-storage
+          persistentVolumeClaim:
+            claimName: fluidcr-checkpoint-shared
+
+  # Everything below is optional and carries the value shown as a CRD default,
+  # so `kubectl get fluidcrrestore <name> -o yaml` always shows what is in
+  # effect.
+  #
+  # resume: true                 # release the checkpoint lock once the pod is
+  #                              # Ready. The restored process comes back PARKED
+  #                              # at the lock it was dumped at, so `false` is
+  #                              # how you inspect a restore before letting it
+  #                              # continue -- then `fluidcr-ctrl resume --all`
+  #                              # from inside the pod finishes the job.
+  # ctrlPort: 8298               # 0/unset reads FLUIDCR_CTRL_PORT from the
+  #                              # template container, then falls back to 8298.
+  #                              # The webhook injects that env, so the template
+  #                              # here does not carry it and the fallback is
+  #                              # what applies.
+  # readyTimeoutSeconds: 900     # covers scheduling, BOTH image pulls (payload
+  #                              # and trainer) and the CRIU restore itself
+  # resumeTimeoutSeconds: 300    # bounds the resume call

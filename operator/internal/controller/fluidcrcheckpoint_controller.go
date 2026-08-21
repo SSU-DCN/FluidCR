@@ -18,8 +18,10 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -31,30 +33,53 @@ import (
 
 	fluidcrv1alpha1 "github.com/lehuannhatrang/fluidcr/operator/api/v1alpha1"
 	"github.com/lehuannhatrang/fluidcr/operator/internal/ctrlapi"
+	"github.com/lehuannhatrang/fluidcr/operator/internal/podexec"
 )
 
 const (
 	defaultFCAppCheckpointTimeoutSec = 300
+	defaultFCParkTimeoutSec          = 900
 	defaultFCKubeletTimeoutSec       = 600
 	defaultFCTeardownTimeoutSec      = 300
+
+	// fcParkPollInterval is how often the round re-asks the pod whether it has
+	// parked. The wait is minutes long, so polling harder only adds exec churn.
+	fcParkPollInterval = 5 * time.Second
+
+	// fcStatusExecTimeout bounds one `fluidcr-ctrl status` call. The command
+	// stats a few files and prints them, so a call that takes longer than this
+	// is a wedged container rather than a slow one.
+	fcStatusExecTimeout = 30 * time.Second
+
+	// ctrlBinary is the in-pod FluidCR control CLI, on PATH in any container the
+	// FluidCR wheel is installed in.
+	ctrlBinary = "fluidcr-ctrl"
 )
+
+// PodExecAPI is the subset of pods/exec the controller uses. Both streams are
+// returned even on error, because `fluidcr-ctrl` prints its diagnosis and then
+// exits non-zero.
+type PodExecAPI interface {
+	Exec(ctx context.Context, namespace, pod, container string, command []string, timeout time.Duration) (stdout, stderr string, err error)
+}
 
 // FluidCRCheckpointReconciler reconciles a FluidCRCheckpoint object.
 type FluidCRCheckpointReconciler struct {
 	client.Client
 	Scheme        *runtime.Scheme
-	CtrlClient    CtrlAPI
+	ExecClient    PodExecAPI
 	KubeletClient KubeletAPI
 }
 
 // +kubebuilder:rbac:groups=fluidcr.dcnlab.com,resources=fluidcrcheckpoints,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=fluidcr.dcnlab.com,resources=fluidcrcheckpoints/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;delete
+// +kubebuilder:rbac:groups="",resources=pods/exec,verbs=create
 // +kubebuilder:rbac:groups="",resources=nodes/checkpoint,verbs=create
 // +kubebuilder:rbac:groups=apps,resources=deployments;statefulsets,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=batch,resources=jobs,verbs=get;list;watch;update;patch
 
-// Reconcile drives a FluidCRCheckpoint through checkpoint-then-remove.
+// Reconcile drives a FluidCRCheckpoint through trigger, park, dump and remove.
 func (r *FluidCRCheckpointReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
@@ -65,9 +90,9 @@ func (r *FluidCRCheckpointReconciler) Reconcile(ctx context.Context, req ctrl.Re
 
 	// No finalizer, on purpose. FluidCRMigration needs one because it owes the
 	// workload a resume; this resource owes it nothing. A round interrupted by a
-	// delete leaves the pods exactly as it found them -- alive, parked at their
-	// locks, still holding their GPUs -- which is what a failure leaves behind too,
-	// and what `fluidcr-ctrl resume --all` exists to undo.
+	// delete leaves the pod exactly as it found it -- alive, parked at its lock,
+	// still holding its GPU -- which is what a failure leaves behind too, and
+	// what `fluidcr-ctrl resume --all` exists to undo.
 	if fc.DeletionTimestamp != nil {
 		return ctrl.Result{}, nil
 	}
@@ -81,53 +106,26 @@ func (r *FluidCRCheckpointReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	return r.reconcileWorkflow(ctx, &fc)
 }
 
-// reconcileWorkflow advances a round through its phases in a single pass,
-// persisting status between phases so a controller restart can resume.
+// reconcileWorkflow advances a round through its steps, persisting status
+// between them so a controller restart resumes where it left off rather than
+// re-running a step that cannot be re-run.
 func (r *FluidCRCheckpointReconciler) reconcileWorkflow(ctx context.Context, fc *fluidcrv1alpha1.FluidCRCheckpoint) (ctrl.Result, error) {
-	log := logf.FromContext(ctx)
-
 	// Re-trigger: a terminal round whose spec advanced starts over.
 	if isCheckpointTerminal(fc.Status.Phase) && fc.Status.ObservedGeneration != fc.Generation {
 		fc.Status = fluidcrv1alpha1.FluidCRCheckpointStatus{}
 	}
 
-	// Past the CRIU dump, the recorded pod list -- not the cluster -- is the
-	// round's record of what it targeted. The pods are being removed on purpose by
-	// then, so resolving the workload again would find nothing eligible and stall
-	// the round in Pending while its own teardown was the reason.
+	// Past the CRIU dump, the recorded pod -- not the cluster -- is the round's
+	// record of what it targeted. The pod is being removed on purpose by then, so
+	// resolving the workload again would find nothing eligible and stall the round
+	// in Pending while its own teardown was the reason.
 	if teardownReached(fc) {
 		return r.teardown(ctx, fc)
 	}
 
-	pods, err := resolveWorkloadPods(ctx, r.Client, fc.Spec.WorkloadRef, fc.Namespace, isRunningPod)
-	if err != nil {
-		// Workload not found yet / transient list error: wait and retry.
-		return r.fcWaiting(ctx, fc, fmt.Sprintf("waiting for workload pods: %v", err))
-	}
-	if len(pods) == 0 {
-		return r.fcWaiting(ctx, fc, "no Running pods found for workload")
-	}
-
-	targets := make([]target, 0, len(pods))
-	for i := range pods {
-		pod := &pods[i]
-		container, err := resolveContainerName(pod, fc.Spec.Container)
-		if err != nil {
-			// Configuration error: terminal, and nothing has been signalled yet.
-			return r.fcFailed(ctx, fc, err.Error())
-		}
-		ps := ensureCheckpointPodStatus(fc, pod.Name, pod.Spec.NodeName, pod.Status.PodIP, container)
-		if ps.Phase == "" {
-			ps.Phase = fluidcrv1alpha1.CheckpointPodPhasePending
-		}
-		targets = append(targets, target{
-			podName:   pod.Name,
-			namespace: pod.Namespace,
-			podIP:     pod.Status.PodIP,
-			hostIP:    pod.Status.HostIP,
-			container: container,
-			port:      resolveCtrlPort(pod, container, fc.Spec.CtrlPort),
-		})
+	pod, container, res, err := r.resolveTarget(ctx, fc)
+	if res != nil || err != nil {
+		return derefResult(res), err
 	}
 
 	if fc.Status.StartTime == nil {
@@ -135,97 +133,315 @@ func (r *FluidCRCheckpointReconciler) reconcileWorkflow(ctx context.Context, fc 
 		fc.Status.StartTime = &now
 	}
 	fc.Status.ObservedGeneration = fc.Generation
+	if ps := ensureCheckpointPodStatus(fc, pod.name, pod.nodeName, pod.podIP, container); ps.Phase == "" {
+		ps.Phase = fluidcrv1alpha1.CheckpointPodPhasePending
+	}
 
-	// Phase 1: application checkpoint. Every pod saves its state, releases its
-	// GPU and parks at its lock.
-	appTargets := filterCheckpointTargets(targets, fc, func(ps *fluidcrv1alpha1.PodCheckpointStatus) bool {
-		return checkpointPodRank(ps.Phase) < checkpointPodRank(fluidcrv1alpha1.CheckpointPodPhaseAppCheckpointed)
-	})
-	if len(appTargets) > 0 {
-		fc.Status.Phase = fluidcrv1alpha1.FCPhaseAppCheckpointing
-		fc.Status.Message = fmt.Sprintf("signalling application checkpoint on %d pod(s)", len(appTargets))
-		if err := r.saveCheckpointStatus(ctx, fc); err != nil {
-			return ctrl.Result{}, err
-		}
-		outcomes := fanOutAppCheckpoint(ctx, r.CtrlClient, appTargets,
-			secondsOrDefault(fc.Spec.AppCheckpointTimeoutSeconds, defaultFCAppCheckpointTimeoutSec))
-		for _, t := range appTargets {
-			ps := checkpointPodStatus(fc, t.podName)
-			oc := outcomes[t.podName]
-			if oc.err != nil {
-				ps.Phase = fluidcrv1alpha1.CheckpointPodPhaseFailed
-				ps.Message = fmt.Sprintf("app checkpoint: %v", oc.err)
-				continue
-			}
-			ps.Phase = fluidcrv1alpha1.CheckpointPodPhaseAppCheckpointed
-			ps.AppCheckpointResult = oc.summary
-			ps.Message = ""
-		}
-		if err := r.saveCheckpointStatus(ctx, fc); err != nil {
-			return ctrl.Result{}, err
+	// Step 1: deliver the trigger. One exec, once, into the one target container.
+	if podPhaseRank(fc, pod.name) < checkpointPodRank(fluidcrv1alpha1.CheckpointPodPhaseAppCheckpointRequested) {
+		if res, err := r.triggerAppCheckpoint(ctx, fc, pod, container); res != nil || err != nil {
+			return derefResult(res), err
 		}
 	}
 
-	// Phase 2: CRIU container checkpoint, all-or-nothing. Skipped entirely if any
-	// pod failed its application checkpoint, since a partial set is not a
-	// consistent picture of the workload.
-	if !anyCheckpointPodFailed(fc) {
-		ckptTargets := filterCheckpointTargets(targets, fc, func(ps *fluidcrv1alpha1.PodCheckpointStatus) bool {
-			return checkpointPodRank(ps.Phase) >= checkpointPodRank(fluidcrv1alpha1.CheckpointPodPhaseAppCheckpointed) &&
-				checkpointPodRank(ps.Phase) < checkpointPodRank(fluidcrv1alpha1.CheckpointPodPhaseContainerCheckpointed)
-		})
-		if len(ckptTargets) > 0 {
-			fc.Status.Phase = fluidcrv1alpha1.FCPhaseContainerCheckpointing
-			fc.Status.Message = fmt.Sprintf("creating CRIU container checkpoint on %d pod(s)", len(ckptTargets))
-			if err := r.saveCheckpointStatus(ctx, fc); err != nil {
-				return ctrl.Result{}, err
-			}
-			outcomes := fanOutContainerCheckpoint(ctx, r.KubeletClient, ckptTargets,
-				secondsOrDefault(fc.Spec.KubeletTimeoutSeconds, defaultFCKubeletTimeoutSec))
-			for _, t := range ckptTargets {
-				ps := checkpointPodStatus(fc, t.podName)
-				oc := outcomes[t.podName]
-				if oc.err != nil {
-					ps.Phase = fluidcrv1alpha1.CheckpointPodPhaseFailed
-					ps.Message = fmt.Sprintf("container checkpoint: %v", oc.err)
-					continue
-				}
-				now := metav1.Now()
-				ps.CheckpointFiles = append(ps.CheckpointFiles, fluidcrv1alpha1.CheckpointFile{
-					ContainerName:  oc.container,
-					FilePath:       oc.path,
-					CheckpointTime: &now,
-				})
-				ps.Phase = fluidcrv1alpha1.CheckpointPodPhaseContainerCheckpointed
-				ps.Message = ""
-				// The archive lives on the node that held the pod, so the path alone
-				// does not say where to look for it.
-				log.Info("CRIU archive written", "pod", t.podName, "node", ps.NodeName,
-					"container", oc.container, "archive", oc.path)
-			}
-			if err := r.saveCheckpointStatus(ctx, fc); err != nil {
-				return ctrl.Result{}, err
-			}
+	// Step 2: wait for the pod to actually park. The trigger returns as soon as
+	// the signal is sent, so dumping on its say-so would archive a container that
+	// still holds its VRAM.
+	if podPhaseRank(fc, pod.name) < checkpointPodRank(fluidcrv1alpha1.CheckpointPodPhaseAppCheckpointed) {
+		if res, err := r.awaitPark(ctx, fc, pod, container); res != nil || err != nil {
+			return derefResult(res), err
 		}
 	}
 
-	// Nothing is removed unless every archive exists. Killing a pod whose dump
-	// failed converts a bad archive into lost work, and killing only the pods that
-	// succeeded leaves a workload nobody can restore as a whole.
-	if anyCheckpointPodFailed(fc) {
-		return r.fcFailed(ctx, fc, "checkpoint failed; see pod statuses"+pausedHint(fc))
+	// Step 3: the CRIU dump.
+	if podPhaseRank(fc, pod.name) < checkpointPodRank(fluidcrv1alpha1.CheckpointPodPhaseContainerCheckpointed) {
+		if res, err := r.dumpContainer(ctx, fc, pod, container); res != nil || err != nil {
+			return derefResult(res), err
+		}
 	}
 
-	// Phase 3: remove the pods, which is what actually frees the devices.
+	// Step 4: remove the pod, which is what actually frees the device.
 	return r.teardown(ctx, fc)
 }
 
-// teardown halts whatever would recreate the target pods, deletes them with
-// grace period zero and waits for the pod objects to disappear.
+// podTarget is the pod facts the round needs after resolution: its identity, the
+// node holding its archive, and the host to ask for the CRIU dump.
+type podTarget struct {
+	namespace string
+	name      string
+	nodeName  string
+	podIP     string
+	hostIP    string
+}
+
+// resolveTarget resolves the workload reference to the single pod this round
+// acts on. A non-nil result means the caller should return it: either the round
+// is waiting for a pod to appear, or it failed on something terminal.
+func (r *FluidCRCheckpointReconciler) resolveTarget(ctx context.Context, fc *fluidcrv1alpha1.FluidCRCheckpoint) (podTarget, string, *ctrl.Result, error) {
+	pods, err := resolveWorkloadPods(ctx, r.Client, fc.Spec.WorkloadRef, fc.Namespace, isRunningPod)
+	if err != nil {
+		// Workload not found yet / transient list error: wait and retry.
+		res, rerr := r.fcWaiting(ctx, fc, fmt.Sprintf("waiting for workload pods: %v", err))
+		return podTarget{}, "", &res, rerr
+	}
+	if len(pods) == 0 {
+		res, rerr := r.fcWaiting(ctx, fc, "no Running pods found for workload")
+		return podTarget{}, "", &res, rerr
+	}
+	if len(pods) > 1 {
+		// Terminal, and nothing has been signalled yet. Checkpointing one of them
+		// would park the rest with no archive of their own, which is a job nobody
+		// can restore as a whole -- a worse outcome than refusing.
+		names := make([]string, 0, len(pods))
+		for i := range pods {
+			names = append(names, pods[i].Name)
+		}
+		res, rerr := r.fcFailed(ctx, fc, fmt.Sprintf(
+			"%s %s has %d Running pods (%s); FluidCRCheckpoint targets a single pod. "+
+				"Scale the workload to one replica, or use TrainingCheckpoint for a multi-rank job",
+			fc.Spec.WorkloadRef.Kind, fc.Spec.WorkloadRef.Name, len(pods), strings.Join(names, ", ")))
+		return podTarget{}, "", &res, rerr
+	}
+
+	pod := &pods[0]
+	container, err := resolveContainerName(pod, fc.Spec.Container)
+	if err != nil {
+		// Configuration error: terminal, and nothing has been signalled yet.
+		res, rerr := r.fcFailed(ctx, fc, err.Error())
+		return podTarget{}, "", &res, rerr
+	}
+	return podTarget{
+		namespace: pod.Namespace,
+		name:      pod.Name,
+		nodeName:  pod.Spec.NodeName,
+		podIP:     pod.Status.PodIP,
+		hostIP:    pod.Status.HostIP,
+	}, container, nil, nil
+}
+
+// triggerAppCheckpoint runs `fluidcr-ctrl checkpoint --rank all` in the target
+// container: the pod saves its state, releases its GPU and parks at its lock.
+//
+// The pod is marked AppCheckpointRequested and the status persisted BEFORE the
+// exec, not after. The trigger advances the shared migration generation and
+// rewrites the target manifest, so delivering it twice is the one mistake this
+// step must never make -- and a controller that dies between the exec and the
+// status write would do exactly that on its next pass. Marking first turns that
+// crash into a park that never arrives, which times out with the pod alive and
+// nothing deleted.
+func (r *FluidCRCheckpointReconciler) triggerAppCheckpoint(ctx context.Context, fc *fluidcrv1alpha1.FluidCRCheckpoint, pod podTarget, container string) (*ctrl.Result, error) {
+	command := []string{ctrlBinary, "checkpoint", "--rank", "all"}
+
+	// Preflight. The shared volume must be clean before a round is declared,
+	// because in single-pod mode the park check has no lock age to test: the pod
+	// has no per-rank directory, so `own_lock` is structurally false and the check
+	// falls back to "a lock exists and no worker holds a GPU". A lock left behind
+	// by an abandoned round satisfies that, so refusing a dirty start is what
+	// makes the fallback mean what it says.
+	//
+	// A status call that fails is not a dirty volume, so it waits rather than
+	// failing: a pod still installing the wheel gets to finish.
+	st, err := r.execStatus(ctx, pod, container)
+	if err != nil {
+		res, rerr := r.fcWaiting(ctx, fc, fmt.Sprintf("preflight status on %s: %v", pod.name, err))
+		return &res, rerr
+	}
+	if stale := st.StaleState(); stale != "" {
+		res, rerr := r.fcFailed(ctx, fc, fmt.Sprintf(
+			"%s reports leftover coordination state before this round started: %s. "+
+				"Clear it with `fluidcr-ctrl resume --all` in the pod, then re-apply. "+
+				"Nothing was signalled", pod.name, stale))
+		return &res, rerr
+	}
+
+	fc.Status.Phase = fluidcrv1alpha1.FCPhaseAppCheckpointing
+	fc.Status.Message = fmt.Sprintf("exec %s in %s (container %s)", strings.Join(command, " "), pod.name, container)
+	now := metav1.Now()
+	fc.Status.AppCheckpointRequestedTime = &now
+	checkpointPodStatus(fc, pod.name).Phase = fluidcrv1alpha1.CheckpointPodPhaseAppCheckpointRequested
+	if err := r.saveCheckpointStatus(ctx, fc); err != nil {
+		return &ctrl.Result{}, err
+	}
+
+	stdout, _, execErr := r.ExecClient.Exec(ctx, pod.namespace, pod.name, container, command,
+		secondsOrDefault(fc.Spec.AppCheckpointTimeoutSeconds, defaultFCAppCheckpointTimeoutSec))
+	// Re-resolved after the save on purpose: a conflict retry replaces the object
+	// the previous pointer came from, so mutations through it would be dropped.
+	ps := checkpointPodStatus(fc, pod.name)
+	if execErr != nil {
+		ps.Phase = fluidcrv1alpha1.CheckpointPodPhaseFailed
+		ps.Message = fmt.Sprintf("app checkpoint: %v", execErr)
+		// The CLI writes the manifest and bumps the generation before it looks for
+		// a worker to signal, so even a failed trigger can leave a target set on
+		// the shared volume. `resume --all` is what clears it.
+		res, rerr := r.fcFailed(ctx, fc, fmt.Sprintf("app checkpoint failed on %s: %v. "+
+			"No pod was deleted. The trigger may still have left a target manifest on the shared volume: "+
+			"clear it with `fluidcr-ctrl resume --all` before starting another round", pod.name, execErr))
+		return &res, rerr
+	}
+
+	ps.AppCheckpointResult = summarizeExecOutput(stdout)
+	ps.Message = "saving state and releasing GPU"
+	if err := r.saveCheckpointStatus(ctx, fc); err != nil {
+		return &ctrl.Result{}, err
+	}
+	// Hand the park its own pass rather than blocking this one: the save takes as
+	// long as the model is large, and a reconcile that sat through it would hold a
+	// worker for minutes and lose its place on a restart.
+	return &ctrl.Result{RequeueAfter: fcParkPollInterval}, nil
+}
+
+// awaitPark polls the pod until it reports the park that belongs to this round:
+// state written, GPU released, launcher waiting at its lock.
+func (r *FluidCRCheckpointReconciler) awaitPark(ctx context.Context, fc *fluidcrv1alpha1.FluidCRCheckpoint, pod podTarget, container string) (*ctrl.Result, error) {
+	fc.Status.Phase = fluidcrv1alpha1.FCPhaseWaitingForPark
+	parkTimeout := secondsOrDefault(fc.Spec.ParkTimeoutSeconds, defaultFCParkTimeoutSec)
+
+	// A field left unset arrives as 0 and the CRD stamps its 60s default, so a 0
+	// read here was written deliberately -- and no tolerance at all is a valid,
+	// strict choice. Reading the field directly is what keeps the two apart.
+	slack := time.Duration(fc.Spec.ParkLockSlackSeconds) * time.Second
+
+	// The lock must belong to THIS round, so its age is measured against how long
+	// ago the round was declared.
+	var elapsed time.Duration
+	if fc.Status.AppCheckpointRequestedTime != nil {
+		elapsed = time.Since(fc.Status.AppCheckpointRequestedTime.Time)
+	}
+
+	st, err := r.execStatus(ctx, pod, container)
+	var detail string
+	switch {
+	case err != nil:
+		// A status call can fail transiently while the worker tears its context
+		// down, so this is only fatal once the round is out of time.
+		detail = err.Error()
+	case !parkedForRound(st, elapsed, slack):
+		detail = parkDetail(st, false)
+	default:
+		ps := checkpointPodStatus(fc, pod.name)
+		ps.Phase = fluidcrv1alpha1.CheckpointPodPhaseAppCheckpointed
+		ps.Message = ""
+		if err := r.saveCheckpointStatus(ctx, fc); err != nil {
+			return &ctrl.Result{}, err
+		}
+		return nil, nil
+	}
+
+	ps := checkpointPodStatus(fc, pod.name)
+	if expired(fc.Status.AppCheckpointRequestedTime, parkTimeout) {
+		ps.Phase = fluidcrv1alpha1.CheckpointPodPhaseFailed
+		ps.Message = "did not park: " + detail
+		res, rerr := r.fcFailed(ctx, fc,
+			fmt.Sprintf("timed out waiting for %s to park: %s%s", pod.name, detail, pausedHint(fc)))
+		return &res, rerr
+	}
+
+	ps.Message = "waiting to park: " + detail
+	fc.Status.Message = fmt.Sprintf("waiting for %s to park: %s", pod.name, detail)
+	if err := r.saveCheckpointStatus(ctx, fc); err != nil {
+		return &ctrl.Result{}, err
+	}
+	return &ctrl.Result{RequeueAfter: fcParkPollInterval}, nil
+}
+
+// dumpContainer asks the kubelet for a CRIU checkpoint of the target container.
+func (r *FluidCRCheckpointReconciler) dumpContainer(ctx context.Context, fc *fluidcrv1alpha1.FluidCRCheckpoint, pod podTarget, container string) (*ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+
+	fc.Status.Phase = fluidcrv1alpha1.FCPhaseContainerCheckpointing
+	fc.Status.Message = fmt.Sprintf("creating CRIU container checkpoint of %s (container %s)", pod.name, container)
+	if err := r.saveCheckpointStatus(ctx, fc); err != nil {
+		return &ctrl.Result{}, err
+	}
+
+	path, err := r.KubeletClient.Checkpoint(ctx, pod.hostIP, pod.namespace, pod.name, container,
+		secondsOrDefault(fc.Spec.KubeletTimeoutSeconds, defaultFCKubeletTimeoutSec))
+	// Re-resolved after the save above, for the same reason as in the trigger.
+	ps := checkpointPodStatus(fc, pod.name)
+	if err != nil {
+		// Nothing is removed unless the archive exists. Killing a pod whose dump
+		// failed converts a bad archive into lost work, and the pod is parked with
+		// its state on disk either way.
+		ps.Phase = fluidcrv1alpha1.CheckpointPodPhaseFailed
+		ps.Message = fmt.Sprintf("container checkpoint: %v", err)
+		res, rerr := r.fcFailed(ctx, fc,
+			fmt.Sprintf("CRIU checkpoint of %s failed: %v%s", pod.name, err, pausedHint(fc)))
+		return &res, rerr
+	}
+
+	now := metav1.Now()
+	ps.CheckpointFiles = append(ps.CheckpointFiles, fluidcrv1alpha1.CheckpointFile{
+		ContainerName:  container,
+		FilePath:       path,
+		CheckpointTime: &now,
+	})
+	ps.Phase = fluidcrv1alpha1.CheckpointPodPhaseContainerCheckpointed
+	ps.Message = ""
+	// The archive lives on the node that held the pod, so the path alone does not
+	// say where to look for it.
+	log.Info("CRIU archive written", "pod", pod.name, "node", ps.NodeName,
+		"container", container, "archive", path)
+
+	if err := r.saveCheckpointStatus(ctx, fc); err != nil {
+		return &ctrl.Result{}, err
+	}
+	return nil, nil
+}
+
+// parkedForRound reports whether the pod has finished its application checkpoint
+// for THIS round: state written, GPU released, launcher waiting at its lock.
+//
+// Which evidence is available depends on how the pod addresses its state. A rank
+// of a distributed job sets FLUIDCR_CHECKPOINT_PATH, so it has a directory of its
+// own and reports own_lock together with that lock's age -- the age is what tells
+// this round's park from an abandoned round's leftovers.
+//
+// A single-pod job sets no such path. Its lock is named after the launcher PID,
+// there is no stable per-pod directory, and ctrl.py reports own_lock as false by
+// construction (`bool(own_dir) and ...`). Reading own_lock there would wait for a
+// field that can never become true. What is left is the global lock list plus the
+// GPU-worker count, which is sound because the trigger refuses to start on a
+// volume that already holds a lock.
+func parkedForRound(st *ctrlapi.Status, elapsed, slack time.Duration) bool {
+	if st.CheckpointDir != "" {
+		return st.ParkedSince(elapsed, slack)
+	}
+	return len(st.Locks) > 0 && st.GPUWorkersAlive == 0
+}
+
+// parkDetail reports what the pod said, naming which of the two checks was used
+// so a stalled round does not look like the other one failing.
+func parkDetail(st *ctrlapi.Status, parked bool) string {
+	if st.CheckpointDir != "" {
+		return fmt.Sprintf("own_lock=%t gpu_workers_alive=%d%s",
+			st.OwnLock, st.GPUWorkersAlive, lockAgeDetail(st, parked))
+	}
+	return fmt.Sprintf("single-pod mode (no per-rank checkpoint dir): locks=%d gpu_workers_alive=%d",
+		len(st.Locks), st.GPUWorkersAlive)
+}
+
+// execStatus reads the pod's control-API snapshot through the CLI, which prints
+// the same payload as GET /status.
+func (r *FluidCRCheckpointReconciler) execStatus(ctx context.Context, pod podTarget, container string) (*ctrlapi.Status, error) {
+	stdout, _, err := r.ExecClient.Exec(ctx, pod.namespace, pod.name, container,
+		[]string{ctrlBinary, "status"}, fcStatusExecTimeout)
+	if err != nil {
+		return nil, err
+	}
+	var st ctrlapi.Status
+	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &st); err != nil {
+		return nil, fmt.Errorf("parsing `%s status` output: %w: %s", ctrlBinary, err, summarizeExecOutput(stdout))
+	}
+	return &st, nil
+}
+
+// teardown halts whatever would recreate the target pod, deletes it with grace
+// period zero and waits for the pod object to disappear.
 //
 // The order matters and the wait matters. Deleting before the owner is halted
-// hands the device straight to a replacement pod; finishing before the objects
-// are gone reports a free GPU that is still claimed by something Terminating.
+// hands the device straight to a replacement pod; finishing before the object is
+// gone reports a free GPU that is still claimed by something Terminating.
 func (r *FluidCRCheckpointReconciler) teardown(ctx context.Context, fc *fluidcrv1alpha1.FluidCRCheckpoint) (ctrl.Result, error) {
 	ns := refNamespace(fc.Spec.WorkloadRef, fc.Namespace)
 
@@ -244,7 +460,7 @@ func (r *FluidCRCheckpointReconciler) teardown(ctx context.Context, fc *fluidcrv
 
 	var waiting []string
 	if err := haltWorkloadOwner(ctx, r.Client, fc.Spec.WorkloadRef, ns); err != nil {
-		// Do not delete a single pod while its owner can still replace it.
+		// Do not delete the pod while its owner can still replace it.
 		waiting = append(waiting, fmt.Sprintf("halting %s %s: %v", fc.Spec.WorkloadRef.Kind, fc.Spec.WorkloadRef.Name, err))
 	} else {
 		for _, ps := range pending {
@@ -291,8 +507,12 @@ func (r *FluidCRCheckpointReconciler) teardown(ctx context.Context, fc *fluidcrv
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *FluidCRCheckpointReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	if r.CtrlClient == nil {
-		r.CtrlClient = ctrlapi.NewClient()
+	if r.ExecClient == nil {
+		execClient, err := podexec.NewClient(mgr.GetConfig())
+		if err != nil {
+			return fmt.Errorf("building pod exec client: %w", err)
+		}
+		r.ExecClient = execClient
 	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&fluidcrv1alpha1.FluidCRCheckpoint{}).
@@ -312,10 +532,6 @@ func checkpointCompletedMessage(fc *fluidcrv1alpha1.FluidCRCheckpoint) string {
 // archiveHint names the CRIU archives the round wrote. The paths are the only way
 // back to the work, so a terminal message that omits them sends the reader digging
 // through status.pods[].checkpointFiles[] for the one thing they came for.
-//
-// A single pod is reported as a bare path, since the resource already says which
-// pod it targeted; a fan-out is reported as "pod=path" because one path per rank
-// is no use unless you can tell the ranks apart.
 func archiveHint(fc *fluidcrv1alpha1.FluidCRCheckpoint) string {
 	type archive struct{ pod, path string }
 	var found []archive
@@ -403,6 +619,32 @@ func (r *FluidCRCheckpointReconciler) saveCheckpointStatus(ctx context.Context, 
 
 // ---- helpers ----
 
+// derefResult unwraps an optional step result. A step returns nil to mean "carry
+// on in this pass", which is not the same as an empty result -- that would stop
+// the round without requeueing it.
+func derefResult(res *ctrl.Result) ctrl.Result {
+	if res == nil {
+		return ctrl.Result{}
+	}
+	return *res
+}
+
+// summarizeExecOutput folds command output into one status-field line.
+func summarizeExecOutput(out string) string {
+	var lines []string
+	for _, l := range strings.Split(out, "\n") {
+		if t := strings.TrimSpace(l); t != "" {
+			lines = append(lines, t)
+		}
+	}
+	s := strings.Join(lines, "; ")
+	const max = 256
+	if len(s) > max {
+		return s[:max] + "..."
+	}
+	return s
+}
+
 func setCheckpointCondition(fc *fluidcrv1alpha1.FluidCRCheckpoint, status metav1.ConditionStatus, reason, msg string) {
 	meta.SetStatusCondition(&fc.Status.Conditions, metav1.Condition{
 		Type:               conditionReady,
@@ -432,6 +674,11 @@ func ensureCheckpointPodStatus(fc *fluidcrv1alpha1.FluidCRCheckpoint, podName, n
 	return &fc.Status.Pods[len(fc.Status.Pods)-1]
 }
 
+// checkpointPodStatus finds the recorded status of one pod, or nil.
+//
+// Always resolved fresh rather than held: saveCheckpointStatus replaces the whole
+// object on a conflict retry, so a pointer that outlives a save points into a
+// slice nothing will persist.
 func checkpointPodStatus(fc *fluidcrv1alpha1.FluidCRCheckpoint, podName string) *fluidcrv1alpha1.PodCheckpointStatus {
 	for i := range fc.Status.Pods {
 		if fc.Status.Pods[i].PodName == podName {
@@ -441,15 +688,12 @@ func checkpointPodStatus(fc *fluidcrv1alpha1.FluidCRCheckpoint, podName string) 
 	return nil
 }
 
-func filterCheckpointTargets(targets []target, fc *fluidcrv1alpha1.FluidCRCheckpoint, keep func(*fluidcrv1alpha1.PodCheckpointStatus) bool) []target {
-	var out []target
-	for _, t := range targets {
-		ps := checkpointPodStatus(fc, t.podName)
-		if ps != nil && keep(ps) {
-			out = append(out, t)
-		}
+// podPhaseRank is how far the recorded pod has got, for the step guards.
+func podPhaseRank(fc *fluidcrv1alpha1.FluidCRCheckpoint, podName string) int {
+	if ps := checkpointPodStatus(fc, podName); ps != nil {
+		return checkpointPodRank(ps.Phase)
 	}
-	return out
+	return 0
 }
 
 // checkpointPodsAwaitingDeletion returns the recorded pods whose objects are not
@@ -482,18 +726,9 @@ func teardownReached(fc *fluidcrv1alpha1.FluidCRCheckpoint) bool {
 	return true
 }
 
-func anyCheckpointPodFailed(fc *fluidcrv1alpha1.FluidCRCheckpoint) bool {
-	for i := range fc.Status.Pods {
-		if fc.Status.Pods[i].Phase == fluidcrv1alpha1.CheckpointPodPhaseFailed {
-			return true
-		}
-	}
-	return false
-}
-
 // pausedHint explains what a failed round left behind, and is only appended once
-// some pod actually took its application checkpoint -- that call is what parks a
-// process at its lock, so a round that failed before it left nothing to release.
+// the trigger was actually delivered -- that call is what parks a process at its
+// lock, so a round that failed before it left nothing to release.
 func pausedHint(fc *fluidcrv1alpha1.FluidCRCheckpoint) string {
 	for i := range fc.Status.Pods {
 		if fc.Status.Pods[i].AppCheckpointResult != "" {
@@ -507,12 +742,14 @@ func pausedHint(fc *fluidcrv1alpha1.FluidCRCheckpoint) string {
 
 func checkpointPodRank(p fluidcrv1alpha1.CheckpointPodPhase) int {
 	switch p {
-	case fluidcrv1alpha1.CheckpointPodPhaseAppCheckpointed:
+	case fluidcrv1alpha1.CheckpointPodPhaseAppCheckpointRequested:
 		return 1
-	case fluidcrv1alpha1.CheckpointPodPhaseContainerCheckpointed:
+	case fluidcrv1alpha1.CheckpointPodPhaseAppCheckpointed:
 		return 2
-	case fluidcrv1alpha1.CheckpointPodPhaseDeleted:
+	case fluidcrv1alpha1.CheckpointPodPhaseContainerCheckpointed:
 		return 3
+	case fluidcrv1alpha1.CheckpointPodPhaseDeleted:
+		return 4
 	case fluidcrv1alpha1.CheckpointPodPhaseFailed:
 		return -1
 	default:

@@ -322,18 +322,34 @@ func (r *FluidCRRestoreReconciler) waitReady(ctx context.Context, fr *fluidcrv1a
 // error naming the mount, device or kernel feature the node could not provide.
 // Without it the resource reports "not Ready" for a failure the node explained
 // in full.
+//
+// Init containers are read first, and not as an afterthought: a restore pod
+// that opted into the FluidCR webhook comes back with fluidcr-inject prepended,
+// staging the /opt/fluidcr payload the archive expects to find mounted. That
+// init container runs BEFORE the restored container, so when it cannot pull its
+// payload image nothing in ContainerStatuses has a reason yet -- the pod simply
+// sits in Pending until readyTimeoutSeconds expires, and the round reports a
+// timeout for an image pull the kubelet named on the first attempt.
 func restoreFailureDetail(pod *corev1.Pod) string {
 	var parts []string
-	for i := range pod.Status.ContainerStatuses {
-		cs := &pod.Status.ContainerStatuses[i]
-		switch {
-		case cs.State.Waiting != nil && cs.State.Waiting.Reason != "":
-			parts = append(parts, fmt.Sprintf("%s: %s: %s", cs.Name, cs.State.Waiting.Reason, cs.State.Waiting.Message))
-		case cs.State.Terminated != nil && cs.State.Terminated.Reason != "":
-			parts = append(parts, fmt.Sprintf("%s: %s (exit %d): %s",
-				cs.Name, cs.State.Terminated.Reason, cs.State.Terminated.ExitCode, cs.State.Terminated.Message))
+	collect := func(statuses []corev1.ContainerStatus, kind string) {
+		for i := range statuses {
+			cs := &statuses[i]
+			switch {
+			case cs.State.Waiting != nil && cs.State.Waiting.Reason != "":
+				parts = append(parts, fmt.Sprintf("%s%s: %s: %s", kind, cs.Name, cs.State.Waiting.Reason, cs.State.Waiting.Message))
+			case cs.State.Terminated != nil && cs.State.Terminated.Reason != "":
+				parts = append(parts, fmt.Sprintf("%s%s: %s (exit %d): %s",
+					kind, cs.Name, cs.State.Terminated.Reason, cs.State.Terminated.ExitCode, cs.State.Terminated.Message))
+			}
 		}
 	}
+	// The "init " prefix is what tells the two apart in the message. Both can
+	// carry ImagePullBackOff for different images, and only one of them means
+	// the archive was never opened.
+	collect(pod.Status.InitContainerStatuses, "init ")
+	collect(pod.Status.ContainerStatuses, "")
+
 	if len(parts) == 0 {
 		if pod.Status.Message != "" {
 			return "; " + pod.Status.Message

@@ -27,9 +27,14 @@ const (
 	// FCPhasePending means the target pods are not checkpointable yet, usually
 	// because they are not Running.
 	FCPhasePending FluidCRCheckpointPhase = "Pending"
-	// FCPhaseAppCheckpointing means the in-pod control API has been asked to take
-	// an application-level checkpoint.
+	// FCPhaseAppCheckpointing means the controller has run
+	// "fluidcr-ctrl checkpoint --rank all" in the target container.
 	FCPhaseAppCheckpointing FluidCRCheckpointPhase = "AppCheckpointing"
+	// FCPhaseWaitingForPark means the trigger was delivered and the controller is
+	// polling the pod until it has saved its state and released its GPU. The
+	// trigger returns as soon as the signal is sent, so this wait -- not the
+	// trigger -- is what makes the CRIU dump safe.
+	FCPhaseWaitingForPark FluidCRCheckpointPhase = "WaitingForPark"
 	// FCPhaseContainerCheckpointing means the controller is invoking the kubelet
 	// CRIU checkpoint API for the target containers.
 	FCPhaseContainerCheckpointing FluidCRCheckpointPhase = "ContainerCheckpointing"
@@ -50,6 +55,12 @@ type CheckpointPodPhase string
 const (
 	// CheckpointPodPhasePending means no step has completed for this pod yet.
 	CheckpointPodPhasePending CheckpointPodPhase = "Pending"
+	// CheckpointPodPhaseAppCheckpointRequested means the checkpoint trigger was
+	// delivered to the pod. It is recorded BEFORE the exec so a controller that
+	// dies mid-call cannot deliver it twice: the trigger advances the shared
+	// migration generation and rewrites the target manifest, so a second delivery
+	// would leave the job's other ranks rendezvousing on stale keys.
+	CheckpointPodPhaseAppCheckpointRequested CheckpointPodPhase = "AppCheckpointRequested"
 	// CheckpointPodPhaseAppCheckpointed means the application checkpoint
 	// succeeded: the pod's state is on the shared volume and its process is
 	// parked at its lock with the GPU released.
@@ -65,9 +76,16 @@ const (
 
 // FluidCRCheckpointSpec defines the desired state of FluidCRCheckpoint.
 type FluidCRCheckpointSpec struct {
-	// WorkloadRef references the workload to checkpoint and then remove. The
-	// controller resolves the workload's pod selector and fans out to every
-	// Running pod it owns; a Pod reference targets that single pod directly.
+	// WorkloadRef references the workload to checkpoint and then remove. A Pod
+	// reference targets that pod; every other kind is resolved through the
+	// workload's own pod selector.
+	//
+	// The reference must resolve to exactly ONE Running pod -- a Pod, or a
+	// StatefulSet/Deployment/Job scaled to a single replica. A workload with more
+	// Running pods is rejected rather than partly checkpointed: this resource
+	// dumps one container, so a second pod would be left parked with no archive
+	// of its own and the job could not be restored as a whole. Use
+	// TrainingCheckpoint for a multi-rank job.
 	// +required
 	WorkloadRef WorkloadReference `json:"workloadRef"`
 
@@ -77,19 +95,38 @@ type FluidCRCheckpointSpec struct {
 	// +optional
 	Container string `json:"container,omitempty"`
 
-	// CtrlPort overrides the in-pod FluidCR control-API port. When zero, the
-	// controller reads the target container's FLUIDCR_CTRL_PORT environment
-	// variable, falling back to 8298.
-	// +kubebuilder:validation:Minimum=0
-	// +kubebuilder:validation:Maximum=65535
-	// +optional
-	CtrlPort int32 `json:"ctrlPort,omitempty"`
-
-	// AppCheckpointTimeoutSeconds bounds each in-pod /checkpoint call.
+	// AppCheckpointTimeoutSeconds bounds the "fluidcr-ctrl checkpoint --rank all"
+	// exec. The command signals and returns, so this bounds the call itself, not
+	// the checkpoint -- see ParkTimeoutSeconds for that.
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:default=300
 	// +optional
 	AppCheckpointTimeoutSeconds int32 `json:"appCheckpointTimeoutSeconds,omitempty"`
+
+	// ParkTimeoutSeconds bounds how long the controller waits for the pod to
+	// finish its application checkpoint: state written, GPU released, launcher
+	// parked at its lock. The wait covers a full save of model and optimizer
+	// state to the shared volume, so it is generous by default.
+	//
+	// Expiring leaves the pod alive and paused with nothing deleted. Release it
+	// with "fluidcr-ctrl resume --all", which also clears the target manifest.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:default=900
+	// +optional
+	ParkTimeoutSeconds int32 `json:"parkTimeoutSeconds,omitempty"`
+
+	// ParkLockSlackSeconds is the tolerance applied when deciding whether the
+	// pod's checkpoint lock belongs to THIS round. A lock older than the round
+	// plus this slack predates it and is ignored, because treating an abandoned
+	// lock as a park would dump a container that never stopped training.
+	//
+	// The slack absorbs shared-volume mtime granularity and node clock skew, not
+	// a slow checkpoint -- that is what ParkTimeoutSeconds is for. An explicit 0
+	// means no tolerance at all.
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:default=60
+	// +optional
+	ParkLockSlackSeconds int32 `json:"parkLockSlackSeconds,omitempty"`
 
 	// KubeletTimeoutSeconds bounds each kubelet CRIU checkpoint call.
 	// +kubebuilder:validation:Minimum=1
@@ -135,7 +172,8 @@ type PodCheckpointStatus struct {
 	// +optional
 	Phase CheckpointPodPhase `json:"phase,omitempty"`
 
-	// AppCheckpointResult summarizes the in-pod /checkpoint response.
+	// AppCheckpointResult summarizes what "fluidcr-ctrl checkpoint --rank all"
+	// printed, which is one line per signalled worker PID.
 	// +optional
 	AppCheckpointResult string `json:"appCheckpointResult,omitempty"`
 
@@ -165,6 +203,13 @@ type FluidCRCheckpointStatus struct {
 	// StartTime is when the workflow started.
 	// +optional
 	StartTime *metav1.Time `json:"startTime,omitempty"`
+
+	// AppCheckpointRequestedTime is when the checkpoint trigger was delivered. It
+	// bounds the wait for the pod to park and dates the round, so a checkpoint
+	// lock left over from an earlier one is not mistaken for this round's park.
+	// It survives a controller restart, so a resumed round keeps its clock.
+	// +optional
+	AppCheckpointRequestedTime *metav1.Time `json:"appCheckpointRequestedTime,omitempty"`
 
 	// TeardownStartedTime is when the controller began removing the pods. It
 	// bounds the wait for them to disappear, and it survives a controller
@@ -198,10 +243,23 @@ type FluidCRCheckpointStatus struct {
 // +kubebuilder:printcolumn:name="Message",type=string,JSONPath=`.status.message`,priority=1
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
-// FluidCRCheckpoint is the Schema for the fluidcrcheckpoints API. It takes an
-// application-level checkpoint of a workload, dumps its container with CRIU, and
-// then removes the pod so the devices it held -- GPUs above all -- are free for
+// FluidCRCheckpoint is the Schema for the fluidcrcheckpoints API. Given one pod,
+// it runs "fluidcr-ctrl checkpoint --rank all" inside it, waits for the pod to
+// save its state and release its GPU, dumps the container with CRIU, and then
+// removes the pod so the devices it held -- GPUs above all -- are free for
 // something else to claim.
+//
+// The trigger is delivered ONCE, by exec into the one target container. That is
+// not a shortcut: the in-pod CLI advances the shared migration generation and
+// writes the target manifest to the shared volume before signalling, and
+// all_reduce propagates "pending" to every rank of the job. Triggering per pod
+// would rewrite that manifest once per pod and bump the generation repeatedly,
+// leaving survivors rebuilding on the outgoing generation's rendezvous keys.
+//
+// The corollary is a limit worth knowing: a multi-rank job spread across several
+// single-replica workloads has every rank park, while this resource only dumps
+// and removes its own pod. The other ranks stay paused with no archive. Use
+// TrainingCheckpoint, which owns the whole world, for that topology.
 //
 // It is the counterpart of FluidCRMigration, which exists to leave the workload
 // running in place. There is deliberately no resume knob here: a resource that

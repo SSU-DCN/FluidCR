@@ -195,10 +195,11 @@ func main() {
 		setupLog.Error(err, "Failed to create controller", "controller", "fluidcrmigration")
 		os.Exit(1)
 	}
+	// No CtrlClient: this controller drives the in-pod CLI through pods/exec, and
+	// SetupWithManager builds that client from the manager's REST config.
 	if err := (&controller.FluidCRCheckpointReconciler{
 		Client:        mgr.GetClient(),
 		Scheme:        mgr.GetScheme(),
-		CtrlClient:    ctrlapi.NewClient(),
 		KubeletClient: kubeletClient,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "fluidcrcheckpoint")

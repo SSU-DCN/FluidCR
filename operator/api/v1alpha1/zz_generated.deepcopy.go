@@ -156,6 +156,10 @@ func (in *FluidCRCheckpointStatus) DeepCopyInto(out *FluidCRCheckpointStatus) {
 		in, out := &in.StartTime, &out.StartTime
 		*out = (*in).DeepCopy()
 	}
+	if in.AppCheckpointRequestedTime != nil {
+		in, out := &in.AppCheckpointRequestedTime, &out.AppCheckpointRequestedTime
+		*out = (*in).DeepCopy()
+	}
 	if in.TeardownStartedTime != nil {
 		in, out := &in.TeardownStartedTime, &out.TeardownStartedTime
 		*out = (*in).DeepCopy()

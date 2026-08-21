@@ -29,6 +29,18 @@ spec:
         value: "1"
       - name: PATH
         value: "/home/ray/anaconda3/bin:/opt/conda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+      ###
+      - name: GLIBC_TUNABLES
+        value: "glibc.cpu.hwcaps=-AVX512F,-AVX512BW,-AVX512CD,-AVX512DQ,-AVX512VL,-AVX512_VBMI,-AVX512_VBMI2,-AVX512_VNNI,-AVX512_BITALG,-AVX512_VPOPCNTDQ,-AVX512_IFMA,-AVX512_BF16,-AVX512_FP16"
+      - name: ATEN_CPU_CAPABILITY
+        value: "avx2"
+      - name: MKL_ENABLE_INSTRUCTIONS
+        value: "AVX2"
+      - name: OPENBLAS_CORETYPE
+        value: "Haswell"
+      - name: NPY_DISABLE_CPU_FEATURES
+        value: "AVX512F AVX512CD AVX512_SKX AVX512_CLX AVX512_CNL AVX512_ICL"
+      ###
         
     volumeMounts:
       - name: workspace

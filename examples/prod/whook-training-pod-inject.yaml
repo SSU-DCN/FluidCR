@@ -5,6 +5,8 @@ metadata:
   namespace: fluidcr-demo
   annotations:
     fluidcr.dcnlab.com/inject: "true"
+    # Wraps the launcher with --debug so [FluidCR] / [Launcher] logs are not QUIET.
+    fluidcr.dcnlab.com/command: "--debug python -u /workspace/train.py"
 
 spec:
   runtimeClassName: nvidia-cdi

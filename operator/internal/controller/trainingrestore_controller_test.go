@@ -1056,8 +1056,9 @@ func TestTrainingRestore_PlacementAppliesNodeSelectorAndClaim(t *testing.T) {
 	}
 }
 
-// Naming another host does not move the rank: the archive is on one node's disk.
-// Refused up front, because applied it would only make the pod unschedulable.
+// Naming another host without saying where the archive is readable there does not
+// move the rank: the archive is on one node's disk and nothing stages it. Refused
+// up front, because applied it would only make the pod unschedulable.
 func TestTrainingRestore_PlacementCannotNameAnotherNode(t *testing.T) {
 	s := newTestScheme(t)
 	tr := newTrainingRestore()
@@ -1081,6 +1082,11 @@ func TestTrainingRestore_PlacementCannotNameAnotherNode(t *testing.T) {
 	}
 	if !strings.Contains(got.Status.Message, nodeGPU1) {
 		t.Errorf("message = %q, want it to name the node holding the archive", got.Status.Message)
+	}
+	// The refusal has to name the one field that would make the move legitimate,
+	// or it reads as "moving is impossible" when it is now merely unstated.
+	if !strings.Contains(got.Status.Message, "archivePath") {
+		t.Errorf("message = %q, want it to point at placements[].archivePath", got.Status.Message)
 	}
 	if n := replicasOf(t, c, "fluidcr-ddp-rank1"); n != 0 {
 		t.Errorf("replicas = %d, want 0: nothing may be scaled on a config error", n)
@@ -1150,5 +1156,148 @@ func TestTrainingRestore_UnchangedClaimTemplateIsNotWarnedAbout(t *testing.T) {
 	}
 	if rs := restoreRankStatus(&got, 1); rs == nil || rs.Warning != "" {
 		t.Errorf("rank 1 warning = %q, want none: nothing about the claim changed", rs.Warning)
+	}
+}
+
+// The path a placement names replaces the one the dump recorded, without moving
+// the rank: the annotation carries it and the archive's own node still holds the
+// pin. Unverifiable by definition, so it has to be reported. Asserted on the
+// staging pass, because Cleanup strips both again once the rank is back.
+func TestTrainingRestore_PlacementArchivePathOverridesTheAnnotation(t *testing.T) {
+	const staged = "/checkpoint/archives/rank1-step500.tar"
+	s := newTestScheme(t)
+	tr := newTrainingRestore()
+	tr.Finalizers = []string{TrainingRestoreFinalizer}
+	tr.Spec.Placements = []fluidcrv1alpha1.RankPlacement{{
+		Rank:        1,
+		ArchivePath: staged,
+	}}
+	c := newRestoreClient(t,
+		completedCheckpoint(1),
+		gpuNode(nodeGPU1, nil),
+		newRankStatefulSet(0), scaledDownStatefulSet(1),
+		readyRankPod(0, "10.0.0.10", "gpu-0"), tr,
+	)
+	fc := &fakeTrainingCtrl{}
+	r := &TrainingRestoreReconciler{Client: c, Scheme: s, CtrlClient: fc}
+
+	if _, err := r.Reconcile(context.Background(), reconcile.Request{NamespacedName: trainingRestoreKey}); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+
+	tmpl := templateOf(t, c, "fluidcr-ddp-rank1")
+	if v := tmpl.Annotations[RestoreAnnotationPrefix+"trainer"]; v != staged {
+		t.Errorf("restore annotation = %q, want the placement's path %q", v, staged)
+	}
+	// Nothing about the node changed: an archive under a different name is still
+	// only readable where it was written unless the caller moves the rank too.
+	if v := tmpl.Spec.NodeSelector[HostnameLabelKey]; v != nodeGPU1 {
+		t.Errorf("%s = %q, want the archive's own node %q", HostnameLabelKey, v, nodeGPU1)
+	}
+
+	var got fluidcrv1alpha1.TrainingRestore
+	if err := c.Get(context.Background(), trainingRestoreKey, &got); err != nil {
+		t.Fatalf("get trainingrestore: %v", err)
+	}
+	rs := restoreRankStatus(&got, 1)
+	if rs == nil || rs.ArchivePath != staged {
+		t.Fatalf("status archivePath = %+v, want %q", rs, staged)
+	}
+	if !strings.Contains(rs.Warning, "nothing verifies") {
+		t.Errorf("rank 1 warning = %q, want the unverifiable path reported", rs.Warning)
+	}
+}
+
+// A path is what makes another node possible, because it is the caller stating
+// that the archive is readable there. With one, the rank is pinned where it was
+// sent instead of where it was dumped, and the round completes.
+func TestTrainingRestore_PlacementArchivePathUnlocksAnotherNode(t *testing.T) {
+	const shared = "/checkpoint/archives/rank1.tar"
+	s := newTestScheme(t)
+	tr := newTrainingRestore()
+	tr.Finalizers = []string{TrainingRestoreFinalizer}
+	tr.Spec.Placements = []fluidcrv1alpha1.RankPlacement{{
+		Rank:         1,
+		NodeSelector: map[string]string{HostnameLabelKey: "gpu-3"},
+		ArchivePath:  shared,
+	}}
+	c := newRestoreClient(t,
+		completedCheckpoint(1),
+		gpuNode(nodeGPU1, nil), gpuNode("gpu-3", nil),
+		newRankStatefulSet(0), scaledDownStatefulSet(1),
+		readyRankPod(0, "10.0.0.10", "gpu-0"), tr,
+	)
+	fc := &fakeTrainingCtrl{}
+	r := &TrainingRestoreReconciler{Client: c, Scheme: s, CtrlClient: fc}
+
+	// The staging pass: what the runtime will act on has to say gpu-3 and the
+	// path readable there, not the node that wrote the archive.
+	if _, err := r.Reconcile(context.Background(), reconcile.Request{NamespacedName: trainingRestoreKey}); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	tmpl := templateOf(t, c, "fluidcr-ddp-rank1")
+	if v := tmpl.Spec.NodeSelector[HostnameLabelKey]; v != "gpu-3" {
+		t.Errorf("%s = %q, want the rank pinned where it was sent", HostnameLabelKey, v)
+	}
+	if v := tmpl.Annotations[RestoreAnnotationPrefix+"trainer"]; v != shared {
+		t.Errorf("restore annotation = %q, want the path readable on gpu-3", v)
+	}
+
+	got := driveTrainingRestore(t, r, c, 10)
+
+	if got.Status.Phase != fluidcrv1alpha1.TRPhaseCompleted {
+		t.Fatalf("phase = %q, want Completed (message: %s)", got.Status.Phase, got.Status.Message)
+	}
+	rs := restoreRankStatus(&got, 1)
+	if rs == nil || rs.NodeName != "gpu-3" {
+		t.Fatalf("status = %+v, want the rank recorded on gpu-3", rs)
+	}
+	// A move across machines is the case that fails inside CRIU rather than in
+	// scheduling, so it is stated rather than checked.
+	if !strings.Contains(rs.Warning, nodeGPU1) || !strings.Contains(rs.Warning, "gpu-3") {
+		t.Errorf("rank 1 warning = %q, want the move reported", rs.Warning)
+	}
+	if _, resumes := fc.snapshot(); len(resumes) != 1 {
+		t.Errorf("resume calls = %v, want exactly one", resumes)
+	}
+}
+
+// The rest of the selector is still checked, now against the node the rank is
+// actually restored on: a shared archive says nothing about that node's GPU.
+func TestTrainingRestore_PlacementArchivePathStillChecksTheTargetNodeLabels(t *testing.T) {
+	s := newTestScheme(t)
+	tr := newTrainingRestore()
+	tr.Spec.Placements = []fluidcrv1alpha1.RankPlacement{{
+		Rank: 1,
+		NodeSelector: map[string]string{
+			HostnameLabelKey:         "gpu-3",
+			"nvidia.com/gpu.product": "Tesla-V100-PCIE-32GB",
+		},
+		ArchivePath: "/checkpoint/archives/rank1.tar",
+	}}
+	c := newRestoreClient(t,
+		completedCheckpoint(1),
+		gpuNode(nodeGPU1, map[string]string{"nvidia.com/gpu.product": "Tesla-V100-PCIE-32GB"}),
+		gpuNode("gpu-3", map[string]string{"nvidia.com/gpu.product": "NVIDIA-GeForce-RTX-5090"}),
+		newRankStatefulSet(0), scaledDownStatefulSet(1),
+		readyRankPod(0, "10.0.0.10", "gpu-0"), tr,
+	)
+	fc := &fakeTrainingCtrl{}
+	r := &TrainingRestoreReconciler{Client: c, Scheme: s, CtrlClient: fc}
+
+	got := driveTrainingRestore(t, r, c, 3)
+
+	if got.Status.Phase != fluidcrv1alpha1.TRPhaseFailed {
+		t.Fatalf("phase = %q, want Failed", got.Status.Phase)
+	}
+	if !strings.Contains(got.Status.Message, "gpu-3") ||
+		!strings.Contains(got.Status.Message, "nvidia.com/gpu.product") {
+		t.Errorf("message = %q, want the target node and the label it lacks", got.Status.Message)
+	}
+	if n := replicasOf(t, c, "fluidcr-ddp-rank1"); n != 0 {
+		t.Errorf("replicas = %d, want 0: nothing may be scaled on a config error", n)
+	}
+	if _, resumes := fc.snapshot(); len(resumes) != 0 {
+		t.Errorf("resume calls = %v, want none", resumes)
 	}
 }

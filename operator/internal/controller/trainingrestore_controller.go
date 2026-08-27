@@ -82,12 +82,21 @@ type restoreTarget struct {
 	rank int32
 	// stsName is the StatefulSet this rank is restored into: the one that
 	// checkpointed it, or the spec.placements entry that replaced it.
-	stsName     string
-	container   string
+	stsName   string
+	container string
+	// archivePath is the archive this rank is actually restored from: the one the
+	// dump recorded, or the spec.placements entry that named another.
 	archivePath string
-	// archiveNode is the node holding the archive, and therefore the only node
-	// this rank can be restored on.
+	// pathFromPlacement means archivePath came from the caller rather than the
+	// checkpoint, so nothing has verified that the file exists.
+	pathFromPlacement bool
+	// archiveNode is the node that produced the archive, and therefore the only
+	// node holding it unless the caller says otherwise.
 	archiveNode string
+	// restoreNode is the node this rank is pinned to. It is archiveNode unless a
+	// placement named both another host and an archivePath readable there, which
+	// is the only way the archive can be read off the node that wrote it.
+	restoreNode string
 	// placement is the caller's entry for this rank, or nil.
 	placement *fluidcrv1alpha1.RankPlacement
 }
@@ -294,9 +303,31 @@ func buildRestoreTargets(tr *fluidcrv1alpha1.TrainingRestore, tc *fluidcrv1alpha
 		}
 		claimedBy[stsName] = rank
 
+		// The archive the dump wrote is the default and the only path anything has
+		// verified. A placement may name another, which is also the assertion that
+		// the archive is readable off the node that produced it.
+		archivePath := cs.ArchivePath
+		pathFromPlacement := false
+		if placement != nil && placement.ArchivePath != "" {
+			archivePath = placement.ArchivePath
+			pathFromPlacement = true
+		}
+		restoreNode := cs.NodeName
+		if placement != nil {
+			if host, ok := placement.NodeSelector[HostnameLabelKey]; ok && host != cs.NodeName {
+				if !pathFromPlacement {
+					return nil, fmt.Errorf("placement for rank %d asks for %s=%s, but that rank's archive was "+
+						"written on %s and nothing stages it across nodes: give placements[].archivePath the path "+
+						"the archive is readable at on %s, or drop the selector and let the rank come back where "+
+						"it was dumped", rank, HostnameLabelKey, host, cs.NodeName, host)
+				}
+				restoreNode = host
+			}
+		}
+
 		rs := restoreRankStatus(tr, rank)
 		rs.StatefulSetName = stsName
-		rs.ArchivePath = cs.ArchivePath
+		rs.ArchivePath = archivePath
 		if rs.Phase == "" {
 			rs.Phase = fluidcrv1alpha1.RankRestorePhasePending
 		}
@@ -310,12 +341,14 @@ func buildRestoreTargets(tr *fluidcrv1alpha1.TrainingRestore, tc *fluidcrv1alpha
 		}
 
 		targets = append(targets, restoreTarget{
-			rank:        rank,
-			stsName:     stsName,
-			container:   cs.ContainerName,
-			archivePath: cs.ArchivePath,
-			archiveNode: cs.NodeName,
-			placement:   placement,
+			rank:              rank,
+			stsName:           stsName,
+			container:         cs.ContainerName,
+			archivePath:       archivePath,
+			pathFromPlacement: pathFromPlacement,
+			archiveNode:       cs.NodeName,
+			restoreNode:       restoreNode,
+			placement:         placement,
 		})
 	}
 
@@ -422,8 +455,8 @@ func (r *TrainingRestoreReconciler) prepareTemplate(ctx context.Context, tc *flu
 	tmpl.Annotations[key] = t.archivePath
 	rs.AppliedAnnotation = key
 
-	// Pin to the node holding the archive. nodeSelector, never spec.nodeName:
-	// nodeName bypasses the scheduler, and DRA allocates
+	// Pin to the node the archive is being read on. nodeSelector, never
+	// spec.nodeName: nodeName bypasses the scheduler, and DRA allocates
 	// ResourceClaimTemplate-derived claims during scheduling, so the kubelet
 	// would wait forever for a claim nobody created.
 	if tmpl.Spec.NodeSelector == nil {
@@ -431,19 +464,41 @@ func (r *TrainingRestoreReconciler) prepareTemplate(ctx context.Context, tc *flu
 	}
 	switch existing, ok := tmpl.Spec.NodeSelector[HostnameLabelKey]; {
 	case !ok:
-		tmpl.Spec.NodeSelector[HostnameLabelKey] = t.archiveNode
+		tmpl.Spec.NodeSelector[HostnameLabelKey] = t.restoreNode
 		// Only a key this controller introduced may be deleted later.
 		rs.AppliedNodeSelectorKeys = []string{HostnameLabelKey}
-	case existing != t.archiveNode:
-		// The template pins the rank somewhere else. The archive wins for the
-		// length of the restore -- it is the only node that can read it -- but the
-		// old value is recorded so cleanup gives the rank its original home back
-		// instead of renailing it here forever.
-		tmpl.Spec.NodeSelector[HostnameLabelKey] = t.archiveNode
+	case existing != t.restoreNode:
+		// The template pins the rank somewhere else. The node that can read the
+		// archive wins for the length of the restore, but the old value is recorded
+		// so cleanup gives the rank its original home back instead of renailing it
+		// here forever.
+		tmpl.Spec.NodeSelector[HostnameLabelKey] = t.restoreNode
 		rs.OverwrittenNodeSelector = map[string]string{HostnameLabelKey: existing}
 		warnings = append(warnings, fmt.Sprintf(
 			"pinned to %s to read the archive, replacing the template's %s=%s, which cleanup restores",
-			t.archiveNode, HostnameLabelKey, existing))
+			t.restoreNode, HostnameLabelKey, existing))
+	}
+
+	// A path the caller supplied is the one thing here nothing has checked: the
+	// controller reads Kubernetes objects, not node filesystems, so a file that is
+	// absent where the pod lands only speaks up as a container-create failure
+	// halfway through the round. Say so once, on the rank, where the readiness
+	// timeout will later be read.
+	if t.pathFromPlacement {
+		recorded := ""
+		if cs := checkpointRankStatus(tc, t.rank); cs != nil {
+			recorded = cs.ArchivePath
+		}
+		warnings = append(warnings, fmt.Sprintf(
+			"restoring from the placement's archivePath %q instead of the %q the dump recorded; nothing verifies "+
+				"that file exists on %s, and a path that is not there fails the CRIU restore at container create",
+			t.archivePath, recorded, t.restoreNode))
+	}
+	if t.restoreNode != t.archiveNode {
+		warnings = append(warnings, fmt.Sprintf(
+			"moved off %s, the node that dumped this rank, onto %s: beyond the archive being readable there, a "+
+				"restore across machines also needs a compatible GPU and kernel, and a mismatch fails the restore "+
+				"rather than moving the rank", t.archiveNode, t.restoreNode))
 	}
 
 	return strings.Join(warnings, "; "), r.Patch(ctx, &sts, patch)
@@ -494,34 +549,34 @@ func checkRestoreTemplate(tmpl *corev1.PodTemplateSpec, t restoreTarget, tc *flu
 	return nil
 }
 
-// checkPlacementReachesArchive refuses a nodeSelector the archive's node cannot
-// satisfy. Nothing about a restore can move the checkpoint: it exists on exactly
-// one node, so a selector naming another host -- or a GPU that host does not have
-// -- does not send the rank elsewhere, it only makes the pod unschedulable and
-// the round die at the readiness timeout with nothing saying why.
+// checkPlacementReachesArchive refuses a nodeSelector the node reading the archive
+// cannot satisfy. That node is the one that dumped the rank, unless the placement
+// named another host together with an archivePath readable there -- a choice
+// buildRestoreTargets has already accepted or refused, since a move without a path
+// is a move to a node that cannot read the checkpoint.
+//
+// What is left to check is the rest of the selector: a GPU label the target node
+// does not carry does not send the rank to hardware that has one, it only makes
+// the pod unschedulable and the round die at the readiness timeout with nothing
+// saying why.
 func (r *TrainingRestoreReconciler) checkPlacementReachesArchive(ctx context.Context, t restoreTarget) error {
 	sel := t.placement.NodeSelector
-	if host, ok := sel[HostnameLabelKey]; ok && host != t.archiveNode {
-		return fmt.Errorf("placement for rank %d asks for %s=%s, but its archive exists only on %s, which produced "+
-			"it: a CRIU restore reads the archive from that node's own disk, so the rank cannot come back anywhere else",
-			t.rank, HostnameLabelKey, host, t.archiveNode)
-	}
 
 	var node corev1.Node
-	if err := r.Get(ctx, types.NamespacedName{Name: t.archiveNode}, &node); err != nil {
-		return fmt.Errorf("reading node %s, which holds rank %d's archive: %w", t.archiveNode, t.rank, err)
+	if err := r.Get(ctx, types.NamespacedName{Name: t.restoreNode}, &node); err != nil {
+		return fmt.Errorf("reading node %s, where rank %d is being restored: %w", t.restoreNode, t.rank, err)
 	}
 	for key, want := range sel {
 		got, ok := node.Labels[key]
 		if !ok {
-			return fmt.Errorf("placement for rank %d asks for %s=%s, but node %s -- the only node holding that "+
-				"rank's archive -- has no %s label, so the pod would never be scheduled",
-				t.rank, key, want, t.archiveNode, key)
+			return fmt.Errorf("placement for rank %d asks for %s=%s, but node %s -- the node that rank's archive "+
+				"is read on -- has no %s label, so the pod would never be scheduled",
+				t.rank, key, want, t.restoreNode, key)
 		}
 		if got != want {
-			return fmt.Errorf("placement for rank %d asks for %s=%s, but node %s -- the only node holding that "+
-				"rank's archive -- has %s=%s, so the pod would never be scheduled",
-				t.rank, key, want, t.archiveNode, key, got)
+			return fmt.Errorf("placement for rank %d asks for %s=%s, but node %s -- the node that rank's archive "+
+				"is read on -- has %s=%s, so the pod would never be scheduled",
+				t.rank, key, want, t.restoreNode, key, got)
 		}
 	}
 	return nil

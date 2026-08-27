@@ -94,11 +94,18 @@ type CheckpointReference struct {
 // sandbox that process lands in: labels, volumes, /dev/shm, resource claims,
 // limits, runtime class.
 //
-// ONE CONSTRAINT IS NOT NEGOTIABLE. The checkpoint is the archive and the archive
-// exists only on the node that produced it, so the restored pod has to be
-// scheduled onto that node. A NodeSelector that cannot be satisfied there is
-// rejected rather than applied, because the alternative is a pod that stays
-// Pending until the readiness timeout with nothing saying why.
+// THE ARCHIVE DECIDES THE NODE, UNLESS YOU SAY WHERE IT IS. The checkpoint is the
+// archive, and a dump writes it to one node's disk, so by default the restored pod
+// has to be scheduled onto the node that produced it: a NodeSelector that node
+// cannot satisfy is rejected rather than applied, because the alternative is a pod
+// that stays Pending until the readiness timeout with nothing saying why.
+//
+// ArchivePath is the escape hatch, and the only one: naming a path is how a caller
+// states that the archive is readable somewhere the dump did not put it -- shared
+// storage staged under the same path on every node, for instance. Moving a rank to
+// another host therefore takes BOTH a NodeSelector naming that host and an
+// ArchivePath valid there, and moving it without a path is refused rather than
+// attempted.
 type RankPlacement struct {
 	// Rank this placement applies to.
 	// +required
@@ -149,6 +156,25 @@ type RankPlacement struct {
 	// pretending to know which of the two it is.
 	// +optional
 	ResourceClaimTemplateName string `json:"resourceClaimTemplateName,omitempty"`
+
+	// ArchivePath overrides the archive this rank is restored from. Empty -- the
+	// normal case -- takes the path the dump recorded in the checkpoint's
+	// status.ranks[].archivePath, which is the only place that path is authored, so
+	// restating it here buys nothing and can only be wrong.
+	//
+	// It becomes NEW information in exactly one situation: the archive is readable
+	// somewhere the dump did not put it, and this rank is being sent there. Setting
+	// it is therefore also the assertion that unlocks a NodeSelector naming another
+	// host -- without a path, such a selector is refused, because nothing stages an
+	// archive across nodes on its own.
+	//
+	// Nothing can verify the file: the controller reads Kubernetes objects, not node
+	// filesystems, so a path that is not there where the pod lands surfaces as a
+	// container-create failure during the CRIU restore. A path taken from here is
+	// always reported in status.ranks[].warning for that reason.
+	// +kubebuilder:validation:Pattern=`^/`
+	// +optional
+	ArchivePath string `json:"archivePath,omitempty"`
 }
 
 // TrainingRestoreSpec defines the desired state of TrainingRestore.
@@ -165,9 +191,11 @@ type TrainingRestoreSpec struct {
 	Ranks []int32 `json:"ranks,omitempty"`
 
 	// Placements say, per rank, which resource that rank comes back into and what
-	// that resource asks for: the StatefulSet, its nodeSelector, and the
-	// ResourceClaimTemplate behind its GPU. A rank with no entry goes back into
-	// the StatefulSet that checkpointed it, unchanged.
+	// that resource asks for: the StatefulSet, its nodeSelector, the
+	// ResourceClaimTemplate behind its GPU, and -- only when the archive is not
+	// where the dump left it -- the archive path itself. A rank with no entry goes
+	// back into the StatefulSet that checkpointed it, unchanged, restored from the
+	// archive the checkpoint recorded.
 	//
 	// Keyed by rank, so one rank cannot be sent to two places. Two ranks may not
 	// name the same StatefulSet either: it runs a single pod, so the second rank

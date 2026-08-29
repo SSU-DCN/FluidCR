@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fluidcr"
-version = "0.3.5"
+version = "0.3.6"
 description = "FluidCR: Heterogeneous GPU Migration framework for deep learning (PyTorch today, TensorFlow-ready)"
 readme = "README.md"
 requires-python = ">=3.6"
@@ -38,4 +38,9 @@ py-modules = ["sitecustomize"]
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["fluidcr*"]
+
+# _bootstrap is a data directory, not a package: it must stay importable-as-a-
+# path-entry with nothing in it but sitecustomize.py (see fluidcr/launcher.py).
+[tool.setuptools.package-data]
+fluidcr = ["_bootstrap/sitecustomize.py"]
 

@@ -35,8 +35,14 @@ else:
 # Lock file always lives next to the checkpoint.
 LOCK_PATH: str = os.path.join(os.path.dirname(CHECKPOINT_PATH), "lock")
 
-# Directory that contains sitecustomize.py (this script lives beside it).
-_PAYLOAD_DIR: str = os.path.dirname(os.path.abspath(__file__))
+# Directory prepended to the Worker's PYTHONPATH so the interpreter auto-imports
+# FluidCR's sitecustomize.py. It holds that single file on purpose: PYTHONPATH
+# outranks the standard library, which is what beats the empty sitecustomize.py
+# Debian-based interpreters ship inside the stdlib directory, but also means
+# every other name in here would shadow a stdlib module in the Worker. Pointing
+# this at the package directory or at site-packages is therefore wrong in both
+# directions -- see fluidcr/_bootstrap/sitecustomize.py.
+_PAYLOAD_DIR: str = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_bootstrap")
 
 # Global debug flag controlled by the ``--debug`` CLI option.
 DEBUG: bool = False

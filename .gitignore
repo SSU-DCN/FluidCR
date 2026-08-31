@@ -2,3 +2,8 @@ __pycache__/
 dist
 *.egg-info/
 .pytest_cache/
+
+# live pod snapshots containing real CODER_AGENT_TOKEN values
+examples/vscode/pod-godebug.yaml
+examples/vscode/pod-godebug.yaml.live
+examples/vscode/restore-pod-vscode.yaml

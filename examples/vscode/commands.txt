@@ -6,5 +6,102 @@ fluidcr-launcher --debug python -u /home/coder/workspace/train.py
 
 kubectl exec -n anhvt-dcn-ssu-ac-kr coder-anhvt-anhvt-vscode -- fluidcr-ctrl checkpoint --rank all
 
-
 kubectl exec -n anhvt-dcn-ssu-ac-kr coder-anhvt-anhvt-vscode -- fluidcr-ctrl resume --all
+
+
+khi người dùng gõ command trong VSCode (ví dụ: python train.py), bên dưới backend có thể chèn trước command "fluidcr ..."
+
+
+
+
+
+
+
+
+NS=anhvt-dcn-ssu-ac-kr
+P=coder-anhvt-anhvt-vscode
+S=/tmp/claude-1000/-home-ubuntu-anhvt-code-FluidCR/be491f2d-42dd-4924-88c4-e7f74f7fc819/scratchpad
+
+# 1) gỡ ownerReferences để configmap sống sót qua lần xoá pod
+for c in $(kubectl get cm -n $NS -o name | grep shared-gpu); do
+  kubectl patch -n $NS $c --type=json -p '[{"op":"remove","path":"/metadata/ownerReferences"}]'
+done
+
+# 2) lưu spec MỚI (suffix configmap đã đổi thành 852wr8r) + chèn GODEBUG
+kubectl get pod -n $NS $P -o yaml > $S/pod-orig.yaml
+python3 - <<PY
+import yaml
+d = yaml.safe_load(open("$S/pod-orig.yaml"))
+for k in ("uid","resourceVersion","creationTimestamp","managedFields","selfLink","generation"):
+    d["metadata"].pop(k, None)
+d.pop("status", None)
+env = d["spec"]["containers"][0].setdefault("env", [])
+env[:] = [e for e in env if e.get("name") != "GODEBUG"]
+env.append({"name": "GODEBUG", "value": "multipathtcp=0"})
+yaml.safe_dump(d, open("$S/pod-test.yaml","w"))
+PY
+
+# 3) thay pod
+kubectl delete pod -n $NS $P
+kubectl create -f $S/pod-test.yaml
+kubectl wait --for=condition=Ready pod/$P -n $NS --timeout=300s
+
+
+
+
+
+NS=anhvt-dcn-ssu-ac-kr
+P=coder-anhvt-anhvt-vscode
+S=/tmp/claude-1000/-home-ubuntu-anhvt-code-FluidCR/be491f2d-42dd-4924-88c4-e7f74f7fc819/scratchpad
+
+kubectl get pod -n $NS $P -o yaml > $S/pod-orig.yaml
+python3 - <<PY
+import yaml
+d = yaml.safe_load(open("$S/pod-orig.yaml"))
+for k in ("uid","resourceVersion","creationTimestamp","managedFields","selfLink","generation"):
+    d["metadata"].pop(k, None)
+d.pop("status", None)
+env = d["spec"]["containers"][0].setdefault("env", [])
+want = {"GODEBUG": "multipathtcp=0", "UV_USE_IO_URING": "0"}
+env[:] = [e for e in env if e.get("name") not in want]
+env.extend({"name": k, "value": v} for k, v in want.items())
+yaml.safe_dump(d, open("$S/pod-test.yaml","w"))
+PY
+
+kubectl delete pod -n $NS $P
+kubectl create -f $S/pod-test.yaml
+kubectl wait --for=condition=Ready pod/$P -n $NS --timeout=300s
+
+
+
+
+
+kubectl exec -n $NS $P -c dev -- sh -c 'echo "$GODEBUG | $UV_USE_IO_URING"'
+for p in $(pgrep -f "vscode-server.*server/node"); do sudo grep -c io_uring /proc/$p/maps; done
+
+
+Trainer đang là con của terminal VSCode — fluidcr-launcher (141091) có PPid 136663 là bash --init-file của VSCode. Nên không thể tắt VSCode server để né io_uring: tắt là training chết theo. Lần chạy tới nên khởi động bằng setsid để tách khỏi terminal.
+
+Có thể còn blocker thứ ba. CRIU dừng ở tiến trình đầu tiên gặp vấn đề, nên các tiến trình chưa được duyệt vẫn là ẩn số. Cách đọc thì đã cố định: sudo grep "Error (" /tmp/criu.log | grep -v cuda_plugin | tail. Các dòng cuda_plugin: Could not find restore thread là nhiễu vô hại, bỏ qua.
+
+Mỗi công cụ sống trong container workspace lại mang thêm một tính năng mà CRIU không nuốt được — agent Go mang MPTCP, VSCode mang io_uring. Đây chính là lý do đường fluidcr-ctrl checkpoint trong container gọn hơn hẳn nếu mục tiêu cuối là migrate job training.
+
+
+
+
+
+NS=anhvt-dcn-ssu-ac-kr; P=coder-anhvt-anhvt-vscode
+
+sudo sysctl -w kernel.io_uring_disabled=2
+
+# đóng cửa sổ VS Code remote, rồi ép server respawn
+kubectl exec -n $NS $P -c dev -- sh -c 'pkill -f "vscode-server/cli/servers"'
+# kết nối lại VS Code
+
+# kiểm tra: phải ra 0 hết
+for p in $(pgrep -f "vscode-server/cli/servers.*server/node"); do sudo grep -c io_uring /proc/$p/maps; done
+
+# chạy lại training TÁCH khỏi terminal VS Code
+kubectl exec -n $NS $P -c dev -- sh -c 'cd /home/coder/workspace && setsid nohup fluidcr-launcher --debug python -u train.py > /tmp/train.log 2>&1 &'
+
+./checkpoint-pod-vscode.sh     # chạy một lần, đợi

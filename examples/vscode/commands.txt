@@ -1,0 +1,10 @@
+coder login http://192.168.40.246:32272
+
+pip install --no-index dist/fluidcr-*.whl
+
+fluidcr-launcher --debug python -u /home/coder/workspace/train.py
+
+kubectl exec -n anhvt-dcn-ssu-ac-kr coder-anhvt-anhvt-vscode -- fluidcr-ctrl checkpoint --rank all
+
+
+kubectl exec -n anhvt-dcn-ssu-ac-kr coder-anhvt-anhvt-vscode -- fluidcr-ctrl resume --all

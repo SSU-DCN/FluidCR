@@ -244,8 +244,53 @@ def test_no_replay_cell_is_not_re_executed_after_migration():
         assert len(_read_lines(marker)) == 1, _read_lines(marker)
 
 
+def test_a_single_interrupt_keeps_following_without_losing_output():
+    """One Ctrl-C must not end the cell, and must not rewind the stream.
+
+    Detaching ends the cell's execution, and an execution that has ended cannot
+    be resumed after a migration -- the restored kernel has nothing in flight to
+    carry on streaming into. Shutting a kernel down delivers an interrupt, so a
+    single one has to be harmless.
+    """
+    with _Harness() as h:
+        h.session.start(wait=_WORKER_START_TIMEOUT)
+
+        loop = (
+            "import time\n"
+            "for i in range(12):\n"
+            "    print('step', i, flush=True)\n"
+            "    time.sleep(0.1)\n"
+            "print('LOOP_DONE', flush=True)\n"
+        )
+        job_id = h.session.submit(loop, tag="train")["job_id"]
+
+        collected = []
+        interrupts = []
+
+        def _writer(text):
+            collected.append(text)
+            if not interrupts:
+                interrupts.append(True)
+                raise KeyboardInterrupt()
+
+        result = h.session.follow(
+            job_id, offset=0, writer=_writer, notify=lambda text: None
+        )
+
+        assert result.get("detached") is not True, result
+        assert result["status"] == STATUS_DONE, result
+
+        output = "".join(collected)
+        assert "LOOP_DONE" in output, output
+        # The interrupt landed after an emit; resuming from a stale offset would
+        # show the same step twice.
+        for index in range(12):
+            marker = "step %d\n" % index
+            assert output.count(marker) == 1, (marker, output)
+
+
 def test_interrupt_while_following_detaches_without_killing_the_job():
-    """Ctrl-C on a following cell must detach, not stop the training.
+    """A second Ctrl-C detaches, and detaching must not stop the training.
 
     A notebook runs cells serially, so a long follow blocks every other cell --
     the only way out is the interrupt button. Forwarding that to the worker would

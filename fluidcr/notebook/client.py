@@ -55,6 +55,10 @@ _FOLLOW_INTERVAL = 0.15
 # Delay between polls while waiting for a worker to appear or come back.
 _WAIT_INTERVAL = 0.5
 
+# A second interrupt within this many seconds detaches from a job. A single one
+# does not: see :meth:`NotebookSession.follow`.
+_DETACH_INTERRUPT_WINDOW = 5.0
+
 
 class SessionError(Exception):
     """Raised for unrecoverable session problems (worker refuses to start)."""
@@ -99,6 +103,8 @@ class NotebookSession(object):
         self.session = session or SessionPaths.from_env()
         self.session.ensure_dirs()
         self._proc = None  # type: Optional[subprocess.Popen]
+        # Byte offset the current follow() has already emitted; see follow().
+        self._follow_offset = 0
 
     # -- launcher lifecycle -------------------------------------------------
 
@@ -362,12 +368,20 @@ class NotebookSession(object):
         Survives the worker being killed and respawned for migration: output is
         read from a file by offset, so the stream simply pauses and resumes.
 
-        A ``KeyboardInterrupt`` (the notebook's interrupt button) detaches: it stops
-        following and leaves the job running on the worker. It deliberately does
-        NOT interrupt the training. Detaching is recoverable -- reattach with
-        ``%fluidcr follow`` -- whereas killing a training run is not, and the two
-        are indistinguishable from a single key press. Use ``%fluidcr interrupt``
-        to actually stop the work.
+        A single ``KeyboardInterrupt`` does not end the cell. It never interrupts
+        the training either: it prints how to detach and keeps following.
+
+        Detaching ends the cell's execution, and an execution that has ended
+        cannot be resumed. That matters because a cell has to still be in flight
+        when the pod is checkpointed for the restored kernel to carry on
+        streaming into it. A stray interrupt -- and shutting a kernel down
+        delivers one -- would otherwise quietly cost the session that ability,
+        with nothing to show for it but a cell stuck on ``[*]`` after the
+        restore. Requiring a second interrupt within
+        ``_DETACH_INTERRUPT_WINDOW`` seconds keeps the escape from a blocking
+        follow while making the accidental case harmless.
+
+        Use ``%fluidcr interrupt`` to actually stop the work.
         """
         emit = writer or (lambda text: sys.stdout.write(text))
         note = notify or (lambda text: sys.stdout.write(text))
@@ -375,6 +389,11 @@ class NotebookSession(object):
         deadline = None if timeout is None else time.time() + timeout
         migration_deadline = None  # type: Optional[float]
         announced_migration = False
+        last_interrupt = None  # type: Optional[float]
+
+        # _follow_once publishes its progress here so an interrupt in the middle
+        # of a poll does not rewind the stream and re-emit output already shown.
+        self._follow_offset = offset
 
         while True:
             try:
@@ -387,19 +406,31 @@ class NotebookSession(object):
                 announced_migration = again.announced_migration
                 migration_deadline = again.migration_deadline
             except KeyboardInterrupt:
-                # Detach, do not interrupt the work. See the docstring.
+                offset = self._follow_offset
+                now = time.time()
+                if (
+                    last_interrupt is not None
+                    and now - last_interrupt <= _DETACH_INTERRUPT_WINDOW
+                ):
+                    note(
+                        "\n[FluidCR] detached from %s; it is still running on "
+                        "the worker.\n"
+                        "          reattach: %%fluidcr follow\n"
+                        "          stop it : %%fluidcr interrupt\n" % job_id
+                    )
+                    return {
+                        "status": STATUS_RUNNING,
+                        "offset": offset,
+                        "detail": self.job_status(job_id) or {},
+                        "detached": True,
+                    }
+                last_interrupt = now
                 note(
-                    "\n[FluidCR] detached from %s; it is still running on the "
-                    "worker.\n"
-                    "          reattach: %%fluidcr follow\n"
-                    "          stop it : %%fluidcr interrupt\n" % job_id
+                    "\n[FluidCR] still following %s; the job was not touched.\n"
+                    "          interrupt again within %ds to detach\n"
+                    "          stop the job    : %%fluidcr interrupt\n"
+                    % (job_id, int(_DETACH_INTERRUPT_WINDOW))
                 )
-                return {
-                    "status": STATUS_RUNNING,
-                    "offset": offset,
-                    "detail": self.job_status(job_id) or {},
-                    "detached": True,
-                }
 
     def _follow_once(
         self,
@@ -419,6 +450,7 @@ class NotebookSession(object):
         Raises :class:`_KeepFollowing` to continue, returns to finish.
         """
         text, offset = self._read_output(job_id, offset)
+        self._follow_offset = offset
         if text:
             emit(text)
 
@@ -428,6 +460,7 @@ class NotebookSession(object):
         if state in TERMINAL_STATUSES:
             # Final drain: the worker may have appended after our read.
             text, offset = self._read_output(job_id, offset)
+            self._follow_offset = offset
             if text:
                 emit(text)
             return {"status": state, "offset": offset, "detail": status}

@@ -11,7 +11,7 @@ import sys
 import threading
 import types
 import weakref
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from fluidcr._config import CHECKPOINT_PATH, log, warn
 from fluidcr.backends import AbstractBackend, register
@@ -39,6 +39,12 @@ _saved_epoch: int = 0
 # range() patch: only patch the first matching range(stop) call (see option 3).
 _epoch_range_patch_consumed: bool = False
 
+# Monotonically increasing counter bumped on every tracked optimizer.step().
+# Each optimizer records the tick of its last step and the tick it was created
+# at, which is what tells a finished training run apart from the running one --
+# see _current_run_optimizers().
+_step_tick: int = 0
+
 # For Hugging Face Trainer: optimizer steps -> batches (step_count * gradient_accumulation_steps).
 _gradient_accumulation_steps: int = 1
 
@@ -55,6 +61,46 @@ def _live_refs(ref_list: List[weakref.ref]) -> List[Any]:
         if obj is not None:
             alive.append(obj)
     return alive
+
+
+def _current_run_optimizers(optimizers: List[Any]) -> Tuple[List[Any], int]:
+    """Return (optimizers of the run that is training, index of the current one).
+
+    A script process trains once, so the first optimizer it creates is the only
+    one and this is a no-op. A notebook worker is long-lived: it runs the
+    training cell again whenever the user re-runs it, and once more for every
+    replay after a migration. Each run builds its own optimizer, and the step()
+    wrapper makes every optimizer part of a reference cycle, so the finished
+    run's optimizer is still tracked when the next one starts.
+
+    Saving the finished run's position instead of the live one is not a cosmetic
+    error: on resume the epoch loop either runs zero iterations (saved epoch is
+    past the end) or re-trains batches the checkpoint already covers.
+
+    An optimizer belongs to the current run when it has stepped since the
+    current optimizer was created. That keeps every optimizer of a multi-model
+    setup (a GAN steps its two optimizers in turn, so each one steps after the
+    other was built) and drops the ones left behind by an earlier run.
+    """
+    if not optimizers:
+        return [], 0
+
+    ticks = [getattr(opt, "_fluidcr_tick", 0) for opt in optimizers]
+    current = max(range(len(ticks)), key=lambda i: ticks[i])
+    if not ticks[current]:
+        # Nothing has trained yet; keep every optimizer, as before.
+        return list(optimizers), 0
+
+    born = getattr(optimizers[current], "_fluidcr_born", 0)
+    run: List[Any] = []
+    position = 0
+    for idx, opt in enumerate(optimizers):
+        if idx != current and ticks[idx] <= born:
+            continue
+        if idx == current:
+            position = len(run)
+        run.append(opt)
+    return run, position
 
 
 def _unwrap_model(model: Any) -> Any:
@@ -207,15 +253,16 @@ def _save_checkpoint(path: str) -> None:
     import torch
 
     models = _root_models()
-    optimizers = _live_refs(_tracked_optimizers)
+    optimizers, current = _current_run_optimizers(_live_refs(_tracked_optimizers))
 
     step_counts = [getattr(opt, "_fluidcr_step", 0) for opt in optimizers]
-    global_step = step_counts[0] if step_counts else 0
+    global_step = step_counts[current] if step_counts else 0
 
     payload: Dict[str, Any] = {
         "models": [],
         "optimizers": [],
         "step_counts": step_counts,
+        "current_optimizer": current,
         "rng_states": _collect_rng_states(),
     }
 
@@ -574,14 +621,20 @@ def _apply_patches(_module: Any) -> None:
 
         # Per-instance step() wrapper for step counting
         self._fluidcr_step = 0  # type: ignore[attr-defined]
+        self._fluidcr_tick = 0  # type: ignore[attr-defined]
+        self._fluidcr_born = _step_tick  # type: ignore[attr-defined]
         _orig_step = self.step
 
         # Must remain a bound method: PyTorch LRScheduler (LambdaLR, etc.) uses
         # optimizer.step.__func__ when wrapping step; assigning a plain function
         # breaks with AttributeError on newer torch.
         def _counted_step(opt: optim.Optimizer, *a: Any, **kw: Any) -> Any:
+            global _step_tick
+
             result = _orig_step(*a, **kw)
             opt._fluidcr_step += 1  # type: ignore[attr-defined]
+            _step_tick += 1
+            opt._fluidcr_tick = _step_tick  # type: ignore[attr-defined]
             # Coordinated-checkpoint rendezvous: a lockstep point across all
             # ranks where the backward all-reduce is done and no training
             # collective is in flight (no-op unless FLUIDCR_DISTRIBUTED=1).
@@ -629,8 +682,8 @@ class PyTorchBackend(AbstractBackend):
     def global_step(self, optimizer: Any = None) -> int:
         if optimizer is not None:
             return getattr(optimizer, "_fluidcr_step", 0)
-        live = _live_refs(_tracked_optimizers)
-        return getattr(live[0], "_fluidcr_step", 0) if live else 0
+        live, current = _current_run_optimizers(_live_refs(_tracked_optimizers))
+        return getattr(live[current], "_fluidcr_step", 0) if live else 0
 
     def set_steps_per_epoch(self, n: int) -> None:
         set_steps_per_epoch(n)

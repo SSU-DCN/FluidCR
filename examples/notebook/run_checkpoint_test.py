@@ -47,6 +47,10 @@ DEFAULT_STEP_LOG = "/checkpoint/demo-steps.txt"
 
 KERNEL_LABEL = "component=kernel"
 
+# How long to wait for the respawned worker to replay its way back to the
+# interrupted cell and announce the resume.
+_MARKER_TIMEOUT = 180.0
+
 _PASS = "PASS"
 _FAIL = "FAIL"
 _INFO = "info"
@@ -259,6 +263,22 @@ class Session(object):
             time.sleep(1)
         return False
 
+    def wait_for_output(self, job_id: str, needle: str, timeout: float) -> str:
+        """Poll a job's output until *needle* shows up, or the timeout expires.
+
+        A respawned worker replays the recorded cells in order, so the resume
+        marker for the interrupted cell only appears once the cells before it
+        have been re-run. Waiting for the generation to change is not enough.
+        """
+        deadline = time.time() + timeout
+        output = ""
+        while time.time() < deadline:
+            output = self.job_output(job_id)
+            if needle in output:
+                return output
+            time.sleep(2)
+        return output
+
     def wait_for_generation(self, previous: int, timeout: float) -> Optional[int]:
         deadline = time.time() + timeout
         while time.time() < deadline:
@@ -306,13 +326,22 @@ def print_status(session: Session) -> None:
         print("  demo steps   : %d logged, last=%s" % (len(steps), steps[-1]))
 
 
+def _run_start(steps: List[Tuple[int, int]]) -> int:
+    """Index at which the current pass over the dataset began."""
+    for index in range(len(steps) - 1, -1, -1):
+        if steps[index] == (0, 0):
+            return index
+    return 0
+
+
 def report_resume(session: Session, checks: Checks, job_id: str, generation: int,
                   steps_before: List[Tuple[int, int]]) -> None:
     """Check that the interrupted cell resumed rather than restarted."""
-    output = session.job_output(job_id)
+    marker = "resumed on worker generation %d" % generation
+    output = session.wait_for_output(job_id, marker, _MARKER_TIMEOUT)
 
     checks.record(
-        "resumed on worker generation %d" % generation in output,
+        marker in output,
         "worker announced the resume in the cell output",
     )
 
@@ -331,7 +360,12 @@ def report_resume(session: Session, checks: Checks, job_id: str, generation: int
     )
 
     # The decisive one: a restart-from-zero would train batch 0 of epoch 0 twice.
-    duplicates = [pair for pair in set(steps_after) if steps_after.count(pair) > 1]
+    # The step log sits on the checkpoint volume and is never truncated, so
+    # compare only the run under test -- it began at the last (0, 0) logged
+    # before the checkpoint was taken. A restart after the resume adds a second
+    # (0, 0) inside that window, which is exactly what this check is for.
+    run = steps_after[_run_start(steps_before):]
+    duplicates = [pair for pair in set(run) if run.count(pair) > 1]
     checks.record(
         not duplicates,
         "no (epoch, step) was trained twice -- the loop resumed, not restarted",

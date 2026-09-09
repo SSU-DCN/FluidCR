@@ -13,7 +13,7 @@ CONTAINER=dev
 OUT=/home/ubuntu/anhvt/code/FluidCR/examples/vscode/restore-pod-vscode.yaml
 
 # The checkpoint to restore from — edit after every new checkpoint.
-TAR=/var/lib/kubelet/checkpoints/checkpoint-coder-anhvt-anhvt-vscode_anhvt-dcn-ssu-ac-kr-dev-2026-09-01T22:27:32+09:00.tar
+TAR=/var/lib/kubelet/checkpoints/checkpoint-coder-anhvt-anhvt-vscode_anhvt-dcn-ssu-ac-kr-dev-2026-09-07T22:42:48+09:00.tar
 
 # A path typed by hand goes stale. Fail here, not later inside kubectl create.
 sudo test -f "$TAR" || { echo "no such checkpoint: $TAR" >&2; exit 1; }

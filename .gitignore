@@ -4,6 +4,6 @@ dist
 .pytest_cache/
 
 # live pod snapshots containing real CODER_AGENT_TOKEN values
-examples/vscode/pod-godebug.yaml
-examples/vscode/pod-godebug.yaml.live
-examples/vscode/restore-pod-vscode.yaml
+examples/coder/pod-godebug.yaml
+examples/coder/pod-godebug.yaml.live
+examples/coder/restore-pod-vscode.yaml

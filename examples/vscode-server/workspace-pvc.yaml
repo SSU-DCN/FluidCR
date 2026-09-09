@@ -1,0 +1,21 @@
+# Workspace bền vững cho pod code-server. Không có nó thì mọi file tạo trong
+# /home/jovyan chỉ nằm ở writable layer của container và mất khi pod bị xoá
+# (checkpoint/restore vẫn giữ được, vì archive có rootfs-diff.tar; delete +
+# apply thì không).
+#
+# Để riêng file, KHÔNG gộp vào vscode-clean.yaml: gộp chung thì
+# `kubectl delete -f vscode-clean.yaml` sẽ xoá luôn PVC. nfs-csi có
+# reclaimPolicy Retain nên data vẫn nằm trên NFS server, nhưng PV rơi vào
+# trạng thái Released và PVC mới sẽ được cấp thư mục rỗng khác — muốn lấy lại
+# phải bind tay.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: vscode-workspace
+  namespace: anhvt
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: nfs-csi
+  resources:
+    requests:
+      storage: 10Gi

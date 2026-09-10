@@ -1,0 +1,158 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: vscode-split
+  namespace: anhvt
+  annotations:
+    cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+  labels:
+    app: vscode-split
+spec:
+  runtimeClassName: nvidia-cdi
+
+  nodeSelector:
+    kubernetes.io/hostname: gpu-1
+  resourceClaims:
+    - name: gpu
+      resourceClaimTemplateName: vscode-gpu-v100
+
+  restartPolicy: Never
+  securityContext:
+    runAsUser: 1000
+    runAsGroup: 100
+    fsGroup: 100
+
+  initContainers:
+  - name: provision-code-server
+    image: curlimages/curl:8.11.1
+    imagePullPolicy: IfNotPresent
+    command: ["sh", "-c"]
+    args:
+    - |
+      set -e
+      # install.sh caches into ~/.cache; $HOME is not writable for a non-root
+      # UID, so point it at /tmp.
+      export HOME=/tmp
+
+      # The hostPath is deliberately the same one vscode-clean.yaml uses: the
+      # install is read-only at runtime, so both pods can share it and this pod
+      # skips the ~90s download.
+      if [ -x /opt/remote-dev/bin/code-server ]; then
+        echo "code-server already present in /opt/remote-dev, skipping install."
+        exit 0
+      fi
+
+      curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 https://code-server.dev/install.sh \
+        | sh -s -- --method=standalone --prefix=/opt/remote-dev
+    securityContext:
+      runAsUser: 0
+      runAsGroup: 0
+    volumeMounts:
+    - mountPath: /opt/remote-dev
+      name: remote-dev
+
+  containers:
+  # Editor only. Never checkpointed, holds no GPU claim.
+  - name: vscode
+    image: vitu1/kernel-huggingface-gpu:3.2.3-cu121
+    imagePullPolicy: IfNotPresent
+    command: ["sh", "-c"]
+    args:
+    - |
+      exec /opt/remote-dev/bin/code-server \
+        --bind-addr 0.0.0.0:8890 --auth none /home/jovyan/work
+    env:
+    - name: HOME
+      value: /home/jovyan
+    ports:
+    - containerPort: 8890
+      name: code-server
+    resources:
+      requests:
+        cpu: "1"
+        memory: 4Gi
+      limits:
+        cpu: "2"
+        memory: 8Gi
+    volumeMounts:
+    - mountPath: /opt/remote-dev
+      name: remote-dev
+    - mountPath: /home/jovyan/work
+      name: workspace
+
+  # The container that gets checkpointed. PID 1 idles so the container
+  # outlives any individual training run; jobs are started detached
+  # (setsid nohup) and reparent to it, which keeps them inside the dumped tree
+  # while keeping them off any pty.
+  - name: trainer
+    image: vitu1/kernel-huggingface-gpu:3.2.3-cu121
+    imagePullPolicy: IfNotPresent
+    command: ["sh", "-c"]
+    args:
+    - |
+      # Same offline wheel install as vscode-clean.yaml: site-packages lives in
+      # the container's writable layer, so it is gone on every pod recreate.
+      WHEEL=$(ls /home/jovyan/work/dist/fluidcr-*.whl 2>/dev/null | tail -1)
+      if [ -n "$WHEEL" ]; then
+        echo "[startup] installing $WHEEL"
+        pip install --no-index --no-deps --force-reinstall "$WHEEL" \
+          || echo "[startup] WARN: pip install failed, keeping existing install"
+      fi
+
+      # Checkpoint bookkeeping and the job log both stay on the container's
+      # writable layer rather than the PVC.
+      #
+      # Checkpoint dir: the state itself never lands here anyway, since the
+      # worker writes it into a memfd the launcher holds open across the lock
+      # (fluidcr/launcher.py), so CRIU carries it inside the memory image and
+      # only `lock` plus `latest.pt.meta.json` touch this directory. Keeping
+      # it pod-local stops `fluidcr-ctrl resume --all` from removing locks
+      # belonging to launchers in other pods on the same PVC.
+      #
+      # Log dir: CRIU records the size of every regular file an open fd points
+      # at, and refuses to restore when it no longer matches ("has bad size N
+      # (expect M)"). A log on the PVC is not part of the image, so resuming
+      # the job after a dump grows it and silently invalidates that checkpoint.
+      # On the writable layer the log travels inside rootfs-diff.tar and always
+      # matches. The cost is that the code-server container cannot read it —
+      # the writable layer is not shared between containers.
+      mkdir -p /home/jovyan/checkpoints /home/jovyan/logs
+
+      # PID 1 must reap. Detached jobs reparent to it, and a plain
+      # `sleep infinity` never calls wait(), so every finished launcher and
+      # worker stays a zombie. Those zombies end up in the checkpoint, and the
+      # restore then deadlocks in CRIU's last synchronisation step
+      # (restore_switch_stage -> CR_STATE_RESTORE_SIGCHLD, criu/cr-restore.c),
+      # the stage that recreates and collects zombies: every restored task
+      # sits in futex_wait forever and the container never starts.
+      # tini -s reaps orphans, so the container cannot accumulate them.
+      exec tini -s -- sleep infinity
+    env:
+    - name: HOME
+      value: /home/jovyan
+    - name: FLUIDCR_CHECKPOINT_DIR
+      value: /home/jovyan/checkpoints
+    - name: FLUIDCR_REGISTRY_DIR
+      value: /tmp/fluidcr-workers
+    resources:
+      claims:
+        - name: gpu
+      requests:
+        cpu: "2"
+        memory: 8Gi
+      limits:
+        cpu: "4"
+        memory: 16Gi
+    volumeMounts:
+    - mountPath: /home/jovyan/work
+      name: workspace
+
+  volumes:
+  - name: remote-dev
+    hostPath:
+      path: /opt/remote-dev-instances/vscode-remote-dev
+      type: DirectoryOrCreate
+  - name: workspace
+    persistentVolumeClaim:
+      claimName: vscode-workspace
+

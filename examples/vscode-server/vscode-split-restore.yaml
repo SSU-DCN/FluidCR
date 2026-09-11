@@ -1,27 +1,3 @@
-# Restore manifest cho container `trainer` của pod vscode-split.
-#
-# Chỉ cần sửa MỘT dòng: đường dẫn file checkpoint ở annotation
-# `checkpoint-restore.crio.io/trainer` ngay bên dưới. Tìm file bằng
-#
-#     sudo ls -lt /var/lib/kubelet/checkpoints/
-#
-# (thư mục chỉ root đọc được, và glob không expand qua sudo).
-#
-# Chạy:
-#
-#     kubectl delete pod -n anhvt vscode-split --wait=true --timeout=120s
-#     kubectl create -f examples/vscode-server/restore-vscode-split.yaml
-#     kubectl wait --for=condition=Ready pod/vscode-split -n anhvt --timeout=300s
-#     kubectl exec -n anhvt vscode-split -c trainer -- fluidcr-ctrl resume --all
-#
-# Container `trainer` quay lại từ checkpoint, `vscode` khởi động sạch từ image.
-#
-# Ở đây chỉ có Pod, không có Service: Service trong vscode-split.yaml không đổi
-# và `kubectl create` sẽ báo AlreadyExists nếu gộp vào.
-#
-# Phần spec bên dưới là bản sao của vscode-split.yaml — sửa file kia thì phải
-# sửa cả file này, vì CRI-O restore container theo đúng spec trong manifest
-# dùng để tạo pod.
 apiVersion: v1
 kind: Pod
 metadata:
@@ -29,7 +5,7 @@ metadata:
   namespace: anhvt
   annotations:
     # <<< SỬA DÒNG NÀY: đường dẫn file tar của checkpoint muốn restore
-    checkpoint-restore.crio.io/trainer: /var/lib/kubelet/checkpoints/checkpoint-vscode-split_anhvt-trainer-REPLACE-ME.tar
+    checkpoint-restore.crio.io/trainer: /var/lib/kubelet/checkpoints/checkpoint-vscode-split_anhvt-trainer-2026-09-10T16:32:43+09:00.tar
     cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
   labels:
     app: vscode-split
@@ -106,10 +82,6 @@ spec:
     - mountPath: /home/jovyan/work
       name: workspace
 
-  # The container that gets checkpointed. PID 1 idles so the container
-  # outlives any individual training run; jobs are started detached
-  # (setsid nohup) and reparent to it, which keeps them inside the dumped tree
-  # while keeping them off any pty.
   - name: trainer
     image: vitu1/kernel-huggingface-gpu:3.2.3-cu121
     imagePullPolicy: IfNotPresent

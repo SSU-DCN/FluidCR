@@ -12,8 +12,7 @@ ngại MPTCP và io_uring) nằm ở [`../coder/README.md`](../coder/README.md).
 | --- | --- |
 | `vscode-clean.yaml` | Một container: code-server và job training chung chỗ. **Không checkpoint được** — xem bên dưới. |
 | `vscode-split.yaml` | Hai container: `vscode` (IDE) và `trainer` (job). Chỉ checkpoint `trainer`. Đây là bản chạy được. |
-| `restore-vscode-split.yaml` | Bản sao Pod của `vscode-split.yaml` có sẵn annotation restore. Chỉ cần điền đường dẫn file tar rồi `kubectl create`. |
-| `vscode-clean-test.yaml` | `vscode-clean.yaml` với image từ registry nội bộ. |
+| `vscode-split-restore.yaml` | Bản sao Pod của `vscode-split.yaml` có sẵn annotation restore. Chỉ cần điền đường dẫn file tar rồi `kubectl create`. |
 | `vscode-vitu.yaml` | Biến thể pod kernel của Enterprise Gateway. |
 | `workspace-pvc.yaml` | PVC NFS RWX `vscode-workspace`, mount ở `/home/jovyan/work`. Để riêng file để xoá pod không bao giờ xoá nhầm dữ liệu. |
 | `resource-claim-template-v100.yaml` | DRA template `vscode-gpu-v100`, một V100. |
@@ -488,7 +487,7 @@ image — chỉ cần thêm một annotation vào chính manifest gốc.
 
 ### 1. Điền đường dẫn checkpoint
 
-`restore-vscode-split.yaml` đã sẵn sàng, chỉ cần sửa đúng một dòng — annotation
+`vscode-split-restore.yaml` đã sẵn sàng, chỉ cần sửa đúng một dòng — annotation
 mang **tên container**:
 
 ```yaml
@@ -504,7 +503,7 @@ sudo ls -lt /var/lib/kubelet/checkpoints/
 File đó chỉ chứa document `Pod`; Service trong `vscode-split.yaml` không đổi và
 selector `app: vscode-split` vẫn khớp, nên đừng gộp Service vào (sẽ báo
 `AlreadyExists`). Spec trong hai file là bản sao của nhau — sửa
-`vscode-split.yaml` thì phải sửa cả `restore-vscode-split.yaml`.
+`vscode-split.yaml` thì phải sửa cả `vscode-split-restore.yaml`.
 
 ### 2. Thay pod
 
@@ -514,7 +513,7 @@ thể rơi vào GPU vật lý khác — không sao, vì trong ảnh không có s
 
 ```bash
 kubectl delete pod -n anhvt vscode-split --wait=true --timeout=120s
-kubectl create -f examples/vscode-server/restore-vscode-split.yaml
+kubectl create -f examples/vscode-server/vscode-split-restore.yaml
 kubectl wait --for=condition=Ready pod/vscode-split -n anhvt --timeout=300s
 ```
 

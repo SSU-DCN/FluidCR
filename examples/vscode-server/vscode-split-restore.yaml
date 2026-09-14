@@ -5,7 +5,7 @@ metadata:
   namespace: anhvt
   annotations:
     # <<< SỬA DÒNG NÀY: đường dẫn file tar của checkpoint muốn restore
-    checkpoint-restore.crio.io/trainer: /var/lib/kubelet/checkpoints/checkpoint-vscode-split_anhvt-trainer-2026-09-10T16:32:43+09:00.tar
+    checkpoint-restore.crio.io/trainer: /var/lib/kubelet/checkpoints/checkpoint-vscode-split_anhvt-trainer-2026-09-14T11:05:30+09:00.tar
     cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
   labels:
     app: vscode-split

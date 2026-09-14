@@ -17,14 +17,20 @@ ngại MPTCP và io_uring) nằm ở [`../coder/README.md`](../coder/README.md).
 | `workspace-pvc.yaml` | PVC NFS RWX `vscode-workspace`, mount ở `/home/jovyan/work`. Để riêng file để xoá pod không bao giờ xoá nhầm dữ liệu. |
 | `resource-claim-template-v100.yaml` | DRA template `vscode-gpu-v100`, một V100. |
 | `checkpoint-pod-vscode-server.sh` | Gọi kubelet checkpoint API cho `vscode-remote-dev/vscode` (pod một container). |
+| `rbac-exec.yaml` | ServiceAccount `vscode-exec` + Role cho `pods/exec`. Bắt buộc cho ba nút điều khiển trên panel. |
+| `ui/` | Ba nút Start/View logs/Stop gắn vào panel của code-server, kèm extension chạy lệnh. Xem *Nút điều khiển trên panel*. |
 
 Thứ tự apply cho một setup mới:
 
 ```bash
 kubectl apply -f workspace-pvc.yaml
 kubectl apply -f resource-claim-template-v100.yaml
+kubectl apply -f rbac-exec.yaml
 kubectl apply -f vscode-split.yaml
 ```
+
+`vscode-split.yaml` chạy `serviceAccountName: vscode-exec`, nên `rbac-exec.yaml`
+phải apply trước, nếu không pod không lên.
 
 ## Vì sao pod một container không checkpoint được
 
@@ -184,7 +190,7 @@ kubectl exec -n anhvt vscode-split -c trainer -- sh -c \
      > /home/jovyan/logs/train.log 2>&1 < /dev/null &'
 
 kubectl exec -n anhvt vscode-split -c trainer -- sh -c \
-  'P=$(pgrep -f "bin/fluidcr-launcher" | head -1); ps -o pid,ppid,tty,args -p $P; ls -l /proc/$P/fd/ | sed -n 2,4p'
+  'P=$(pgrep -f "[b]in/fluidcr-launcher" | head -1); ps -o pid,ppid,tty,args -p $P; ls -l /proc/$P/fd/ | sed -n 2,4p'
 ```
 
 Phần bắt buộc ở đây là `> file 2>&1 < /dev/null`, không phải `setsid`. Kiểm:
@@ -196,9 +202,25 @@ Phần bắt buộc ở đây là `> file 2>&1 < /dev/null`, không phải `sets
 2 -> /home/jovyan/logs/train.log
 ```
 
-Dùng pattern `bin/fluidcr-launcher` cho `pgrep`: pattern `fluidcr-launcher`
-trần khớp cả dòng lệnh `sh -c` của chính session exec, nên `pkill` với pattern
-đó là tự giết mình (exit 143) và để lại worker mồ côi.
+Pattern cho `pgrep` phải viết là `[b]in/fluidcr-launcher`, không phải
+`bin/fluidcr-launcher`. Lý do: `kubectl exec -- sh -c '...'` tạo ra một tiến
+trình `sh` mang **nguyên chuỗi pattern** trên dòng lệnh của nó, nên `pgrep -f`
+khớp trúng chính nó. Đo trên pod sạch, không có launcher nào chạy:
+
+```
+$ pgrep -af "bin/fluidcr-launcher"
+59 sh -c ... pgrep -af "bin/fluidcr-launcher" ...
+```
+
+Ngoặc vuông là một ERE khớp đúng chữ `b`, nên `[b]in/...` vẫn khớp tiến trình
+launcher thật, còn dòng lệnh của `sh` chứa `[b]in/...` thì không tự khớp. Kiểm
+lại với cùng pod: `pgrep -f "[b]in/fluidcr-launcher"` không in gì, exit 1.
+
+Thêm `bin/` vào pattern trần chỉ chữa được nửa vấn đề: nó loại `pkill` khỏi
+việc khớp tiến trình `pkill` khác, nhưng không loại được `sh` của session exec.
+Lệnh `| head -1` che lỗi này khá lâu vì launcher thường khởi động trước nên có
+PID nhỏ hơn con `sh` vừa sinh — đúng cho tới lần PID quay vòng hoặc pod vừa
+dựng lại.
 
 Chạy **không** redirect thì cây process vẫn đúng — con mồ côi tự reparent về
 PID 1 ngay khi shell của exec thoát — nhưng fd thì hỏng:
@@ -327,8 +349,13 @@ hạ trọn cụm launcher + worker:
 
 ```bash
 kubectl exec -n anhvt vscode-split -c trainer -- sh -c \
-  'P=$(pgrep -f "bin/fluidcr-launcher" | head -1); kill -TERM -$P'
+  'for P in $(pgrep -f "[b]in/fluidcr-launcher"); do kill -TERM -"$P"; done'
 ```
+
+Vòng lặp thay cho `| head -1` vì `pgrep` có thể trả về nhiều launcher (bấm Start
+hai lần, hoặc chạy tay thêm một job). `head -1` khi đó giết đúng một cái và để
+job còn lại ôm GPU trong khi mọi thứ trông như đã dừng. Không có launcher nào
+thì vòng lặp không chạy lần nào, khỏi cần chặn `$P` rỗng.
 
 So sánh cho rõ: `kill 97` (không dấu trừ) chỉ giết launcher và bỏ lại worker
 194 ôm GPU; `kill -97` quét sạch cả hai. Worker nằm cùng group là do
@@ -354,6 +381,9 @@ kubectl exec -n anhvt vscode-split -c trainer -- sh -c \
 
 Đừng dùng `pkill -f fluidcr-launcher`: pattern trần khớp cả dòng lệnh `sh -c`
 của chính session exec, nên nó tự giết mình (exit 143) và vẫn để lại worker.
+Đổi sang `pkill -f "[b]in/fluidcr-launcher"` thì hết tự khớp, nhưng `pkill` gửi
+tín hiệu cho từng tiến trình chứ không cho process group, nên vẫn bỏ sót worker.
+Phải là `kill -TERM -<pgid>`.
 
 Dừng job là **mất state**: trọng số chỉ nằm trong memfd của launcher, không có
 bản nào trên đĩa. Muốn dừng mà giữ được thì phải chạy xong bước 2 và 3 trước —
@@ -405,26 +435,210 @@ credential), và với token của `checkpoint-sa` thì
 tại, nghĩa là đã qua được authn/authz. Cái còn thiếu chỉ là làm sao có token
 bên trong container.
 
-Muốn thao tác **trọn vẹn** (bao gồm khởi động job mới) từ IDE thì cần thêm, và
-mỗi thứ đều là một quyết định về bảo mật:
+Khởi động job mới từ IDE thì phải `kubectl exec`, và ba thứ nó cần nay đã có
+trong `vscode-split.yaml`:
 
-1. Binary `kubectl` — image không có sẵn. Copy từ node vào PVC
-   (`/home/jovyan/work/bin/kubectl`) là xong, không cần mạng, không đổi image.
-2. Một kubeconfig trỏ tới `https://kubernetes.default.svc`, dùng
-   `tokenFile: /var/run/secrets/kubernetes.io/serviceaccount/token` để tự theo
-   token xoay vòng, kèm `certificate-authority` là `ca.crt` cạnh nó.
-3. RBAC: service account riêng cho pod, Role trong namespace `anhvt` với
-   `pods` (get, list) và `pods/exec` (create). Lưu ý cho quyền exec vào
-   `trainer` tức là trao toàn quyền trên container đó cho bất kỳ ai mở được IDE
-   (pod đang để `--auth none`).
-4. Nếu muốn bấm nút dump ngay trong IDE thì cần token `checkpoint-sa` bên trong
-   container: hoặc cho SA của pod quyền `serviceaccounts/token` trên
-   `checkpoint-sa`, hoặc đặt thẳng `serviceAccountName: checkpoint-sa` cho pod.
-   Cách sau đẩy quyền checkpoint ở tầng node vào tay container IDE.
+1. Binary `kubectl` — init container `provision-kubectl` tải về
+   `/opt/remote-dev/bin/kubectl` trên hostPath, một lần cho mỗi node.
+2. Kubeconfig — **không cần**. Đã kiểm: `kubectl` hiện đại tự nhận in-cluster
+   config từ `KUBERNETES_SERVICE_HOST` cộng token ở
+   `/var/run/secrets/kubernetes.io/serviceaccount/`, không cần file kubeconfig
+   nào cả.
+3. RBAC — `rbac-exec.yaml`, xem cảnh báo bảo mật ở mục dưới.
+
+Phần còn lại (nút dump gọi thẳng kubelet) vẫn cần token `checkpoint-sa` bên
+trong container: hoặc cho SA của pod quyền `serviceaccounts/token` trên
+`checkpoint-sa`, hoặc đặt thẳng `serviceAccountName: checkpoint-sa` cho pod.
+Cách sau đẩy quyền checkpoint ở tầng node vào tay container IDE.
 
 Một lựa chọn khác, không cần RBAC: cho PID 1 của `trainer` chạy một vòng lặp nhỏ
 đọc lệnh từ file trên PVC thay vì `sleep infinity`. Đơn giản hơn nhưng chỉ làm
-được đúng những lệnh đã định nghĩa trước.
+được đúng những lệnh đã định nghĩa trước, và vẫn không giải quyết được chuyện
+đọc log vì log nằm trên writable layer của `trainer`.
+
+## Nút điều khiển trên panel
+
+`ui/` thêm ba nút vào thanh tab của panel code-server, ngay bên phải tab PORTS:
+
+| Nút | Làm gì |
+| --- | --- |
+| Start training | Mở prompt trong terminal `FluidCR`; gõ lệnh, Enter chạy detached trong `trainer`, Ctrl+C huỷ |
+| View logs | Stream `tail -n 200 -F /home/jovyan/logs/train.log` từ `trainer` |
+| Stop training | `kill -TERM -<pgid>` cho **mọi** launcher đang chạy |
+
+Lệnh được gõ tại prompt trong terminal `FluidCR`, không phải trong hộp nhập:
+
+```
+fluidcr> python train.py
+```
+
+Hai cách còn lại đều tệ hơn. `showInputBox` của VS Code luôn mở giữa trên cùng
+như Command Palette, không có API đổi vị trí, và xa chỗ người dùng đang nhìn.
+Một ô `<input>` tự dựng trong thanh title panel thì đặt được đúng chỗ nhưng cao
+22px và hẹp, đọc một dòng lệnh dài trong đó rất khó. Prompt trong terminal rộng
+bằng cả panel và đúng cỡ chữ terminal.
+
+Giá phải trả là một line editor nhỏ trong `Pseudoterminal`: `handleInput` nhận
+ký tự thô nên phải tự xử lý echo, Backspace (`\b \b`), Ctrl+C và mũi tên lên
+để gọi lại lệnh trước. Lệnh trước lưu trong `globalState` của extension nên sống
+qua mỗi lần reload cửa sổ.
+
+Gọi từ Command Palette thì vẫn rơi về `showInputBox`, vì ở đó không có terminal
+nào đang chờ.
+
+Prompt chỉ nhận phần lệnh người dùng. Phần bọc quanh là cố định và không hiện
+ra:
+
+```sh
+cd /home/jovyan/work && mkdir -p /home/jovyan/logs && \
+rm -f /home/jovyan/logs/train.log && \
+setsid nohup fluidcr-launcher --debug python -u train.py \
+  >> /home/jovyan/logs/train.log 2>&1 < /dev/null &
+```
+
+`-u` được chèn tự động khi lệnh bắt đầu bằng `python`/`python3` và chưa có sẵn:
+stdout bị redirect vào file nên không có `-u` là Python đệm theo block và log
+trống hàng phút.
+
+Log của lần chạy trước bị xoá, không nối tiếp. Log chỉ có nghĩa khi đọc cùng
+một lần chạy, và giữ lại thì `tail -n 200` toàn hiện đuôi của job cũ. Không mất
+gì đáng kể: checkpoint mang bản sao log của chính nó trong `rootfs-diff.tar`.
+Xoá ở đây an toàn vì Start đã từ chối chạy khi còn launcher sống, nên không
+tiến trình nào đang giữ fd trên file đó. Đây cũng là lý do luồng log dùng
+`tail -F` chứ không phải `-f`: `-F` bám lại file mới sau khi bị xoá.
+
+Start từ chối chạy khi đã có launcher sống, vì hai launcher sẽ tranh cùng một
+V100 và ghi xen kẽ vào cùng một file log.
+
+### Hai terminal
+
+Cả hai đều là `Pseudoterminal` do extension tự ghi vào, không phải terminal
+shell. Terminal shell sẽ echo lại dòng `kubectl exec ...` và in prompt trước khi
+log chảy ra, mà luồng log thì nên chỉ có log.
+
+| Terminal | Nội dung |
+| --- | --- |
+| `FluidCR` | Prompt nhập lệnh, lệnh đầy đủ đã bọc, PID bị bắn tín hiệu, lý do từ chối chạy |
+
+Prompt hành xử như shell ở bốn chỗ hay bị hụt: Tab hoàn thiện đường dẫn, Enter
+trên dòng trống cho dòng mới chứ không huỷ, `clear` xoá màn hình kèm scrollback,
+mũi tên lên gọi lại lệnh trước. Ctrl+C mới là huỷ.
+
+Tab hoàn thiện theo quy ước quen thuộc: khớp đúng một thì điền nốt (thư mục thêm
+`/`, file thêm dấu cách), khớp nhiều thì điền phần chung, không dài thêm được
+nữa thì liệt kê. Danh sách đọc thẳng từ filesystem của container `vscode`, không
+qua `kubectl`: PVC workspace mount vào cả hai container ở cùng đường dẫn, nên
+cái editor thấy đúng là cái `trainer` sẽ thấy.
+| `FluidCR logs` | chỉ nội dung log |
+
+Start và Stop dùng chung một terminal vì chúng là hai nửa của cùng một việc, đọc
+nối tiếp mới có nghĩa. Bấm Stop là panel nhảy về `FluidCR` chứ không đứng lại ở
+luồng log — trước đây Stop chạy hoàn toàn ngầm và trông như bấm mà không có gì
+xảy ra.
+
+**Prompt luôn sống.** Mọi hành động đều dựng lại prompt khi xong, nên terminal
+`FluidCR` không bao giờ là cửa sổ chết: bấm Stop xong vẫn Enter xuống dòng được,
+`clear` và Tab vẫn dùng được, và gõ thẳng lệnh rồi Enter là chạy, không cần bấm
+Start. Trước đây prompt chỉ tồn tại trong lúc bấm Start rồi biến mất ngay khi
+gửi lệnh.
+
+Kéo theo: output phải chen lên **trên** dòng prompt. Mỗi lần ghi đều xoá dòng
+prompt (`\r\x1b[2K`), in nội dung, rồi vẽ lại prompt kèm những gì đang gõ dở,
+nên thông báo của job không phá mất dòng lệnh đang soạn.
+
+Start và Stop lấy focus vì ngay sau đó người dùng thường gõ tiếp. View logs thì
+`show(preserveFocus)`, chỉ hiện ra chứ không cướp bàn phím khỏi editor.
+
+Chuỗi prompt là `fluidcr>` in đậm màu cyan qua bảng màu ANSI, nên nó đi theo
+theme terminal của người dùng chứ không bị đóng cứng một mã màu.
+
+Đóng terminal log thì tiến trình `kubectl` chết theo, không để lại `tail` treo
+bên trong `trainer`. Ctrl+C cũng gửi SIGINT xuống đúng tiến trình đó.
+
+### Cách nó chạy
+
+```
+trang web (nút)  --fetch-->  /proxy/39217/start  --code-server-->  127.0.0.1:39217
+                                                                         |
+                                                      extension (extension host, node)
+                                                                         |
+                                                          kubectl exec -c trainer
+```
+
+Ba mảnh, vì không mảnh nào tự làm hết được:
+
+- **`ui/fluidcr-panel.js`** — chạy trong trang web. VS Code không có
+  contribution point nào đặt nút vào hàng tab của panel, nên nút được dựng
+  thẳng bằng DOM: chèn một `div` vào trước `.title-actions` trong
+  `#workbench.parts.panel > .composite.title`. Mọi tên class ở đây là nội bộ
+  của VS Code, không có cam kết tương thích giữa các phiên bản. Một
+  `MutationObserver` chèn lại khi workbench dựng lại thanh title (ẩn/hiện panel,
+  đổi vị trí panel).
+- **`ui/extension/`** — extension thường, chạy trong extension host. Nó giữ
+  toàn bộ phần tương tác (ô nhập, thông báo, terminal log) và gọi `kubectl`.
+  Ba lệnh cũng đăng ký vào Command Palette (`FluidCR: Start training`, ...), nên
+  dùng được cả khi không vá workbench.
+- **Cầu nối HTTP** — trang web và extension host là hai tiến trình khác nhau,
+  trang không gọi được `vscode.commands`. Extension mở một listener ở
+  `127.0.0.1:39217`, còn route `/proxy/<port>/` sẵn có của code-server đưa cú
+  click từ trang sang. Cùng origin nên CSP `connect-src 'self'` cho qua.
+
+### Cài
+
+```bash
+sudo cp -a /opt/remote-dev-instances/vscode-remote-dev \
+           /opt/remote-dev-instances/vscode-remote-dev-modified
+sudo chown -R 1000:100 /opt/remote-dev-instances/vscode-remote-dev-modified
+./ui/install.sh /opt/remote-dev-instances/vscode-remote-dev-modified
+```
+
+`vscode-split.yaml` trỏ hostPath vào thư mục `-modified` này, chứ không dùng
+chung `/opt/remote-dev-instances/vscode-remote-dev` với `vscode-clean.yaml`
+nữa: bản vá workbench sẽ lan sang mọi pod dùng chung thư mục đó. `chown` là để
+sửa được file ngay từ trong code-server, vì pod chạy uid 1000 còn hostPath gốc
+thuộc root.
+
+`install.sh` idempotent, chạy lại bao nhiêu lần cũng được. Nó làm hai việc:
+
+- chép extension vào `<prefix>/extensions/fluidcr/` (pod chạy code-server với
+  `--extensions-dir /opt/remote-dev/extensions`, để extension sống sót qua mỗi
+  lần dựng lại pod — thư mục mặc định nằm trên writable layer của container)
+- chép `fluidcr-panel.js` vào cạnh `workbench.js` và chèn một thẻ `<script>`
+  vào `workbench.html`, giữ lại bản gốc ở `workbench.html.orig`
+
+### Sửa và thử lại
+
+Sửa `ui/fluidcr-panel.js`, chạy lại `install.sh`, F5 tab trình duyệt. Không cần
+dựng lại pod. Hai chi tiết làm được điều đó, đều đã kiểm trên code-server
+4.136.2:
+
+- `workbench.html` được đọc lại từ đĩa ở **mỗi** request (`readFile` rồi thay
+  placeholder, không cache), nên sửa file là lần tải sau thấy ngay.
+- File tĩnh dưới `/static` thì phục vụ với `Cache-Control: max-age=31536000`,
+  nên thẻ script được chèn dưới dạng loader gắn `?v=Date.now()`. Không có nó
+  thì trình duyệt giữ bản cũ một năm.
+
+Sửa `ui/extension/` thì phải tải lại cửa sổ (`Developer: Reload Window`) vì
+extension host phải khởi động lại. F5 thường không đủ: phiên cũ có thể vẫn giữ
+cổng 39217, và extension mới sẽ báo `EADDRINUSE` ở output channel. Log của extension nằm ở output channel
+`FluidCR`, in ra nguyên dòng `kubectl` mỗi lần chạy.
+
+### Giới hạn và rủi ro
+
+- **Extension host chỉ sống khi có phiên trình duyệt mở.** Đóng hết tab là
+  listener 39217 biến mất. Không ảnh hưởng gì tới job đang chạy (job detached
+  trong `trainer`), chỉ là không gọi `curl` vào cổng proxy để thử khi chưa mở
+  IDE được.
+- **Nâng cấp code-server xoá bản vá.** `install.sh` ghi vào
+  `lib/code-server-<version>/`; bản mới tạo thư mục mới và bản vá thành mồ côi,
+  giao diện lặng lẽ trở về như cũ. Chạy lại `install.sh` là xong.
+- **`vscode-split-restore.yaml` vẫn trỏ hostPath cũ**, nên pod restore không có
+  nút. Đổi `path:` sang thư mục `-modified` nếu muốn có.
+- **Quyền exec là quyền thật.** `rbac-exec.yaml` cho phép exec vào mọi pod
+  trong namespace `anhvt`, và pod đang chạy `--auth none`. Ai mở được URL
+  code-server thì chạy được lệnh tuỳ ý trong `trainer`. Token SA mount ở cả hai
+  container; giữ nguyên như vậy là cố ý, vì bỏ mount khỏi `trainer` sẽ đổi tập
+  bind mount và làm lệch so với `vscode-split-restore.yaml` khi restore.
 
 ## Những cái bẫy
 

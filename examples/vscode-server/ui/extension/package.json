@@ -1,0 +1,85 @@
+{
+  "name": "fluidcr",
+  "displayName": "FluidCR",
+  "description": "Start, watch and stop a FluidCR training job running in the trainer container.",
+  "version": "0.1.0",
+  "publisher": "fluidcr",
+  "private": true,
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "main": "./extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "fluidcr.startTraining",
+        "title": "Start training",
+        "category": "FluidCR"
+      },
+      {
+        "command": "fluidcr.viewLogs",
+        "title": "View logs",
+        "category": "FluidCR"
+      },
+      {
+        "command": "fluidcr.stopTraining",
+        "title": "Stop training",
+        "category": "FluidCR"
+      }
+    ],
+    "configuration": {
+      "title": "FluidCR",
+      "properties": {
+        "fluidcr.container": {
+          "type": "string",
+          "default": "trainer",
+          "description": "Container in this pod that the training job runs in."
+        },
+        "fluidcr.namespace": {
+          "type": "string",
+          "default": "",
+          "description": "Kubernetes namespace. Empty means read it from the mounted service account token."
+        },
+        "fluidcr.pod": {
+          "type": "string",
+          "default": "",
+          "description": "Pod name. Empty means use this container's hostname, which is the pod name."
+        },
+        "fluidcr.kubectl": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the kubectl binary. Empty means try /opt/remote-dev/bin/kubectl, then PATH."
+        },
+        "fluidcr.workdir": {
+          "type": "string",
+          "default": "/home/jovyan/work",
+          "description": "Working directory the training command runs in."
+        },
+        "fluidcr.logFile": {
+          "type": "string",
+          "default": "/home/jovyan/logs/train.log",
+          "description": "Log file the training job appends to."
+        },
+        "fluidcr.launcherArgs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "--debug"
+          ],
+          "description": "Arguments passed to fluidcr-launcher before the user command."
+        },
+        "fluidcr.bridgePort": {
+          "type": "number",
+          "default": 39217,
+          "description": "Loopback port the panel buttons talk to. Must match BRIDGE_PORT in fluidcr-panel.js."
+        }
+      }
+    }
+  }
+}

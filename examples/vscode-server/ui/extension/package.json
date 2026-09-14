@@ -74,6 +74,11 @@
           ],
           "description": "Arguments passed to fluidcr-launcher before the user command."
         },
+        "fluidcr.confirmStop": {
+          "type": "boolean",
+          "default": true,
+          "description": "Ask before stopping a training job. Stopping loses the state held in the launcher's memfd."
+        },
         "fluidcr.bridgePort": {
           "type": "number",
           "default": 39217,

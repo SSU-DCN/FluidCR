@@ -464,7 +464,7 @@ Một lựa chọn khác, không cần RBAC: cho PID 1 của `trainer` chạy m�
 | --- | --- |
 | Start training | Mở prompt trong terminal `FluidCR`; gõ lệnh, Enter chạy detached trong `trainer`, Ctrl+C huỷ |
 | View logs | Stream `tail -n 200 -F /home/jovyan/logs/train.log` từ `trainer` |
-| Stop training | `kill -TERM -<pgid>` cho **mọi** launcher đang chạy |
+| Stop training | Hỏi xác nhận, rồi `kill -TERM -<pgid>` cho **mọi** launcher đang chạy |
 
 Lệnh được gõ tại prompt trong terminal `FluidCR`, không phải trong hộp nhập:
 
@@ -509,6 +509,11 @@ tiến trình nào đang giữ fd trên file đó. Đây cũng là lý do luồn
 
 Start từ chối chạy khi đã có launcher sống, vì hai launcher sẽ tranh cùng một
 V100 và ghi xen kẽ vào cùng một file log.
+
+Stop hỏi xác nhận bằng một hộp thoại modal, và chỉ hỏi khi thật sự có job để
+dừng — không có job thì báo thẳng ở terminal. Hộp thoại nói rõ cái mất: trọng số
+chỉ nằm trong memfd của launcher, không có bản nào trên đĩa, nên muốn giữ thì
+phải checkpoint trước. Tắt bằng setting `fluidcr.confirmStop`.
 
 ### Hai terminal
 
@@ -632,8 +637,11 @@ cổng 39217, và extension mới sẽ báo `EADDRINUSE` ở output channel. Log
 - **Nâng cấp code-server xoá bản vá.** `install.sh` ghi vào
   `lib/code-server-<version>/`; bản mới tạo thư mục mới và bản vá thành mồ côi,
   giao diện lặng lẽ trở về như cũ. Chạy lại `install.sh` là xong.
-- **`vscode-split-restore.yaml` vẫn trỏ hostPath cũ**, nên pod restore không có
-  nút. Đổi `path:` sang thư mục `-modified` nếu muốn có.
+- **`vscode-split-restore.yaml` phải giữ khớp với `vscode-split.yaml`.** Hai file
+  hiện chỉ khác nhau đúng một dòng annotation checkpoint: cùng
+  `serviceAccountName`, cùng hostPath `-modified`, cùng init container
+  `provision-kubectl`, cùng `--extensions-dir`. Lệch đi thì pod restore lên
+  nhưng mất nút, hoặc nút bấm được mà `kubectl exec` trả `Forbidden`.
 - **Quyền exec là quyền thật.** `rbac-exec.yaml` cho phép exec vào mọi pod
   trong namespace `anhvt`, và pod đang chạy `--auth none`. Ai mở được URL
   code-server thì chạy được lệnh tuỳ ý trong `trainer`. Token SA mount ở cả hai

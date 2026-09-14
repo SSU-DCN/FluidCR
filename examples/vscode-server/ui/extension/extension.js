@@ -575,6 +575,25 @@ async function stopTraining() {
 		return;
 	}
 
+	// Asked after the PID lookup so nothing is asked when there is nothing to
+	// stop.
+	if (config().get('confirmStop')) {
+		const answer = await vscode.window.showWarningMessage(
+			'Stop the training job?',
+			{
+				modal: true,
+				detail: 'Training state is lost. The weights live only in the launcher\'s '
+					+ 'memfd and there is no copy on disk, so checkpoint first if you need them.'
+			},
+			'Stop training'
+		);
+		if (answer !== 'Stop training') {
+			report('\nstop cancelled');
+			focusPrompt();
+			return;
+		}
+	}
+
 	// Every launcher is signalled, not just the first: a job left behind would
 	// keep holding the GPU while the UI claims training is stopped. The minus
 	// sign targets the process group, so workers go down with the launcher.

@@ -4,13 +4,17 @@ metadata:
   name: vscode-split
   namespace: anhvt
   annotations:
-    # <<< SỬA DÒNG NÀY: đường dẫn file tar của checkpoint muốn restore
-    checkpoint-restore.crio.io/trainer: /var/lib/kubelet/checkpoints/checkpoint-vscode-split_anhvt-trainer-2026-09-14T11:05:30+09:00.tar
+    checkpoint-restore.crio.io/trainer: /var/lib/kubelet/checkpoints/checkpoint-vscode-split_anhvt-trainer-2026-09-14T21:30:58+09:00.tar
     cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
   labels:
     app: vscode-split
 spec:
   runtimeClassName: nvidia-cdi
+
+  # Must match vscode-split.yaml: the panel buttons reach the trainer container
+  # with `kubectl exec`, and the checkpointed container has this token mounted
+  # at the same path. See rbac-exec.yaml.
+  serviceAccountName: vscode-exec
 
   nodeSelector:
     kubernetes.io/hostname: gpu-1
@@ -36,9 +40,10 @@ spec:
       # UID, so point it at /tmp.
       export HOME=/tmp
 
-      # The hostPath is deliberately the same one vscode-clean.yaml uses: the
-      # install is read-only at runtime, so both pods can share it and this pod
-      # skips the ~90s download.
+      # This pod owns its hostPath rather than sharing vscode-clean.yaml's:
+      # the workbench under it is patched with the FluidCR panel buttons
+      # (examples/vscode-server/ui), so it is no longer read-only at runtime
+      # and must not leak into the other examples.
       if [ -x /opt/remote-dev/bin/code-server ]; then
         echo "code-server already present in /opt/remote-dev, skipping install."
         exit 0
@@ -46,6 +51,35 @@ spec:
 
       curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 https://code-server.dev/install.sh \
         | sh -s -- --method=standalone --prefix=/opt/remote-dev
+    securityContext:
+      runAsUser: 0
+      runAsGroup: 0
+    volumeMounts:
+    - mountPath: /opt/remote-dev
+      name: remote-dev
+
+  # The FluidCR panel buttons drive the trainer container through
+  # `kubectl exec`, and the editor image ships no kubectl. It lands next to
+  # code-server on the hostPath, so it is downloaded once per node.
+  - name: provision-kubectl
+    image: curlimages/curl:8.11.1
+    imagePullPolicy: IfNotPresent
+    command: ["sh", "-c"]
+    args:
+    - |
+      set -e
+      if [ -x /opt/remote-dev/bin/kubectl ]; then
+        echo "kubectl already present in /opt/remote-dev, skipping download."
+        exit 0
+      fi
+
+      # Pinned to the cluster's own version rather than stable.txt so the
+      # client cannot drift ahead of the API server after an upgrade.
+      curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 \
+        -o /opt/remote-dev/bin/kubectl.tmp \
+        https://dl.k8s.io/release/v1.35.0/bin/linux/amd64/kubectl
+      chmod 0755 /opt/remote-dev/bin/kubectl.tmp
+      mv /opt/remote-dev/bin/kubectl.tmp /opt/remote-dev/bin/kubectl
     securityContext:
       runAsUser: 0
       runAsGroup: 0
@@ -61,8 +95,13 @@ spec:
     command: ["sh", "-c"]
     args:
     - |
+      # --extensions-dir keeps the FluidCR extension (installed by
+      # ui/install.sh) on the hostPath. The default location is under $HOME on
+      # the container's writable layer, which every pod recreate wipes.
       exec /opt/remote-dev/bin/code-server \
-        --bind-addr 0.0.0.0:8890 --auth none /home/jovyan/work
+        --bind-addr 0.0.0.0:8890 --auth none \
+        --extensions-dir /opt/remote-dev/extensions \
+        /home/jovyan/work
     env:
     - name: HOME
       value: /home/jovyan
@@ -148,7 +187,7 @@ spec:
   volumes:
   - name: remote-dev
     hostPath:
-      path: /opt/remote-dev-instances/vscode-remote-dev
+      path: /opt/remote-dev-instances/vscode-remote-dev-modified
       type: DirectoryOrCreate
   - name: workspace
     persistentVolumeClaim:

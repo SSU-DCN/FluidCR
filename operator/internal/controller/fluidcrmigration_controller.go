@@ -23,14 +23,11 @@ import (
 	"sync"
 	"time"
 
-	appsv1 "k8s.io/api/apps/v1"
-	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -325,42 +322,12 @@ func (r *FluidCRMigrationReconciler) reconcileDelete(ctx context.Context, m *flu
 
 // appCheckpoint signals the in-pod control API on every target concurrently.
 func (r *FluidCRMigrationReconciler) appCheckpoint(ctx context.Context, targets []target, timeout time.Duration) map[string]appOutcome {
-	out := make(map[string]appOutcome, len(targets))
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	for i := range targets {
-		t := targets[i]
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			results, err := r.CtrlClient.Checkpoint(ctx, t.podIP, t.port, timeout)
-			mu.Lock()
-			out[t.podName] = appOutcome{summary: ctrlapi.SummarizeResults(results), err: err}
-			mu.Unlock()
-		}()
-	}
-	wg.Wait()
-	return out
+	return fanOutAppCheckpoint(ctx, r.CtrlClient, targets, timeout)
 }
 
 // containerCheckpoint invokes the kubelet CRIU checkpoint API on every target.
 func (r *FluidCRMigrationReconciler) containerCheckpoint(ctx context.Context, targets []target, timeout time.Duration) map[string]ckptOutcome {
-	out := make(map[string]ckptOutcome, len(targets))
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	for i := range targets {
-		t := targets[i]
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			path, err := r.KubeletClient.Checkpoint(ctx, t.hostIP, t.namespace, t.podName, t.container, timeout)
-			mu.Lock()
-			out[t.podName] = ckptOutcome{container: t.container, path: path, err: err}
-			mu.Unlock()
-		}()
-	}
-	wg.Wait()
-	return out
+	return fanOutContainerCheckpoint(ctx, r.KubeletClient, targets, timeout)
 }
 
 // resume releases the checkpoint locks on every target concurrently.
@@ -383,103 +350,10 @@ func (r *FluidCRMigrationReconciler) resume(ctx context.Context, targets []targe
 	return out
 }
 
-type appOutcome struct {
-	summary string
-	err     error
-}
-
-type ckptOutcome struct {
-	container string
-	path      string
-	err       error
-}
-
 // resolveTargetPods lists the Running, FluidCR-injected pods owned by the
 // referenced workload. A Pod reference resolves to that single pod directly.
 func (r *FluidCRMigrationReconciler) resolveTargetPods(ctx context.Context, m *fluidcrv1alpha1.FluidCRMigration) ([]corev1.Pod, error) {
-	ns := workloadNamespace(m)
-
-	if m.Spec.WorkloadRef.Kind == "Pod" {
-		var pod corev1.Pod
-		key := types.NamespacedName{Namespace: ns, Name: m.Spec.WorkloadRef.Name}
-		if err := r.Get(ctx, key, &pod); err != nil {
-			return nil, err
-		}
-		if !isEligiblePod(&pod) {
-			return nil, nil
-		}
-		return []corev1.Pod{pod}, nil
-	}
-
-	selector, err := r.workloadSelector(ctx, m)
-	if err != nil {
-		return nil, err
-	}
-	sel, err := metav1.LabelSelectorAsSelector(selector)
-	if err != nil {
-		return nil, fmt.Errorf("invalid workload selector: %w", err)
-	}
-
-	var podList corev1.PodList
-	if err := r.List(ctx, &podList,
-		client.InNamespace(ns),
-		client.MatchingLabelsSelector{Selector: sel},
-	); err != nil {
-		return nil, err
-	}
-
-	var pods []corev1.Pod
-	for i := range podList.Items {
-		p := podList.Items[i]
-		if !isEligiblePod(&p) {
-			continue
-		}
-		pods = append(pods, p)
-	}
-	return pods, nil
-}
-
-// isEligiblePod reports whether a pod is a valid checkpoint target: Running,
-// not terminating, and wired by the FluidCR webhook.
-func isEligiblePod(p *corev1.Pod) bool {
-	return p.DeletionTimestamp == nil && p.Status.Phase == corev1.PodRunning && isInjected(p)
-}
-
-// workloadNamespace returns the namespace the referenced workload lives in,
-// defaulting to the FluidCRMigration's own namespace.
-func workloadNamespace(m *fluidcrv1alpha1.FluidCRMigration) string {
-	if ns := m.Spec.WorkloadRef.Namespace; ns != "" {
-		return ns
-	}
-	return m.Namespace
-}
-
-// workloadSelector resolves the pod selector of the referenced workload.
-func (r *FluidCRMigrationReconciler) workloadSelector(ctx context.Context, m *fluidcrv1alpha1.FluidCRMigration) (*metav1.LabelSelector, error) {
-	ref := m.Spec.WorkloadRef
-	key := types.NamespacedName{Namespace: workloadNamespace(m), Name: ref.Name}
-	switch ref.Kind {
-	case "Deployment":
-		var d appsv1.Deployment
-		if err := r.Get(ctx, key, &d); err != nil {
-			return nil, err
-		}
-		return d.Spec.Selector, nil
-	case "StatefulSet":
-		var s appsv1.StatefulSet
-		if err := r.Get(ctx, key, &s); err != nil {
-			return nil, err
-		}
-		return s.Spec.Selector, nil
-	case "Job":
-		var j batchv1.Job
-		if err := r.Get(ctx, key, &j); err != nil {
-			return nil, err
-		}
-		return j.Spec.Selector, nil
-	default:
-		return nil, fmt.Errorf("unsupported workload kind %q", ref.Kind)
-	}
+	return resolveWorkloadPods(ctx, r.Client, m.Spec.WorkloadRef, m.Namespace, isInjectedPod)
 }
 
 // markWaiting records a non-terminal Pending state and requeues.

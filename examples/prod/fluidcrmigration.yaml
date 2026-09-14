@@ -1,0 +1,37 @@
+# Operator-driven checkpoint of a running FluidCR training pod.
+#
+# This is the automated alternative to the manual checkpoint-pod.sh flow:
+# the operator signals the in-pod control API to take an application-level
+# checkpoint, then invokes the kubelet CRIU checkpoint API for the container,
+# and finally resumes the workload in place (resume: true).
+#
+# Prerequisite: pod fluidcr-train-pip must already be Running and injected by
+# the FluidCR webhook (any pod created in namespace fluidcr-demo is injected).
+#   kubectl apply -f ns.yaml
+#   kubectl apply -f resource-claim.yaml
+#   kubectl apply -f training-script.yaml
+#   kubectl apply -f training-pod.yaml
+#   # wait until the training loop prints "Step N | Loss ..."
+#
+# Then:
+#   kubectl apply -f fluidcrmigration.yaml
+#   kubectl get fluidcrmigration -n fluidcr-demo -w
+apiVersion: fluidcr.dcnlab.com/v1alpha1
+kind: FluidCRMigration
+metadata:
+  name: train-pip-checkpoint
+  namespace: fluidcr-demo
+spec:
+  workloadRef:
+    apiVersion: v1
+    kind: Pod
+    name: fluidcr-train-pip
+    namespace: fluidcr-demo
+  # true (default): resume the workload in place after the CRIU checkpoint.
+  # Set to false to leave the process paused (e.g. before a manual restore
+  # onto a different GPU via restore-pod.yaml).
+  resume: false
+  # container: trainer            # optional; auto-resolved (pod has one container)
+  # ctrlPort: 8298                # optional; read from FLUIDCR_CTRL_PORT, default 8298
+  # appCheckpointTimeoutSeconds: 300
+  # kubeletTimeoutSeconds: 300

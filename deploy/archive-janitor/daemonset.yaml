@@ -1,0 +1,100 @@
+# Retention for kubelet CRIU checkpoint archives.
+#
+# WHY THIS EXISTS AS A DaemonSet AND NOT AS PART OF THE OPERATOR
+#   Each TrainingCheckpoint round leaves one archive per rank under
+#   /var/lib/kubelet/checkpoints on the node that ran the pod (~0.6 GB per rank
+#   for the DDP example). The kubelet checkpoint API can create archives but has
+#   no delete verb, so the operator cannot remove them through any API -- only a
+#   process on the node can. Giving the operator hostPath access to
+#   /var/lib/kubelet just for cleanup would be a far worse trade than one small
+#   DaemonSet that can do nothing else.
+#
+# WHAT IT KEEPS (see archive_janitor.py next to this file for the exact policy)
+#   * the newest ARCHIVE_KEEP archives of every pod+container, at any age --
+#     the newest is what a TrainingRestore would consume, so it is never touched
+#   * anything younger than ARCHIVE_TTL_HOURS
+#   Everything else is removed oldest-first, and if the directory is still over
+#   ARCHIVE_MAX_TOTAL_GB the oldest survivors go too.
+#
+# APPLY (the ConfigMap is generated from archive_janitor.py in this directory, so
+# there is no second copy of the script to keep in sync)
+#   kubectl apply -k deploy/archive-janitor
+#
+# START IN DRY-RUN. Set ARCHIVE_DRY_RUN=true, apply, read the logs, and only then
+# turn it off:
+#   kubectl logs -n fluidcr-system -l app=fluidcr-archive-janitor --tail=50
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: fluidcr-archive-janitor
+  namespace: fluidcr-system
+  labels:
+    app: fluidcr-archive-janitor
+spec:
+  selector:
+    matchLabels:
+      app: fluidcr-archive-janitor
+  template:
+    metadata:
+      labels:
+        app: fluidcr-archive-janitor
+    spec:
+      # Only nodes that can hold archives, i.e. nodes that run the training pods.
+      # Drop this to sweep every node.
+      nodeSelector:
+        nvidia.com/gpu.present: "true"
+      tolerations:
+        - operator: Exists
+      containers:
+        - name: janitor
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "/opt/janitor/archive_janitor.py"]
+          env:
+            # A whole day of retention is deliberate: a restore may legitimately
+            # happen long after its checkpoint, and the newest archive per rank is
+            # protected regardless of this value.
+            - name: ARCHIVE_TTL_HOURS
+              value: "24"
+            - name: ARCHIVE_KEEP
+              value: "1"
+            # 0 disables the size cap; set it to a fraction of the node disk that
+            # holds /var/lib/kubelet if archives can outrun the TTL.
+            - name: ARCHIVE_MAX_TOTAL_GB
+              value: "0"
+            - name: ARCHIVE_INTERVAL_SECONDS
+              value: "3600"
+            - name: ARCHIVE_DRY_RUN
+              value: "false"
+          # Archives are written root-only (0600), so reading and unlinking them
+          # needs uid 0. That is the entire privilege this pod holds -- no
+          # capabilities, no privileged mode, one directory.
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          volumeMounts:
+            - name: checkpoints
+              mountPath: /var/lib/kubelet/checkpoints
+            - name: script
+              mountPath: /opt/janitor
+              readOnly: true
+      volumes:
+        - name: checkpoints
+          hostPath:
+            path: /var/lib/kubelet/checkpoints
+            # DirectoryOrCreate, not Directory: a node that has never taken a
+            # checkpoint has no such directory and the pod would stay Pending.
+            type: DirectoryOrCreate
+        - name: script
+          configMap:
+            name: fluidcr-archive-janitor
+            defaultMode: 0555

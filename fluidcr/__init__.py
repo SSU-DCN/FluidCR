@@ -36,8 +36,7 @@ import os
 import signal
 import sys
 import threading
-import time
-from typing import Any, Iterable, Iterator, Tuple
+from typing import Any, Iterable, Iterator, Optional, Tuple
 
 from fluidcr._config import CHECKPOINT_PATH, EXIT_CODE, log, warn
 from fluidcr._hook import install_hook
@@ -407,6 +406,14 @@ _SIGUSR1_WATCHDOG_TIMEOUT: int = int(
 )
 
 
+# The currently-armed watchdog's cancel switch. A survivor (partial migration)
+# that safely rendezvouses at the step boundary and then parks indefinitely must
+# cancel the watchdog via ``cancel_checkpoint_watchdog`` so the 60s force-exit does
+# not kill it. A target/full-checkpoint rank leaves it armed -- it guards the
+# save/release/exit from hanging inside HAMi.
+_active_watchdog_cancel: Optional[threading.Event] = None
+
+
 def _start_watchdog_thread() -> None:
     """Spawn a daemon thread that forcibly exits after the watchdog timeout.
 
@@ -418,14 +425,23 @@ def _start_watchdog_thread() -> None:
       bytecode boundary is reached.  ``os._exit`` is therefore never called
       and the process hangs forever.
 
-      A daemon thread calling ``time.sleep`` releases the GIL during the
-      sleep; CUDA C calls also release the GIL while waiting on streams,
-      so the watchdog thread CAN reacquire the GIL when its timer
-      expires and call ``os._exit`` directly -- bypassing Python's
-      signal-handler machinery entirely.
+      A daemon thread waiting on an Event releases the GIL while it waits;
+      CUDA C calls also release the GIL while waiting on streams, so the
+      watchdog thread CAN reacquire the GIL when its timer expires and call
+      ``os._exit`` directly -- bypassing Python's signal-handler machinery
+      entirely.
+
+    The wait is cancellable: a survivor cancels it once it has rendezvoused
+    (see ``cancel_checkpoint_watchdog``), because a survivor parks for an
+    unbounded time by design and must not be force-exited.
     """
+    global _active_watchdog_cancel
+    cancel = threading.Event()
+    _active_watchdog_cancel = cancel
+
     def _watchdog() -> None:
-        time.sleep(_SIGUSR1_WATCHDOG_TIMEOUT)
+        if cancel.wait(_SIGUSR1_WATCHDOG_TIMEOUT):
+            return  # cancelled: this rank rendezvoused and is parking as a survivor
         warn(
             f"Checkpoint watchdog fired after {_SIGUSR1_WATCHDOG_TIMEOUT}s -- "
             "forcing exit."
@@ -433,6 +449,20 @@ def _start_watchdog_thread() -> None:
         os._exit(EXIT_CODE)
 
     threading.Thread(target=_watchdog, daemon=True).start()
+
+
+def cancel_checkpoint_watchdog() -> None:
+    """Cancel the armed SIGUSR1 watchdog, if any.
+
+    Called by a rank that has safely rendezvoused at the coordinated step
+    boundary and will NOT exit -- a partial-migration survivor (which parks and
+    keeps its VRAM) or a no-op round (empty target set). Without this, the
+    fire-and-forget watchdog would force-exit the rank ~60s after the signal,
+    killing a survivor that is supposed to stay resident.
+    """
+    cancel = _active_watchdog_cancel
+    if cancel is not None:
+        cancel.set()
 
 
 # ---------------------------------------------------------------------------
@@ -471,6 +501,15 @@ def request_checkpoint() -> None:
 def checkpoint_requested() -> bool:
     """True if SIGUSR1 has asked this rank to checkpoint at the next step boundary."""
     return _checkpoint_requested.is_set()
+
+
+def clear_migration_flags() -> None:
+    """Reset the coordination trigger after a coordinated action completes.
+
+    Called by a survivor after it rebuilds so the trigger does not immediately
+    re-fire on the next optimizer step.
+    """
+    _checkpoint_requested.clear()
 
 
 def distributed_checkpoint_enabled() -> bool:

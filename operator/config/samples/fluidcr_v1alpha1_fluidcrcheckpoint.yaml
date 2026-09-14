@@ -1,0 +1,22 @@
+apiVersion: fluidcr.dcnlab.com/v1alpha1
+kind: FluidCRCheckpoint
+metadata:
+  labels:
+    app.kubernetes.io/name: operator
+    app.kubernetes.io/managed-by: kustomize
+  name: fluidcrcheckpoint-sample
+  namespace: fluidcr-demo
+spec:
+  workloadRef:
+    apiVersion: v1
+    kind: Pod
+    name: fluidcr-demo-train
+    namespace: fluidcr-demo
+  # There is no resume knob: this resource removes the pod once the archive
+  # exists, so the devices it held are free. Use FluidCRMigration to checkpoint a
+  # workload and leave it running in place.
+  # container: trainer
+  # ctrlPort: 8298
+  # appCheckpointTimeoutSeconds: 300
+  # kubeletTimeoutSeconds: 600
+  # teardownTimeoutSeconds: 300

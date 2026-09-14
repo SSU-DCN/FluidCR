@@ -13,7 +13,16 @@ import types
 import weakref
 from typing import Any, Dict, List, Optional, Set
 
-from fluidcr._config import CHECKPOINT_PATH, log, warn
+from fluidcr._config import (
+    CHECKPOINT_PATH,
+    RESUME_FD_ENV,
+    SAVE_FD_ENV,
+    inherited_fd,
+    log,
+    open_checkpoint,
+    release_checkpoint_handover,
+    warn,
+)
 from fluidcr.backends import AbstractBackend, register
 
 # ---------------------------------------------------------------------------
@@ -255,9 +264,31 @@ def _save_checkpoint(path: str) -> None:
     if ckpt_dir:
         os.makedirs(ckpt_dir, exist_ok=True)
 
-    tmp_path = path + ".tmp"
-    torch.save(payload, tmp_path)
-    os.replace(tmp_path, path)
+    fd = inherited_fd(SAVE_FD_ENV)
+    if fd is not None:
+        # Anonymous memory the Launcher opened before spawning us. It survives
+        # this process, so the weights reach the Launcher's heap without a round
+        # trip through the shared volume. Rewind and truncate first: a second
+        # save must not leave the tail of a longer first one behind.
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.ftruncate(fd, 0)
+        with os.fdopen(os.dup(fd), "wb") as fh:
+            torch.save(payload, fh)
+    else:
+        tmp_path = path + ".tmp"
+        torch.save(payload, tmp_path)
+        os.replace(tmp_path, path)
+
+    # Sidecar last: a reader that finds it can rely on the .pt being complete.
+    # This is the only way an external controller (or any torch-free process) can
+    # learn which step this rank is at, and therefore the only way a restore can
+    # verify that the ranks it is about to resume agree with each other.
+    try:
+        from fluidcr.distributed import write_checkpoint_meta
+
+        write_checkpoint_meta(path, global_step, step_counts)
+    except Exception as exc:  # pragma: no cover - never fail a save over metadata
+        warn(f"could not write checkpoint metadata sidecar for {path}: {exc}")
 
 
 # ---------------------------------------------------------------------------
@@ -279,27 +310,38 @@ def _move_optimizer_state_to_device(optimizer: Any) -> None:
                     state[key] = val.to(p.device)
 
 
+def _read_checkpoint() -> Optional[Any]:
+    """Deserialize the checkpoint to resume from, or None when there is none.
+
+    Reads whatever ``open_checkpoint`` resolves to, so the Launcher's in-memory
+    handover and the file on the shared volume are the same code path.
+    """
+    import torch
+
+    with open_checkpoint() as stream:
+        if stream is None:
+            return None
+        try:
+            return torch.load(stream, map_location="cpu", weights_only=False)
+        except TypeError:
+            # Older torch without weights_only. The failed attempt consumed part
+            # of the stream, so rewind before retrying.
+            stream.seek(0)
+            return torch.load(stream, map_location="cpu")
+
+
 def peek_checkpoint_epoch_resume() -> Optional[tuple]:
     """Peek at checkpoint for epoch/step_in_epoch (no model/optimizer restore).
 
     Returns (epoch, steps_trained_in_current_epoch) if epoch-mode data exists,
     else None. Used by HF Trainer before optimizer exists.
     """
-    if not os.path.isfile(CHECKPOINT_PATH):
-        return None
     try:
-        import torch
-
-        ckpt = torch.load(
-            CHECKPOINT_PATH, map_location="cpu", weights_only=False
-        )
-    except (TypeError, Exception):
-        try:
-            import torch
-
-            ckpt = torch.load(CHECKPOINT_PATH, map_location="cpu")
-        except Exception:
-            return None
+        ckpt = _read_checkpoint()
+    except Exception:
+        return None
+    if ckpt is None:
+        return None
     epoch = ckpt.get("epoch")
     step_in_epoch = ckpt.get("step_in_epoch")
     steps_per_epoch = ckpt.get("steps_per_epoch")
@@ -321,20 +363,30 @@ def _try_load_checkpoint() -> None:
             return
         _checkpoint_loaded = True
 
-    if not os.path.isfile(CHECKPOINT_PATH):
-        return
-
     import torch
 
     # Read checkpoint -------------------------------------------------------
+    # Recorded before the read: releasing the handover clears the variable that
+    # says where the bytes came from, and a log line naming the wrong source is
+    # worse than none when the handover is what is being debugged.
+    origin = (
+        "the Launcher's memory handover"
+        if inherited_fd(RESUME_FD_ENV) is not None
+        else CHECKPOINT_PATH
+    )
     try:
-        ckpt = torch.load(
-            CHECKPOINT_PATH, map_location="cpu", weights_only=False
-        )
-    except TypeError:
-        ckpt = torch.load(CHECKPOINT_PATH, map_location="cpu")
+        ckpt = _read_checkpoint()
     except Exception as exc:
         warn(f"failed to read checkpoint: {exc}")
+        return
+    finally:
+        # Released on every path out of the read, not just the successful one.
+        # The payload is fully deserialized into ``ckpt`` by this point, and the
+        # Worker holds the last reference to the handover: returning without
+        # closing it would pin the checkpoint in memory for the whole run, which
+        # is precisely what a failed read does not need.
+        release_checkpoint_handover()
+    if ckpt is None:
         return
 
     # Restore models --------------------------------------------------------
@@ -400,7 +452,7 @@ def _try_load_checkpoint() -> None:
         except Exception as exc:
             warn(f"RNG state restore failed: {exc}")
 
-    log(f"Checkpoint resumed from {CHECKPOINT_PATH}")
+    log(f"Checkpoint resumed from {origin}")
 
 
 # ---------------------------------------------------------------------------
@@ -444,17 +496,21 @@ def _coordinate_checkpoint_request(device: Any, requested: bool) -> bool:
 
 
 def _maybe_coordinated_checkpoint(opt: Any) -> None:
-    """At each optimizer-step boundary, agree across ranks whether to checkpoint.
+    """At each optimizer-step boundary, coordinate a manifest-driven action.
 
-    Runs every step in distributed mode (the all-reduce must be issued by every
-    rank in lockstep, so it cannot be gated on the local flag).  When the ranks
-    agree, all of them save and exit together -- coordinated, all-or-nothing,
-    with NCCL still healthy because no further collective follows the save.
+    Runs every step in distributed mode (the collective must be issued by every
+    rank in lockstep). One tiny ``all_reduce(MAX)`` propagates the "coordinate
+    now" trigger; when it fires, every rank reads the shared manifest and diverges
+    by role:
+      * target rank  -> save, free GPU, exit(99)   (full checkpoint if all ranks
+                                                     are targets)
+      * survivor     -> pause, keep VRAM, rebuild NCCL + DDP
+    The manifest (not the signal) decides roles, so any number of targets is
+    handled without a signalling race.
     """
     import fluidcr
 
     if not fluidcr.distributed_checkpoint_enabled():
-        # Single-GPU / non-distributed: the signal handler saves directly.
         return
 
     import torch.distributed as dist
@@ -464,22 +520,52 @@ def _maybe_coordinated_checkpoint(opt: Any) -> None:
 
     device = _device_for_optimizer(opt)
     try:
-        should_checkpoint = _coordinate_checkpoint_request(
-            device, fluidcr.checkpoint_requested()
-        )
+        pending = _coordinate_checkpoint_request(device, fluidcr.checkpoint_requested())
     except Exception as exc:
-        # A failed collective here means a peer is already gone; let the
-        # SIGUSR1 watchdog (if armed) bound the exit instead of looping.
         warn(f"checkpoint coordination all-reduce failed: {exc}")
         return
 
-    if not should_checkpoint:
+    if not pending:
         return
 
-    log("Coordinated checkpoint: all ranks reached the step boundary together.")
-    # Streams are healthy here and every rank is leaving, so there is no
-    # survivor to deadlock -- save then exit without tearing down the PG.
-    fluidcr.perform_checkpoint_and_exit(_active_backend_for_exit())
+    from fluidcr.distributed import (
+        _MANIFEST_WAIT_SECONDS,
+        is_full,
+        rank_is_target,
+        read_migration_targets,
+        survivor_pause_and_rebuild,
+    )
+
+    # The all-reduce already established that a round is pending, so the manifest
+    # exists by construction -- any failure to see it is a stale directory lookup on
+    # this node's NFS client, not an absent file. Waiting is the correct answer;
+    # guessing "all" would make a rank on another node drop VRAM it should keep.
+    targets = read_migration_targets(wait_seconds=_MANIFEST_WAIT_SECONDS)
+    if isinstance(targets, list) and not targets:
+        warn("Migration triggered but manifest target list is empty -- no-op.")
+        # This rank rendezvoused and will keep training, not exit -- so if it was
+        # the signalled rank, disarm the watchdog before it force-exits us.
+        fluidcr.cancel_checkpoint_watchdog()
+        fluidcr.clear_migration_flags()
+        return
+
+    rank = dist.get_rank()
+    world_size = dist.get_world_size()
+
+    if rank_is_target(rank, targets):
+        if is_full(targets, world_size):
+            log("Coordinated full checkpoint: this rank saves and exits.")
+        else:
+            log(f"Partial migration: rank {rank} is a target -- save, free GPU, exit.")
+        fluidcr.perform_checkpoint_and_exit(_active_backend_for_exit())
+        return
+
+    # Survivor: this rank parks for an unbounded time keeping its VRAM. If it was
+    # the rank that received SIGUSR1, its watchdog would otherwise force-exit it
+    # after the timeout -- disarm it now that we have safely rendezvoused.
+    fluidcr.cancel_checkpoint_watchdog()
+    log(f"Partial migration: rank {rank} is a survivor -- pause and rebuild NCCL.")
+    survivor_pause_and_rebuild()
 
 
 def _active_backend_for_exit() -> Any:
@@ -550,7 +636,30 @@ def _apply_patches(_module: Any) -> None:
         if hasattr(_signal, "SIGUSR1"):
             _signal.signal(_signal.SIGUSR1, _fluidcr_handler)
     except Exception as exc:  # pragma: no cover - defensive
-        log(f"Could not re-install SIGUSR1 handler: {exc}", level="DEBUG")
+        log(f"Could not re-install signal handlers: {exc}", level="DEBUG")
+
+    # -- torch.distributed.init_process_group (generation-scoped rendezvous) --
+    # A migration target comes back as a brand-new process and calls
+    # init_process_group itself, while survivors rebuild in place.  Both must land
+    # on the same store key namespace for the round, and it must not be the
+    # namespace of the communicator that was just destroyed -- see
+    # fluidcr.distributed.generation_scoped_store for why reusing it makes NCCL
+    # bootstrap against a dead socket.
+    import torch.distributed as _dist
+
+    _original_init_pg = _dist.init_process_group
+
+    @functools.wraps(_original_init_pg)
+    def _patched_init_process_group(*args: Any, **kwargs: Any) -> Any:
+        from fluidcr.distributed import scope_init_process_group_kwargs
+
+        try:
+            kwargs = scope_init_process_group_kwargs(args, kwargs)
+        except Exception as exc:  # pragma: no cover - defensive
+            warn(f"could not scope rendezvous to the migration generation: {exc}")
+        return _original_init_pg(*args, **kwargs)
+
+    _dist.init_process_group = _patched_init_process_group  # type: ignore[assignment]
 
     # -- nn.Module.__init__ -------------------------------------------------
     _original_module_init = nn.Module.__init__
@@ -561,6 +670,21 @@ def _apply_patches(_module: Any) -> None:
         _tracked_models.append(weakref.ref(self))
 
     nn.Module.__init__ = _patched_module_init  # type: ignore[method-assign]
+
+    # -- DistributedDataParallel.__init__ (record for survivor rebuild) ------
+    import torch.nn.parallel as _parallel
+
+    _DDP = _parallel.DistributedDataParallel
+    _original_ddp_init = _DDP.__init__
+
+    @functools.wraps(_original_ddp_init)
+    def _patched_ddp_init(self: Any, module: Any, *args: Any, **kwargs: Any) -> None:
+        _original_ddp_init(self, module, *args, **kwargs)
+        from fluidcr.distributed import record_ddp
+
+        record_ddp(self, args, kwargs)
+
+    _DDP.__init__ = _patched_ddp_init  # type: ignore[method-assign]
 
     # -- optim.Optimizer.__init__ -------------------------------------------
     _original_optimizer_init = optim.Optimizer.__init__

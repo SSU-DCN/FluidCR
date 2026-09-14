@@ -156,8 +156,8 @@ in principle — but sending to both keeps wall-clock to a single step:
 RANK0=$(kubectl get pod -n fluidcr-demo -l fluidcr-rank=0 -o jsonpath='{.items[0].metadata.name}')
 RANK1=$(kubectl get pod -n fluidcr-demo -l fluidcr-rank=1 -o jsonpath='{.items[0].metadata.name}')
 
-kubectl exec -n fluidcr-demo "$RANK0" -- fluidcr-ctrl checkpoint --all &
-kubectl exec -n fluidcr-demo "$RANK1" -- fluidcr-ctrl checkpoint --all &
+kubectl exec -n fluidcr-demo "$RANK0" -- fluidcr-ctrl checkpoint --rank all &
+kubectl exec -n fluidcr-demo "$RANK1" -- fluidcr-ctrl checkpoint --rank all &
 wait
 ```
 

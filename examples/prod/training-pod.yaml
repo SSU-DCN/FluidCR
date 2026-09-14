@@ -3,6 +3,7 @@ kind: Pod
 metadata:
   name: fluidcr-train-pip
   namespace: fluidcr-demo
+  
 spec:
   runtimeClassName: nvidia-cdi
   restartPolicy: Never
@@ -11,23 +12,35 @@ spec:
       resourceClaimName: shared-time-slicing-gpu
   containers:
   - name: trainer
-    image: docker.io/deepspeed/deepspeed:v072_torch112_cu117
+    image: 192.168.40.246:30080/anhvt/raytrain_base:v8
+    # image: anhvtssu/raytrain_base:v8
     imagePullPolicy: IfNotPresent
     command: ["/bin/bash", "-c"]
     args:
       - |
         echo "--> Installing dependencies..."
         python -m pip install --upgrade pip;
-        pip install fluidcr transformers==4.18.0;
-
+        pip install /checkpoint/dist/fluidcr-*.whl
         echo "--> Starting FluidCR Launcher (PyPI)..."
-        fluidcr-launcher python -u /workspace/train.py
+        exec fluidcr-launcher --debug python -u /workspace/train.py
     resources:
       claims:
         - name: shared-ts-gpu
     env:
       - name: OMP_NUM_THREADS
         value: "1"
+      ###
+      - name: GLIBC_TUNABLES
+        value: "glibc.cpu.hwcaps=-AVX512F,-AVX512BW,-AVX512CD,-AVX512DQ,-AVX512VL,-AVX512_VBMI,-AVX512_VBMI2,-AVX512_VNNI,-AVX512_BITALG,-AVX512_VPOPCNTDQ,-AVX512_IFMA,-AVX512_BF16,-AVX512_FP16"
+      - name: ATEN_CPU_CAPABILITY
+        value: "avx2"
+      - name: MKL_ENABLE_INSTRUCTIONS
+        value: "AVX2"
+      - name: OPENBLAS_CORETYPE
+        value: "Haswell"
+      - name: NPY_DISABLE_CPU_FEATURES
+        value: "AVX512F AVX512CD AVX512_SKX AVX512_CLX AVX512_CNL AVX512_ICL"
+      ###
     volumeMounts:
       - name: workspace
         mountPath: /workspace
@@ -38,4 +51,5 @@ spec:
       configMap:
         name: train-script
     - name: checkpoint-storage
-      emptyDir: {}
+      persistentVolumeClaim:
+        claimName: fluidcr-checkpoint-shared

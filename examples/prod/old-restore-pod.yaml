@@ -1,0 +1,53 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: fluidcr-restore-demo
+  namespace: fluidcr-demo
+  annotations:
+    # The checkpoint was taken from a webhook-injected training pod, so its CRIU
+    # image depends on the /opt/fluidcr payload bind mount. The restore pod must
+    # reproduce that exact mount or CRIU fails with:
+    #   "Missing bind mounts during restore from path: /opt/fluidcr"
+    #   "criu failed: type RESTORE errno 0"
+    # Opting in re-runs the same webhook injection (fluidcr-payload init container
+    # + /opt/fluidcr volume). The rewritten entrypoint/env are harmless on restore
+    # because CRIU resumes from memory instead of re-executing the command.
+    fluidcr.dcnlab.com/inject: "true"
+    checkpoint-restore.crio.io/trainer: "/var/lib/kubelet/checkpoints/checkpoint-fluidcr-train-pip_fluidcr-demo-trainer-2026-08-01T15:41:54+09:00.tar"
+    # checkpoint-restore.crio.io/trainer: "/var/lib/kubelet/checkpoints/checkpoint-fluidcr-train-demo_fluidcr-demo-trainer-2026-02-11T18:03:39+09:00.tar"
+spec:
+  runtimeClassName: nvidia-cdi
+  restartPolicy: Never
+  resourceClaims:
+    - name: shared-ts-gpu
+      resourceClaimName: shared-time-slicing-gpu-restore
+  containers:
+  - name: trainer
+    image: 192.168.40.246:30080/gpu-images/deepspeed:v072_torch112_cu117
+    imagePullPolicy: IfNotPresent
+    command: ["/bin/bash", "-c"]
+    args:
+      - |
+        echo "--> Installing dependencies..."
+        python -m pip install --upgrade pip;
+        pip install fluidcr transformers==4.18.0;
+
+        echo "--> Starting FluidCR Launcher (PyPI)..."
+        fluidcr-launcher python -u /workspace/train.py
+    resources:
+      claims:
+        - name: shared-ts-gpu
+    env:
+      - name: OMP_NUM_THREADS
+        value: "1"
+    volumeMounts:
+      - name: workspace
+        mountPath: /workspace
+      - name: checkpoint-storage
+        mountPath: /checkpoint
+  volumes:
+    - name: workspace
+      configMap:
+        name: train-script
+    - name: checkpoint-storage
+      emptyDir: {}

@@ -1,0 +1,440 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.20.1
+  name: trainingrestores.fluidcr.dcnlab.com
+spec:
+  group: fluidcr.dcnlab.com
+  names:
+    kind: TrainingRestore
+    listKind: TrainingRestoreList
+    plural: trainingrestores
+    singular: trainingrestore
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .spec.checkpointRef.name
+      name: Checkpoint
+      type: string
+    - jsonPath: .status.message
+      name: Message
+      priority: 1
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          TrainingRestore is the Schema for the trainingrestores API. It brings the
+          ranks of a completed TrainingCheckpoint back and releases the checkpoint
+          locks, so the paused survivors rebuild their process group and training
+          continues.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: spec defines the desired state of TrainingRestore
+            properties:
+              checkpointRef:
+                description: |-
+                  CheckpointRef is the TrainingCheckpoint to restore. Its status carries the
+                  per-rank archive path, node, StatefulSet and container, and its spec
+                  carries the selector and rank label, so nothing has to be repeated here.
+                properties:
+                  name:
+                    description: Name of the TrainingCheckpoint whose status describes
+                      the archives.
+                    minLength: 1
+                    type: string
+                required:
+                - name
+                type: object
+              consistencyPolicy:
+                default: Enforce
+                description: |-
+                  ConsistencyPolicy governs the check that runs after every rank is back and
+                  before the locks are released. It verifies two things: that each survivor
+                  recorded by the checkpoint is still the same pod (a replaced survivor lost
+                  the world's state with its VRAM), and that the ranks agree on the training
+                  step they hold. Neither failure is self-announcing -- DDP keeps
+                  all-reducing across ranks at different steps -- so the check is the only
+                  place a diverged world is caught.
+                enum:
+                - Enforce
+                - Warn
+                - Skip
+                type: string
+              ctrlPort:
+                description: |-
+                  CtrlPort overrides the in-pod FluidCR control-API port. When zero, the
+                  controller reuses the checkpoint's setting, then the pod's
+                  FLUIDCR_CTRL_PORT, falling back to 8298.
+                format: int32
+                maximum: 65535
+                minimum: 0
+                type: integer
+              placements:
+                description: |-
+                  Placements say, per rank, which resource that rank comes back into and what
+                  that resource asks for: the StatefulSet, its nodeSelector, the
+                  ResourceClaimTemplate behind its GPU, and -- only when the archive is not
+                  where the dump left it -- the archive path itself. A rank with no entry goes
+                  back into the StatefulSet that checkpointed it, unchanged, restored from the
+                  archive the checkpoint recorded.
+
+                  Keyed by rank, so one rank cannot be sent to two places. Two ranks may not
+                  name the same StatefulSet either: it runs a single pod, so the second rank
+                  would never be created.
+                items:
+                  description: |-
+                    RankPlacement says where one rank comes back: which workload resource holds it
+                    and what that resource asks the scheduler for. Without an entry a rank goes back
+                    into the StatefulSet that checkpointed it, unchanged.
+
+                    A CRIU restore rebuilds the PROCESS from the archive, so the resource's command,
+                    args and environment are never read -- the restored process carries its own,
+                    including RANK and FLUIDCR_CHECKPOINT_PATH. What the resource decides is the
+                    sandbox that process lands in: labels, volumes, /dev/shm, resource claims,
+                    limits, runtime class.
+
+                    THE ARCHIVE DECIDES THE NODE, UNLESS YOU SAY WHERE IT IS. The checkpoint is the
+                    archive, and a dump writes it to one node's disk, so by default the restored pod
+                    has to be scheduled onto the node that produced it: a NodeSelector that node
+                    cannot satisfy is rejected rather than applied, because the alternative is a pod
+                    that stays Pending until the readiness timeout with nothing saying why.
+
+                    ArchivePath is the escape hatch, and the only one: naming a path is how a caller
+                    states that the archive is readable somewhere the dump did not put it -- shared
+                    storage staged under the same path on every node, for instance. Moving a rank to
+                    another host therefore takes BOTH a NodeSelector naming that host and an
+                    ArchivePath valid there, and moving it without a path is refused rather than
+                    attempted.
+                  properties:
+                    archivePath:
+                      description: |-
+                        ArchivePath overrides the archive this rank is restored from. Empty -- the
+                        normal case -- takes the path the dump recorded in the checkpoint's
+                        status.ranks[].archivePath, which is the only place that path is authored, so
+                        restating it here buys nothing and can only be wrong.
+
+                        It becomes NEW information in exactly one situation: the archive is readable
+                        somewhere the dump did not put it, and this rank is being sent there. Setting
+                        it is therefore also the assertion that unlocks a NodeSelector naming another
+                        host -- without a path, such a selector is refused, because nothing stages an
+                        archive across nodes on its own.
+
+                        Nothing can verify the file: the controller reads Kubernetes objects, not node
+                        filesystems, so a path that is not there where the pod lands surfaces as a
+                        container-create failure during the CRIU restore. A path taken from here is
+                        always reported in status.ranks[].warning for that reason.
+                      pattern: ^/
+                      type: string
+                    nodeSelector:
+                      additionalProperties:
+                        type: string
+                      description: |-
+                        NodeSelector is merged into the pod template's nodeSelector, which is how a
+                        rank is aimed at particular hardware: kubernetes.io/hostname names a
+                        machine, a GPU label such as nvidia.com/gpu.product names a kind of
+                        accelerator.
+
+                        Every key is checked against the labels of the node holding this rank's
+                        archive, and a selector that node cannot satisfy is refused -- naming
+                        another host, or a GPU that host does not have, does not move the rank,
+                        it only makes the pod unschedulable. Stating the archive's own node
+                        explicitly is always valid, and is the normal way to write down where a
+                        rank is going.
+
+                        Keys given here belong to the caller and survive the restore: unlike the pin
+                        the controller adds by itself, Cleanup does not remove them.
+                      type: object
+                    rank:
+                      description: Rank this placement applies to.
+                      format: int32
+                      type: integer
+                    resourceClaimTemplateName:
+                      description: |-
+                        ResourceClaimTemplateName repoints the pod's single resource claim at
+                        another template, which is how the rank is given a different GPU
+                        allocation.
+
+                        This is the one field nothing can validate in advance. A CRIU-restored
+                        process resumes a CUDA context that was dumped against a specific device, so
+                        a template selecting different hardware makes the restore FAIL rather than
+                        move the rank; a template selecting an equivalent device generally works.
+                        The controller applies it and records a warning on the rank, rather than
+                        pretending to know which of the two it is.
+                      type: string
+                    statefulSetName:
+                      description: |-
+                        StatefulSetName redirects this rank into another StatefulSet, which must
+                        already exist in this namespace -- the controller patches and scales
+                        workloads, it never creates them. Empty keeps the one the checkpoint
+                        recorded.
+
+                        Two requirements on whichever resource ends up holding the rank are checked
+                        before anything is scaled, because both fail silently otherwise: the pod
+                        template must declare a container with the checkpointed name (the restore
+                        annotation is keyed by it, and a runtime that finds no such container starts
+                        the pod FRESH -- the rank rewinds to step 0 with no error anywhere), and its
+                        labels must match the checkpoint's selector and carry this rank's rank label
+                        (otherwise the restored pod is invisible to the controller and the round
+                        dies at the readiness timeout instead).
+                      type: string
+                  required:
+                  - rank
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - rank
+                x-kubernetes-list-type: map
+              ranks:
+                description: |-
+                  Ranks restricts the restore to a subset of the checkpoint's ranks. When
+                  empty every rank the checkpoint recorded is restored.
+                items:
+                  format: int32
+                  type: integer
+                type: array
+              readyTimeoutSeconds:
+                default: 900
+                description: |-
+                  ReadyTimeoutSeconds bounds how long the controller waits for the restored
+                  pods to become Ready, which includes image pull and the CRIU restore
+                  itself.
+                format: int32
+                minimum: 1
+                type: integer
+              resume:
+                default: true
+                description: |-
+                  Resume controls whether the controller releases the checkpoint locks once
+                  every rank is Ready, so the whole world continues. Setting it to false
+                  leaves the job paused for manual inspection.
+                type: boolean
+              resumeTimeoutSeconds:
+                default: 300
+                description: ResumeTimeoutSeconds bounds the resume call.
+                format: int32
+                minimum: 1
+                type: integer
+              statusTimeoutSeconds:
+                default: 30
+                description: |-
+                  StatusTimeoutSeconds bounds each in-pod /status call, which the controller
+                  makes while waiting for readiness and while verifying consistency.
+                format: int32
+                minimum: 1
+                type: integer
+            required:
+            - checkpointRef
+            type: object
+          status:
+            description: status defines the observed state of TrainingRestore
+            properties:
+              completionTime:
+                description: CompletionTime is when the workflow reached a terminal
+                  phase.
+                format: date-time
+                type: string
+              conditions:
+                description: |-
+                  Conditions represent the latest available observations of the
+                  TrainingRestore's current state.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              consistencyResult:
+                description: |-
+                  ConsistencyResult records what the consistency check concluded, including
+                  the divergence it tolerated under a Warn policy.
+                type: string
+              message:
+                description: Message provides human-readable detail about the current
+                  state.
+                type: string
+              observedGeneration:
+                description: ObservedGeneration is the spec generation last reconciled.
+                format: int64
+                type: integer
+              phase:
+                description: Phase is the overall phase of the workflow.
+                type: string
+              ranks:
+                description: Ranks tracks the per-rank progress of the workflow.
+                items:
+                  description: RankRestoreStatus tracks one restored rank.
+                  properties:
+                    appliedAnnotation:
+                      description: |-
+                        AppliedAnnotation is the annotation key the controller added to the pod
+                        template. Recorded so cleanup removes exactly what the restore added and
+                        nothing a user put there.
+                      type: string
+                    appliedNodeSelectorKeys:
+                      description: |-
+                        AppliedNodeSelectorKeys are the nodeSelector keys the controller added to
+                        pin this rank at its archive, and therefore the only ones cleanup deletes.
+                        A key the pod template already carried is never listed here; if its value
+                        had to be replaced it goes to OverwrittenNodeSelector instead, which cleanup
+                        puts back rather than removes.
+                      items:
+                        type: string
+                      type: array
+                    archivePath:
+                      description: ArchivePath is the CRIU archive this rank was restored
+                        from.
+                      type: string
+                    globalStep:
+                      description: |-
+                        GlobalStep is the training step this rank comes back at, as recorded by the
+                        checkpoint: the process image in the archive carries that step.
+                      format: int64
+                      type: integer
+                    message:
+                      description: Message provides per-rank detail, including the
+                        error on failure.
+                      type: string
+                    nodeName:
+                      description: NodeName is the node the restored pod actually
+                        landed on.
+                      type: string
+                    overwrittenNodeSelector:
+                      additionalProperties:
+                        type: string
+                      description: |-
+                        OverwrittenNodeSelector holds the nodeSelector entries that were already
+                        on the pod template with a different value when the controller pinned this
+                        rank at its archive. Cleanup puts them back, so a CRIU restore borrows the
+                        pin for the length of the restore instead of permanently renailing the
+                        rank to whichever node happened to hold that round's archive.
+                      type: object
+                    phase:
+                      description: Phase is the per-rank phase.
+                      type: string
+                    podName:
+                      description: PodName is the restored pod, once it exists.
+                      type: string
+                    rank:
+                      description: Rank is the rank number.
+                      format: int32
+                      type: integer
+                    statefulSetName:
+                      description: |-
+                        StatefulSetName is the StatefulSet this rank is actually being restored
+                        into, and therefore the one cleanup and the finalizer undo: the one the
+                        checkpoint recorded, or the spec.placements entry that replaced it.
+                      type: string
+                    warning:
+                      description: |-
+                        Warning records something about this rank the controller noticed while
+                        preparing it, did not refuse, and cannot fix by itself -- most usefully a
+                        placement the pod template's own node pin will stop from landing. Unlike
+                        Message it is not cleared as the rank advances, because the consequence
+                        only shows up later, as a readiness timeout with no stated cause.
+                      type: string
+                  required:
+                  - rank
+                  type: object
+                type: array
+              resumePod:
+                description: ResumePod is the pod that received the resume call.
+                type: string
+              resumeResult:
+                description: ResumeResult summarizes the resume response.
+                type: string
+              scaleUpStartedTime:
+                description: |-
+                  ScaleUpStartedTime is when the first StatefulSet was scaled back up. The
+                  readiness timeout is measured from here.
+                format: date-time
+                type: string
+              startTime:
+                description: StartTime is when the workflow started.
+                format: date-time
+                type: string
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

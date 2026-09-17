@@ -15,10 +15,10 @@ spec:
   # gpu-1 is the only node with a HAMi ResourceSlice for V100 devices; gpu-3
   # publishes an RTX 5090 and storage-gpu-0 has no working kubelet plugin.
   nodeSelector:
-    kubernetes.io/hostname: gpu-1
+    kubernetes.io/hostname: gpu-3
   resourceClaims:
     - name: gpu
-      resourceClaimTemplateName: vscode-gpu-hami-v100
+      resourceClaimTemplateName: vscode-gpu-hami-5090
 
   restartPolicy: Never
   securityContext:
@@ -28,7 +28,7 @@ spec:
 
   initContainers:
   - name: provision-code-server
-    image: curlimages/curl:8.11.1
+    image: 192.168.40.246:30080/anhvt/curl:8.11.1
     imagePullPolicy: IfNotPresent
     command: ["sh", "-c"]
     args:
@@ -56,7 +56,7 @@ spec:
   # `kubectl exec`, and the editor image ships no kubectl. It lands next to
   # code-server on the hostPath, so it is downloaded once per node.
   - name: provision-kubectl
-    image: curlimages/curl:8.11.1
+    image: 192.168.40.246:30080/anhvt/curl:8.11.1
     imagePullPolicy: IfNotPresent
     command: ["sh", "-c"]
     args:
@@ -83,7 +83,7 @@ spec:
 
   # restore with hami
   - name: fix-hami-dir-perms
-    image: curlimages/curl:8.11.1
+    image: 192.168.40.246:30080/anhvt/curl:8.11.1
     imagePullPolicy: IfNotPresent
     command: ["sh", "-c", "chmod 0777 /mnt/hami-dir && ls -ld /mnt/hami-dir"]
     securityContext:
@@ -96,7 +96,7 @@ spec:
   containers:
   # Editor only. Never checkpointed, holds no GPU claim.
   - name: vscode
-    image: vitu1/kernel-huggingface-gpu:3.2.3-cu121
+    image: 192.168.40.246:30080/anhvt/kernel-huggingface-gpu:3.2.3-cu121
     imagePullPolicy: IfNotPresent
     command: ["sh", "-c"]
     args:
@@ -128,7 +128,7 @@ spec:
       name: workspace
 
   - name: trainer
-    image: vitu1/kernel-huggingface-gpu:3.2.3-cu121
+    image: 192.168.40.246:30080/anhvt/kernel-huggingface-gpu:3.2.3-cu121
     imagePullPolicy: IfNotPresent
     command: ["sh", "-c"]
     args:

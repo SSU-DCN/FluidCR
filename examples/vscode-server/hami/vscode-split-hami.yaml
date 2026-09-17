@@ -1,18 +1,3 @@
-# HAMi variant of ../vscode-split.yaml. Identical split-container layout
-# (editor container without GPU, trainer container that gets checkpointed),
-# the only functional change is the claim template it references:
-# vscode-gpu-hami-v100 (device class hami-core-gpu.project-hami.io) instead of
-# vscode-gpu-v100 (device class gpu.nvidia.com), so the trainer gets a HAMi
-# vGPU slice rather than a whole physical V100.
-#
-# Kept as a separate pod name/label (vscode-split) so it can run next to
-# the existing vscode-split pod on gpu-1 and the two allocations can be
-# compared. Both share the vscode-workspace PVC (ReadWriteMany) and the
-# /opt/remote-dev-instances hostPath, which is intentional: the code-server
-# install and the FluidCR extension are provisioned once per node.
-#
-# Apply order: rbac-exec.yaml and workspace-pvc.yaml (from the parent
-# directory), then resource-claim-template-hami-v100.yaml, then this file.
 apiVersion: v1
 kind: Pod
 metadata:
@@ -46,7 +31,7 @@ spec:
 
   initContainers:
   - name: provision-code-server
-    image: curlimages/curl:8.11.1
+    image: 192.168.40.246:30080/anhvt/curl:8.11.1
     imagePullPolicy: IfNotPresent
     command: ["sh", "-c"]
     args:
@@ -74,7 +59,7 @@ spec:
   # `kubectl exec`, and the editor image ships no kubectl. It lands next to
   # code-server on the hostPath, so it is downloaded once per node.
   - name: provision-kubectl
-    image: curlimages/curl:8.11.1
+    image: 192.168.40.246:30080/anhvt/curl:8.11.1
     imagePullPolicy: IfNotPresent
     command: ["sh", "-c"]
     args:
@@ -102,7 +87,7 @@ spec:
   containers:
   # Editor only. Never checkpointed, holds no GPU claim.
   - name: vscode
-    image: vitu1/kernel-huggingface-gpu:3.2.3-cu121
+    image: 192.168.40.246:30080/anhvt/kernel-huggingface-gpu:3.2.3-cu121
     imagePullPolicy: IfNotPresent
     command: ["sh", "-c"]
     args:
@@ -142,7 +127,7 @@ spec:
   # in the template (cores/memory), so nvidia-smi inside this container should
   # report the sliced memory, not the full 32Gi of the physical V100.
   - name: trainer
-    image: vitu1/kernel-huggingface-gpu:3.2.3-cu121
+    image: 192.168.40.246:30080/anhvt/kernel-huggingface-gpu:3.2.3-cu121
     imagePullPolicy: IfNotPresent
     command: ["sh", "-c"]
     args:

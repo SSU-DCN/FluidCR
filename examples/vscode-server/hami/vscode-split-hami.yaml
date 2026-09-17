@@ -176,6 +176,20 @@ spec:
       value: /home/jovyan/checkpoints
     - name: FLUIDCR_REGISTRY_DIR
       value: /tmp/fluidcr-workers
+    ### variable to restore in gpu-3
+    - name: GLIBC_TUNABLES
+      value: glibc.cpu.hwcaps=-AVX512F,-AVX512VL,-AVX512BW,-AVX512DQ,-AVX512CD
+    - name: ATEN_CPU_CAPABILITY
+      value: avx2
+    - name: ONEDNN_MAX_CPU_ISA
+      value: AVX2
+    - name: MKL_ENABLE_INSTRUCTIONS
+      value: AVX2
+    - name: OPENBLAS_CORETYPE
+      value: Haswell
+    - name: NPY_DISABLE_CPU_FEATURES
+      value: AVX512F AVX512CD AVX512_SKX
+    ###
     resources:
       claims:
         - name: gpu

@@ -4,7 +4,7 @@ metadata:
   name: vscode-split
   namespace: anhvt
   annotations:
-    checkpoint-restore.crio.io/trainer: /var/lib/kubelet/checkpoints/checkpoint-vscode-split_anhvt-trainer-2026-09-16T16:07:29+09:00.tar
+    checkpoint-restore.crio.io/trainer: /var/lib/kubelet/checkpoints/checkpoint-vscode-split_anhvt-trainer-2026-09-17T16:09:56+09:00.tar
     cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
   labels:
     app: vscode-split
@@ -17,10 +17,10 @@ spec:
   serviceAccountName: vscode-exec
 
   nodeSelector:
-    kubernetes.io/hostname: gpu-1
+    kubernetes.io/hostname: gpu-3
   resourceClaims:
     - name: gpu
-      resourceClaimTemplateName: vscode-gpu-v100
+      resourceClaimTemplateName: vscode-gpu-5090
 
   restartPolicy: Never
   securityContext:
@@ -30,7 +30,7 @@ spec:
 
   initContainers:
   - name: provision-code-server
-    image: curlimages/curl:8.11.1
+    image: 192.168.40.246:30080/anhvt/curl:8.11.1
     imagePullPolicy: IfNotPresent
     command: ["sh", "-c"]
     args:
@@ -62,7 +62,7 @@ spec:
   # `kubectl exec`, and the editor image ships no kubectl. It lands next to
   # code-server on the hostPath, so it is downloaded once per node.
   - name: provision-kubectl
-    image: curlimages/curl:8.11.1
+    image: 192.168.40.246:30080/anhvt/curl:8.11.1
     imagePullPolicy: IfNotPresent
     command: ["sh", "-c"]
     args:
@@ -90,7 +90,7 @@ spec:
   containers:
   # Editor only. Never checkpointed, holds no GPU claim.
   - name: vscode
-    image: vitu1/kernel-huggingface-gpu:3.2.3-cu121
+    image: 192.168.40.246:30080/anhvt/kernel-huggingface-gpu:3.2.3-cu121
     imagePullPolicy: IfNotPresent
     command: ["sh", "-c"]
     args:
@@ -122,7 +122,7 @@ spec:
       name: workspace
 
   - name: trainer
-    image: vitu1/kernel-huggingface-gpu:3.2.3-cu121
+    image: 192.168.40.246:30080/anhvt/kernel-huggingface-gpu:3.2.3-cu121
     imagePullPolicy: IfNotPresent
     command: ["sh", "-c"]
     args:
@@ -171,6 +171,20 @@ spec:
       value: /home/jovyan/checkpoints
     - name: FLUIDCR_REGISTRY_DIR
       value: /tmp/fluidcr-workers
+    ### variable to restore in gpu-3
+    - name: GLIBC_TUNABLES
+      value: glibc.cpu.hwcaps=-AVX512F,-AVX512VL,-AVX512BW,-AVX512DQ,-AVX512CD
+    - name: ATEN_CPU_CAPABILITY
+      value: avx2
+    - name: ONEDNN_MAX_CPU_ISA
+      value: AVX2
+    - name: MKL_ENABLE_INSTRUCTIONS
+      value: AVX2
+    - name: OPENBLAS_CORETYPE
+      value: Haswell
+    - name: NPY_DISABLE_CPU_FEATURES
+      value: AVX512F AVX512CD AVX512_SKX
+    ###
     resources:
       claims:
         - name: gpu

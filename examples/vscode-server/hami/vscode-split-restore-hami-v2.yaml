@@ -4,7 +4,7 @@ metadata:
   name: vscode-split
   namespace: anhvt
   annotations:
-    checkpoint-restore.crio.io/trainer: /var/lib/kubelet/checkpoints/checkpoint-vscode-split_anhvt-trainer-2026-09-17T10:50:45+09:00.tar
+    checkpoint-restore.crio.io/trainer: /var/lib/kubelet/checkpoints/checkpoint-vscode-split_anhvt-trainer-2026-09-17T16:27:26+09:00.tar
     cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
   labels:
     hami.io/dra: "true"
@@ -16,10 +16,10 @@ spec:
   # gpu-1 is the only node with a HAMi ResourceSlice for V100 devices; gpu-3
   # publishes an RTX 5090 and storage-gpu-0 has no working kubelet plugin.
   nodeSelector:
-    kubernetes.io/hostname: gpu-1
+    kubernetes.io/hostname: gpu-3
   resourceClaims:
     - name: gpu
-      resourceClaimTemplateName: vscode-gpu-hami-v100
+      resourceClaimTemplateName: vscode-gpu-hami-5090
 
   restartPolicy: Never
   securityContext:
@@ -81,6 +81,18 @@ spec:
     volumeMounts:
     - mountPath: /opt/remote-dev
       name: remote-dev
+
+  # # restore with hami
+  # - name: fix-hami-dir-perms
+  #   image: 192.168.40.246:30080/anhvt/curl:8.11.1
+  #   imagePullPolicy: IfNotPresent
+  #   command: ["sh", "-c", "chmod 0777 /mnt/hami-dir && ls -ld /mnt/hami-dir"]
+  #   securityContext:
+  #     runAsUser: 0
+  #     runAsGroup: 0
+  #   volumeMounts:
+  #   - mountPath: /mnt/hami-dir
+  #     name: hami-container-dir
 
   containers:
   # Editor only. Never checkpointed, holds no GPU claim.
@@ -166,6 +178,20 @@ spec:
       value: /home/jovyan/checkpoints
     - name: FLUIDCR_REGISTRY_DIR
       value: /tmp/fluidcr-workers
+    ### variable to restore in gpu-3
+    - name: GLIBC_TUNABLES
+      value: glibc.cpu.hwcaps=-AVX512F,-AVX512VL,-AVX512BW,-AVX512DQ,-AVX512CD
+    - name: ATEN_CPU_CAPABILITY
+      value: avx2
+    - name: ONEDNN_MAX_CPU_ISA
+      value: AVX2
+    - name: MKL_ENABLE_INSTRUCTIONS
+      value: AVX2
+    - name: OPENBLAS_CORETYPE
+      value: Haswell
+    - name: NPY_DISABLE_CPU_FEATURES
+      value: AVX512F AVX512CD AVX512_SKX
+    ###
     resources:
       claims:
         - name: gpu
@@ -178,6 +204,9 @@ spec:
     volumeMounts:
     - mountPath: /home/jovyan/work
       name: workspace
+    # # restore with hami
+    # - mountPath: /usr/local/vgpu/containers/7c1161f3-81e6-4f3d-82ce-6ff5149f397c_trainer
+    #   name: hami-container-dir
 
   volumes:
   - name: remote-dev
@@ -187,5 +216,9 @@ spec:
   - name: workspace
     persistentVolumeClaim:
       claimName: vscode-workspace
-
+  # # restore with hami
+  # - name: hami-container-dir
+  #   hostPath:
+  #     path: /usr/local/vgpu/containers/7c1161f3-81e6-4f3d-82ce-6ff5149f397c_trainer
+  #     type: DirectoryOrCreate
 

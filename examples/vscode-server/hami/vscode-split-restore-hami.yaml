@@ -4,7 +4,7 @@ metadata:
   name: vscode-split
   namespace: anhvt
   annotations:
-    checkpoint-restore.crio.io/trainer: /var/lib/kubelet/checkpoints/checkpoint-vscode-split_anhvt-trainer-2026-09-16T15:43:37+09:00.tar
+    checkpoint-restore.crio.io/trainer: /var/lib/kubelet/checkpoints/checkpoint-vscode-split_anhvt-trainer-2026-09-17T16:27:26+09:00.tar
     cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
   labels:
     app: vscode-split
@@ -177,6 +177,20 @@ spec:
       value: /home/jovyan/checkpoints
     - name: FLUIDCR_REGISTRY_DIR
       value: /tmp/fluidcr-workers
+    ### variable to restore in gpu-3
+    - name: GLIBC_TUNABLES
+      value: glibc.cpu.hwcaps=-AVX512F,-AVX512VL,-AVX512BW,-AVX512DQ,-AVX512CD
+    - name: ATEN_CPU_CAPABILITY
+      value: avx2
+    - name: ONEDNN_MAX_CPU_ISA
+      value: AVX2
+    - name: MKL_ENABLE_INSTRUCTIONS
+      value: AVX2
+    - name: OPENBLAS_CORETYPE
+      value: Haswell
+    - name: NPY_DISABLE_CPU_FEATURES
+      value: AVX512F AVX512CD AVX512_SKX
+    ###
     resources:
       claims:
         - name: gpu
@@ -190,7 +204,7 @@ spec:
     - mountPath: /home/jovyan/work
       name: workspace
     # restore with hami
-    - mountPath: /usr/local/vgpu/containers/aab93ac2-045b-4ea7-9fb3-d40febf792ad_trainer
+    - mountPath: /usr/local/vgpu/containers/7c1161f3-81e6-4f3d-82ce-6ff5149f397c_trainer
       name: hami-container-dir
 
   volumes:
@@ -204,6 +218,6 @@ spec:
   # restore with hami
   - name: hami-container-dir
     hostPath:
-      path: /usr/local/vgpu/containers/aab93ac2-045b-4ea7-9fb3-d40febf792ad_trainer
+      path: /usr/local/vgpu/containers/7c1161f3-81e6-4f3d-82ce-6ff5149f397c_trainer
       type: DirectoryOrCreate
 

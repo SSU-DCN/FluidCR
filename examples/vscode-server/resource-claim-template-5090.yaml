@@ -1,0 +1,24 @@
+# DRA template cho pod code-server. Template là namespaced nên bắt buộc phải
+# nằm cùng namespace với pod (anhvt) — không tham chiếu chéo namespace được,
+# đó là lý do không dùng thẳng fluidcr-ddp-gpu-v100 bên ns fluidcr-demo.
+# Bản thân template không sinh ra gì cả: ResourceClaim chỉ được controller tạo
+# khi có pod tham chiếu nó, tên dạng <pod>-gpu-<hậu tố>, owner là pod nên bị
+# GC cùng pod.
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: vscode-gpu-5090
+  namespace: anhvt
+spec:
+  spec:
+    devices:
+      requests:
+        - name: gpu
+          exactly:
+            allocationMode: ExactCount
+            count: 1
+            deviceClassName: gpu.nvidia.com
+            selectors:
+              - cel:
+                  expression: >
+                    device.attributes["gpu.nvidia.com"].productName.contains("5090")

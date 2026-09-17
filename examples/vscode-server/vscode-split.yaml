@@ -29,7 +29,7 @@ spec:
 
   initContainers:
   - name: provision-code-server
-    image: curlimages/curl:8.11.1
+    image: 192.168.40.246:30080/anhvt/curl:8.11.1
     imagePullPolicy: IfNotPresent
     command: ["sh", "-c"]
     args:
@@ -61,7 +61,7 @@ spec:
   # `kubectl exec`, and the editor image ships no kubectl. It lands next to
   # code-server on the hostPath, so it is downloaded once per node.
   - name: provision-kubectl
-    image: curlimages/curl:8.11.1
+    image: 192.168.40.246:30080/anhvt/curl:8.11.1
     imagePullPolicy: IfNotPresent
     command: ["sh", "-c"]
     args:
@@ -89,7 +89,7 @@ spec:
   containers:
   # Editor only. Never checkpointed, holds no GPU claim.
   - name: vscode
-    image: vitu1/kernel-huggingface-gpu:3.2.3-cu121
+    image: 192.168.40.246:30080/anhvt/kernel-huggingface-gpu:3.2.3-cu121
     imagePullPolicy: IfNotPresent
     command: ["sh", "-c"]
     args:
@@ -125,7 +125,7 @@ spec:
   # (setsid nohup) and reparent to it, which keeps them inside the dumped tree
   # while keeping them off any pty.
   - name: trainer
-    image: vitu1/kernel-huggingface-gpu:3.2.3-cu121
+    image: 192.168.40.246:30080/anhvt/kernel-huggingface-gpu:3.2.3-cu121
     imagePullPolicy: IfNotPresent
     command: ["sh", "-c"]
     args:
@@ -174,6 +174,20 @@ spec:
       value: /home/jovyan/checkpoints
     - name: FLUIDCR_REGISTRY_DIR
       value: /tmp/fluidcr-workers
+    ### variable to restore in gpu-3
+    - name: GLIBC_TUNABLES
+      value: glibc.cpu.hwcaps=-AVX512F,-AVX512VL,-AVX512BW,-AVX512DQ,-AVX512CD
+    - name: ATEN_CPU_CAPABILITY
+      value: avx2
+    - name: ONEDNN_MAX_CPU_ISA
+      value: AVX2
+    - name: MKL_ENABLE_INSTRUCTIONS
+      value: AVX2
+    - name: OPENBLAS_CORETYPE
+      value: Haswell
+    - name: NPY_DISABLE_CPU_FEATURES
+      value: AVX512F AVX512CD AVX512_SKX
+    ###
     resources:
       claims:
         - name: gpu

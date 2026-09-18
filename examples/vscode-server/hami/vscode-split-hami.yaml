@@ -87,7 +87,7 @@ spec:
   containers:
   # Editor only. Never checkpointed, holds no GPU claim.
   - name: vscode
-    image: 192.168.40.246:30080/anhvt/kernel-huggingface-gpu:3.2.3-cu121
+    image: 192.168.40.246:30080/anhvt/kernel-huggingface-gpu:3.2.3-cu128
     imagePullPolicy: IfNotPresent
     command: ["sh", "-c"]
     args:
@@ -127,7 +127,7 @@ spec:
   # in the template (cores/memory), so nvidia-smi inside this container should
   # report the sliced memory, not the full 32Gi of the physical V100.
   - name: trainer
-    image: 192.168.40.246:30080/anhvt/kernel-huggingface-gpu:3.2.3-cu121
+    image: 192.168.40.246:30080/anhvt/kernel-huggingface-gpu:3.2.3-cu128
     imagePullPolicy: IfNotPresent
     command: ["sh", "-c"]
     args:

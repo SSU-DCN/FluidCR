@@ -1,0 +1,24 @@
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: vscode-gpu-hami-v100-16gb
+  namespace: anhvt
+spec:
+  spec:
+    devices:
+      requests:
+        - name: gpu
+          exactly:
+            allocationMode: ExactCount
+            count: 1
+            deviceClassName: hami-core-gpu.project-hami.io
+            # Slice of one physical GPU: 30% of the SMs and 8Gi of the 32Gi
+            # framebuffer. Raise or lower these to test different splits.
+            capacity:
+              requests:
+                cores: "30"
+                memory: 16Gi
+            selectors:
+              - cel:
+                  expression: >
+                    device.attributes["hami-core-gpu.project-hami.io"].productName.contains("V100")

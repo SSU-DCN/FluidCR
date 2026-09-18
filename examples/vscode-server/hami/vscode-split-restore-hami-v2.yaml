@@ -4,7 +4,7 @@ metadata:
   name: vscode-split
   namespace: anhvt
   annotations:
-    checkpoint-restore.crio.io/trainer: /var/lib/kubelet/checkpoints/checkpoint-vscode-split_anhvt-trainer-2026-09-17T16:27:26+09:00.tar
+    checkpoint-restore.crio.io/trainer: /var/lib/kubelet/checkpoints/checkpoint-vscode-split_anhvt-trainer-2026-09-18T17:48:52+09:00.tar
     cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
   labels:
     hami.io/dra: "true"
@@ -16,10 +16,10 @@ spec:
   # gpu-1 is the only node with a HAMi ResourceSlice for V100 devices; gpu-3
   # publishes an RTX 5090 and storage-gpu-0 has no working kubelet plugin.
   nodeSelector:
-    kubernetes.io/hostname: gpu-3
+    kubernetes.io/hostname: gpu-1
   resourceClaims:
     - name: gpu
-      resourceClaimTemplateName: vscode-gpu-hami-5090
+      resourceClaimTemplateName: vscode-gpu-hami-v100-16gb
 
   restartPolicy: Never
   securityContext:
@@ -97,7 +97,7 @@ spec:
   containers:
   # Editor only. Never checkpointed, holds no GPU claim.
   - name: vscode
-    image: 192.168.40.246:30080/anhvt/kernel-huggingface-gpu:3.2.3-cu121
+    image: 192.168.40.246:30080/anhvt/kernel-huggingface-gpu:3.2.3-cu128
     imagePullPolicy: IfNotPresent
     command: ["sh", "-c"]
     args:
@@ -129,7 +129,7 @@ spec:
       name: workspace
 
   - name: trainer
-    image: 192.168.40.246:30080/anhvt/kernel-huggingface-gpu:3.2.3-cu121
+    image: 192.168.40.246:30080/anhvt/kernel-huggingface-gpu:3.2.3-cu128
     imagePullPolicy: IfNotPresent
     command: ["sh", "-c"]
     args:

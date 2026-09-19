@@ -41,3 +41,36 @@ subjects:
 - kind: ServiceAccount
   name: vscode-exec
   namespace: anhvt
+---
+# Lets the editor container ask the kubelet to checkpoint the trainer container.
+#
+# The endpoint belongs to the kubelet, not to the API server, but the kubelet
+# authorises a request by asking the API server a SubjectAccessReview, so the
+# permission is an ordinary RBAC rule. Cluster-scoped because `nodes` is.
+#
+# checkpoint-pod-vscode-server.sh mints a token for `checkpoint-sa` in the
+# `default` namespace instead; that is the right shape for a script run by an
+# admin, and the wrong one here, where the pod already carries a token of its
+# own and minting another would need permission over a second service account
+# in a namespace this pod has no other business in.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: vscode-checkpoint
+rules:
+- apiGroups: [""]
+  resources: ["nodes/checkpoint"]
+  verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: vscode-checkpoint
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: vscode-checkpoint
+subjects:
+- kind: ServiceAccount
+  name: vscode-exec
+  namespace: anhvt

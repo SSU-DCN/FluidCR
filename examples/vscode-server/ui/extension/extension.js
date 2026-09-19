@@ -27,11 +27,13 @@
 
 const vscode = require('vscode');
 const http = require('http');
+const https = require('https');
 const os = require('os');
 const fs = require('fs');
 const { execFile, spawn } = require('child_process');
 
 const NAMESPACE_FILE = '/var/run/secrets/kubernetes.io/serviceaccount/namespace';
+const TOKEN_FILE = '/var/run/secrets/kubernetes.io/serviceaccount/token';
 const BUNDLED_KUBECTL = '/opt/remote-dev/bin/kubectl';
 
 // kubectl refuses to allocate a tty unless its own stdin is one, and here it is
@@ -332,6 +334,8 @@ function createWritableTerminal(name) {
 
 let controlTerm = null;
 let logsTerm = null;
+// The `tail` behind logsTerm while it runs, null once it has ended.
+let logsProc = null;
 
 function control() {
 	if (!controlTerm) {
@@ -350,13 +354,16 @@ function report(text) {
 
 /* -- trainer ------------------------------------------------------------ */
 
-/** Run a shell snippet inside the trainer container. Resolves with stdout. */
-function execInTrainer(script) {
-	const args = execArgs(['sh', '-c', script]);
+// Long enough for a round trip to the cluster, and short enough that a wedged
+// call gives up while the user is still watching.
+const EXEC_TIMEOUT = 30000;
+
+/** Run kubectl and resolve with its stdout. */
+function runKubectl(args, timeout) {
 	OUTPUT.appendLine(`$ ${kubectl()} ${args.join(' ')}`);
 
 	return new Promise((resolve, reject) => {
-		execFile(kubectl(), args, { timeout: 30000 }, (err, stdout, stderr) => {
+		execFile(kubectl(), args, { timeout: timeout || EXEC_TIMEOUT }, (err, stdout, stderr) => {
 			if (stdout) {
 				OUTPUT.appendLine(stdout.trimEnd());
 			}
@@ -372,11 +379,30 @@ function execInTrainer(script) {
 	});
 }
 
-/** PIDs of every running launcher. */
-async function launcherPids() {
-	// pgrep exits 1 when nothing matches, which execFile reports as an error,
-	// so the `|| true` keeps that out of the rejection path.
-	const out = await execInTrainer(`pgrep -f "${LAUNCHER_PATTERN}" || true`);
+/**
+ * Run a shell snippet inside the trainer container. Resolves with stdout.
+ *
+ * `timeout` is for the commands that wait on the job rather than on the
+ * cluster: pausing the ranks returns only once each of them has reached a safe
+ * point, which is a training step away, not a round trip away.
+ */
+function execInTrainer(script, timeout) {
+	return runKubectl(execArgs(['sh', '-c', script]), timeout);
+}
+
+/**
+ * PIDs of every running launcher.
+ *
+ * `run` chooses the transport. Start and Stop pass the session, where this
+ * costs 7ms instead of 130ms and is the whole of what they do. Checkpoint
+ * leaves it at kubectl: it goes on to spend seconds in the container and then
+ * minutes in CRIU, so a tenth of a second buys nothing, and its other commands
+ * are parsed as structure, which the session's pty is no good for.
+ */
+async function launcherPids(run) {
+	// pgrep exits 1 when nothing matches, which both runners report as an
+	// error, so the `|| true` keeps that out of the rejection path.
+	const out = await (run || execInTrainer)(`pgrep -f "${LAUNCHER_PATTERN}" || true`);
 	return out.split('\n').map((line) => line.trim()).filter(Boolean);
 }
 
@@ -411,12 +437,225 @@ function buildStartScript(command) {
 	// setsid makes the launcher a session leader, so it survives this exec
 	// session ending and its PGID equals its PID, which is what lets Stop
 	// signal the whole job with a single negative kill.
-	return [
+	//
+	// The braces matter: `&` binds to the whole AND-list, so without them the
+	// `cd`, the `mkdir` and the `rm` are backgrounded too, in a shell that stays
+	// on as the launcher's parent with the fds it was started with. Reparented
+	// to the container's init, that shell is inside what a checkpoint dumps,
+	// while the terminal on its fd 1 is not -- CRIU stops at "dangling tty with
+	// sid N on peer fd 1" and the dump fails. Backgrounding the launcher alone
+	// puts the redirection on the only process that survives, so nothing in the
+	// job's tree holds anything but the log file. It also means a bad workdir is
+	// reported now instead of vanishing into a background exit status.
+	const prepare = [
 		`cd ${workdir}`,
 		`mkdir -p ${logDir}`,
-		`rm -f ${logFile}`,
-		`setsid nohup fluidcr-launcher ${launcherArgs} ${unbuffer(command)} >> ${logFile} 2>&1 < /dev/null &`
+		`rm -f ${logFile}`
 	].join(' && ');
+
+	const launch = `setsid nohup fluidcr-launcher ${launcherArgs} ${unbuffer(command)}`
+		+ ` >> ${logFile} 2>&1 < /dev/null &`;
+
+	return `${prepare} && { ${launch} }`;
+}
+
+/* -- checkpoint --------------------------------------------------------- */
+
+// Pausing the ranks, and letting them go again. The pause is what makes the
+// dump usable: each rank stops at a step boundary and the launcher holds the
+// weights in a memfd it keeps open, so the container image carries a state that
+// is consistent rather than one caught mid-step.
+const PAUSE_COMMAND = 'fluidcr-ctrl checkpoint --rank all';
+const RESUME_COMMAND = 'fluidcr-ctrl resume --all';
+
+// A worker that took the signal. The rank branch prints only these three:
+// `checkpoint-signalled`, `skipped-no-gpu` for a worker holding no GPU, and
+// `gone` for one that exited between being registered and being signalled.
+const RANK_SIGNALLED = /^PID\s+\d+:\s+checkpoint-signalled$/;
+
+// `fluidcr-ctrl status` costs about two seconds, nearly all of it the Python
+// interpreter starting, so the poll below is deliberately unhurried.
+const PARK_POLL_INTERVAL = 2000;
+
+function delay(ms) {
+	return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** The trainer's status snapshot, as `fluidcr-ctrl status` prints it. */
+async function trainerStatus() {
+	const output = await execInTrainer('fluidcr-ctrl status');
+	try {
+		return JSON.parse(output);
+	} catch (err) {
+		throw new Error(`cannot read the job status: ${output.trim() || err.message}`);
+	}
+}
+
+/**
+ * Wait until the job has come to rest on its lock.
+ *
+ * `gpu_workers_alive` at zero with a lock present is what fluidcr's own status
+ * snapshot calls the only safe moment to take a container checkpoint: the
+ * worker has saved its state into the launcher's memfd, released its VRAM and
+ * exited, and the launcher is parked at the lock. Dumping earlier catches a
+ * process still holding GPU memory.
+ *
+ * Nothing here is matched against a PID. The signal reached a worker that was
+ * alive and on the GPU, so only that worker leaving can take the count to
+ * zero; a lock left behind by an abandoned round cannot bring that about by
+ * itself.
+ */
+async function waitForPark(seconds) {
+	const deadline = Date.now() + seconds * 1000;
+
+	for (;;) {
+		const snapshot = await trainerStatus();
+		const locks = snapshot.locks || [];
+		if (snapshot.gpu_workers_alive === 0 && locks.length > 0) {
+			return;
+		}
+		if (Date.now() >= deadline) {
+			throw new Error(`the job had not stopped ${seconds}s after the signal `
+				+ `(gpu_workers_alive ${snapshot.gpu_workers_alive}, ${locks.length} lock(s))`);
+		}
+		await delay(PARK_POLL_INTERVAL);
+	}
+}
+
+/**
+ * Pause the job and wait for it to stop. Throws if it does not.
+ *
+ * `fluidcr-ctrl checkpoint --rank all` bumps the generation, writes the
+ * manifest and sends SIGUSR1, then returns: `checkpoint-signalled` says the
+ * signal was delivered, not that the job stopped. Only the `--pid` branch
+ * waits, and only it can answer `checkpoint-ready`. So the waiting is done
+ * here instead, against the status snapshot.
+ */
+async function pauseRanks() {
+	const output = await execInTrainer(PAUSE_COMMAND, config().get('pauseTimeout') * 1000);
+	if (output.trim()) {
+		report(output.trim());
+	}
+
+	const statuses = output.split('\n')
+		.map((line) => line.trim())
+		.filter((line) => line.startsWith('PID '));
+
+	if (statuses.length === 0) {
+		// No GPU worker was registered, so nothing was signalled. The CLI prints
+		// why, and that has already been reported above.
+		throw new Error('no worker answered the checkpoint signal');
+	}
+
+	const missed = statuses.filter((line) => !RANK_SIGNALLED.test(line));
+	if (missed.length > 0) {
+		throw new Error(`not every worker was signalled: ${missed.join('; ')}`);
+	}
+
+	await waitForPark(config().get('pauseTimeout'));
+}
+
+/**
+ * The kubelet that owns this pod, as a host and a port.
+ *
+ * checkpoint-pod-vscode-server.sh posts to `localhost:10250`, which is the
+ * kubelet only because the script runs on the node itself. From inside the pod
+ * the address has to be looked up, and `status.hostIP` is the field to read:
+ * it follows the pod when it is restored onto another node, so nothing here is
+ * tied to the node this example happens to be pinned to.
+ */
+async function kubeletHost() {
+	const port = config().get('kubeletPort');
+
+	const configured = config().get('nodeIp');
+	if (configured) {
+		return { host: configured, port };
+	}
+
+	const args = ['get', 'pod', podName(), '-n', namespace(), '-o', 'jsonpath={.status.hostIP}'];
+	const host = (await runKubectl(args)).trim();
+	if (!host) {
+		throw new Error(`pod ${podName()} reports no node address`);
+	}
+	return { host, port };
+}
+
+/**
+ * POST to the kubelet's checkpoint endpoint. Resolves with `{status, body}`:
+ * an HTTP error is an answer rather than a failure here, because the kubelet
+ * explains itself in the body and that is the part worth showing.
+ */
+function postCheckpoint(target, path, token, seconds) {
+	const deadline = (seconds + 60) * 1000;
+
+	return new Promise((resolve, reject) => {
+		const request = https.request({
+			host: target.host,
+			port: target.port,
+			path,
+			method: 'POST',
+			headers: {
+				Authorization: `Bearer ${token}`,
+				'Content-Type': 'application/json',
+				'Content-Length': 2
+			},
+			// The kubelet serves a certificate issued for the node, signed by a CA
+			// this container holds no copy of. curl is given -k for the same reason.
+			rejectUnauthorized: false,
+			// The dump is the slow part, so the socket has to outlive the deadline
+			// handed to the kubelet; otherwise the answer arrives after the wait.
+			timeout: deadline
+		}, (response) => {
+			let body = '';
+			response.setEncoding('utf8');
+			response.on('data', (chunk) => { body += chunk; });
+			response.on('end', () => resolve({ status: response.statusCode, body: body.trim() }));
+		});
+
+		request.on('timeout', () => request.destroy(new Error(`no answer within ${deadline / 1000}s`)));
+		request.on('error', reject);
+		request.end('{}');
+	});
+}
+
+/**
+ * Ask the kubelet to dump the trainer container. Resolves with the archives it
+ * reports having written, which sit on the node, not in this pod.
+ *
+ * The pod's own service account token is sent rather than one minted for a
+ * dedicated account: it is already mounted in this container, and the kubelet
+ * authorises it the same way, through a SubjectAccessReview on
+ * `nodes/checkpoint` (rbac-exec.yaml).
+ */
+async function dumpContainer() {
+	let token;
+	try {
+		token = fs.readFileSync(TOKEN_FILE, 'utf8').trim();
+	} catch (err) {
+		throw new Error(`cannot read the service account token from ${TOKEN_FILE}: ${err.message}`);
+	}
+
+	const target = await kubeletHost();
+	const seconds = config().get('checkpointTimeout');
+	const path = `/checkpoint/${namespace()}/${podName()}/${config().get('container')}`
+		+ `?timeout=${seconds}`;
+
+	report(`$ POST https://${target.host}:${target.port}${path}`);
+	const response = await postCheckpoint(target, path, token, seconds);
+
+	if (response.status !== 200) {
+		// 401 and 403 are the ones to expect: the pod's service account needs
+		// `create` on `nodes/checkpoint`, which rbac-exec.yaml grants.
+		throw new Error(`kubelet answered ${response.status}: ${response.body || '(no body)'}`);
+	}
+
+	try {
+		return JSON.parse(response.body).items || [];
+	} catch (err) {
+		// A 200 is the dump succeeding; the file names are a detail on top of it.
+		OUTPUT.appendLine(`checkpoint answer is not the expected JSON: ${response.body}`);
+		return [];
+	}
 }
 
 /* -- path completion ---------------------------------------------------- */
@@ -444,9 +683,10 @@ async function listEntries(dir, prefix) {
 		+ `if [ -d "$entry" ]; then printf '%s/\\n' "$entry"; else printf '%s\\n' "$entry"; fi; `
 		+ 'done)';
 
-	const output = await runShellQuiet(script);
-	return output.split('\n')
-		.map((name) => name.replace(/\r/g, ''))
+	const result = await runShellQuiet(script);
+	// A session that cannot answer is the same as one with nothing to suggest:
+	// a Tab is not worth an error line.
+	return (result ? result.output : '').split('\n')
 		.filter(Boolean)
 		// compgen answers a leading dot with `.` and `..`, which are never what
 		// the user is reaching for.
@@ -722,17 +962,20 @@ function runShell(command) {
 }
 
 /**
- * Run one command in the session and hand back its output instead of showing
- * it. For looking around the container -- what completion needs -- where
- * neither the command nor its result belongs on screen.
+ * Run one command in the session and hand back `{code, output}` instead of
+ * showing it. For the work behind a button or a Tab, where neither the command
+ * nor its result belongs on screen.
  *
- * Gives '' rather than failing: an answer that cannot be had is the same as no
- * matches, and a Tab is not worth an error line.
+ * Answers null when the session could not take the command at all. A caller
+ * that reads the output as an answer must tell that apart from an answer of
+ * no output: "nothing matched" and "nothing ran" look the same otherwise, and
+ * the second one reported as the first is how a button comes to claim
+ * something it never did.
  */
 function runShellQuiet(command) {
 	return new Promise((resolve) => {
 		if (!fs.existsSync(SCRIPT_BIN)) {
-			resolve('');
+			resolve(null);
 			return;
 		}
 
@@ -740,24 +983,46 @@ function runShellQuiet(command) {
 		try {
 			session = ensureShell();
 		} catch (err) {
-			resolve('');
+			resolve(null);
 			return;
 		}
 		if (session.awaiting) {
 			// The session runs one command at a time, and the one in flight owns
 			// the output stream.
-			resolve('');
+			resolve(null);
 			return;
 		}
 
 		session.capture = '';
-		session.awaiting = () => {
+		session.awaiting = (code) => {
 			const captured = session.capture;
 			session.capture = null;
-			resolve(captured);
+			// A pty ends every line with CR LF; the callers all read lines.
+			resolve({ code, output: captured.replace(/\r/g, '') });
 		};
 		session.proc.stdin.write(`stty -echo 2>/dev/null; ${command}\n`);
 	});
+}
+
+/**
+ * Run a command in the session the way `execInTrainer` runs one of its own:
+ * resolves with stdout, throws on failure. The cost is the difference between
+ * a few bytes down an open pty and a fresh `kubectl exec`, about 7ms against
+ * 130ms, which is the whole of it for a command that only forks and signals.
+ *
+ * Not for anything whose output is parsed as structure. The session speaks
+ * through a pty, so stderr is merged into stdout and a stray warning lands in
+ * the middle of the answer.
+ */
+async function runInSession(command) {
+	const result = await runShellQuiet(command);
+	if (!result) {
+		throw new Error('the shell session is busy');
+	}
+	if (result.code) {
+		throw new Error(result.output.trim() || `exit ${result.code}`);
+	}
+	return result.output;
 }
 
 /* -- commands ----------------------------------------------------------- */
@@ -769,7 +1034,11 @@ async function runStart(command) {
 	report(`$ ${script}`);
 
 	try {
-		await execInTrainer(script);
+		// Wrapped in a subshell: the script ends in `&`, and a job backgrounded
+		// by the session's own shell would have it announce `[1] <pid>` now and
+		// `[1]+ Done` into the middle of whatever is on screen later. A subshell
+		// has no job control, so neither line is ever printed.
+		await runInSession(`( ${script} )`);
 	} catch (err) {
 		report(`start failed: ${err.message}`);
 		vscode.window.showErrorMessage(`FluidCR: start failed: ${err.message}`);
@@ -825,7 +1094,7 @@ async function runPromptLine(line) {
 
 	let running;
 	try {
-		running = await launcherPids();
+		running = await launcherPids(runInSession);
 	} catch (err) {
 		report(`cannot reach the trainer container: ${err.message}`);
 		armPrompt();
@@ -898,15 +1167,36 @@ async function viewLogs() {
 }
 
 async function openLogs() {
-	if (logsTerm) {
-		logsTerm.terminal.dispose();
-		logsTerm = null;
+	// Already streaming: bring it forward and leave it alone. Tearing it down
+	// to build the same thing again costs a round trip to the cluster, and for
+	// as long as that takes the panel has no log terminal to show, so it falls
+	// back to the prompt -- which is the flash. Nothing about the stream goes
+	// stale in the meantime: `tail -F` follows the path, so it picks up the new
+	// file by itself when Start truncates the log.
+	if (logsTerm && logsProc) {
+		logsTerm.terminal.show();
+		return;
 	}
 
+	const previous = logsTerm;
+
 	// Before the new stream, not after: two tails on one file would double
-	// every line.
+	// every line. This also ends the previous stream, whose terminal is still
+	// the one on screen -- closing it first would hand the panel back to the
+	// prompt for as long as this takes, which reads as a flash.
 	await killStrayTails();
 
+	if (previous) {
+		// Cleared before the dispose, not after: closing a terminal is also what
+		// the user does by hand, and the handler for that sweeps the tails. Were
+		// it to recognise this one, its sweep would land on the stream started
+		// just below.
+		logsTerm = null;
+		previous.terminal.dispose();
+	}
+
+	// Nothing awaits between here and the show() below, so the panel goes
+	// straight from the old log to the new one.
 	const term = createWritableTerminal('FluidCR logs');
 	logsTerm = term;
 
@@ -916,22 +1206,29 @@ async function openLogs() {
 	OUTPUT.appendLine(`$ ${kubectl()} ${args.join(' ')}`);
 
 	const proc = spawn(kubectl(), args);
+	logsProc = proc;
 	term.attach(proc);
 
 	proc.stdout.on('data', (chunk) => term.write(chunk.toString()));
 	proc.stderr.on('data', (chunk) => term.write(chunk.toString()));
 	proc.on('error', (err) => term.write(`\n[kubectl failed: ${err.message}]\n`));
 	proc.on('exit', (code, signal) => {
+		if (logsProc === proc) {
+			logsProc = null;
+		}
 		term.write(`\n[log stream ended: ${signal ? `signal ${signal}` : `exit ${code}`}]\n`);
 	});
 
-	term.terminal.show(true);
+	// Focus, not just reveal. The panel shows whichever terminal holds the
+	// keyboard, so revealing this one while the prompt keeps focus puts the
+	// prompt straight back on screen -- the log opens and is never seen.
+	term.terminal.show();
 }
 
 async function stopTraining() {
 	let pids;
 	try {
-		pids = await launcherPids();
+		pids = await launcherPids(runInSession);
 	} catch (err) {
 		report(`\ncannot reach the trainer container: ${err.message}`);
 		vscode.window.showErrorMessage(`FluidCR: ${err.message}`);
@@ -958,7 +1255,6 @@ async function stopTraining() {
 			'Stop training'
 		);
 		if (answer !== 'Stop training') {
-			report('\nstop cancelled');
 			focusPrompt();
 			return;
 		}
@@ -971,7 +1267,7 @@ async function stopTraining() {
 	report(`\n$ ${script}`);
 
 	try {
-		await execInTrainer(script);
+		await runInSession(script);
 	} catch (err) {
 		report(`stop failed: ${err.message}`);
 		vscode.window.showErrorMessage(`FluidCR: stop failed: ${err.message}`);
@@ -980,6 +1276,152 @@ async function stopTraining() {
 	}
 
 	report(`sent SIGTERM to process group${pids.length > 1 ? 's' : ''} ${pids.join(', ')}`);
+	focusPrompt();
+}
+
+const CHECKPOINT_DETAIL = 'Checkpointing will pause the training job at its next safe point. '
+	+ 'The job stays paused until Resume training. Do you want to continue?';
+
+/**
+ * Pause the job, then have the kubelet dump the trainer container.
+ *
+ * The job is deliberately left paused afterwards, including when the dump
+ * fails: releasing it would move it past the state the archive holds, and a
+ * retry needs that state. Resume training is the way out.
+ *
+ * One round at a time: the panel button re-enables itself as soon as the click
+ * has been delivered, and a second dump of the same container while the first
+ * is still running is answered by the kubelet with an error, having disturbed
+ * a job that is already paused.
+ */
+let checkpointing = false;
+
+async function checkpointTraining() {
+	if (checkpointing) {
+		return;
+	}
+	checkpointing = true;
+	try {
+		await runCheckpoint();
+	} finally {
+		checkpointing = false;
+	}
+}
+
+async function runCheckpoint() {
+	let pids;
+	try {
+		pids = await launcherPids();
+	} catch (err) {
+		report(`\ncannot reach the trainer container: ${err.message}`);
+		vscode.window.showErrorMessage(`FluidCR: ${err.message}`);
+		focusPrompt();
+		return;
+	}
+
+	if (pids.length === 0) {
+		report('\nno training job is running');
+		focusPrompt();
+		return;
+	}
+
+	const answer = await vscode.window.showWarningMessage(
+		'Checkpoint the training job?',
+		{ modal: true, detail: CHECKPOINT_DETAIL },
+		'Checkpoint training'
+	);
+	if (answer !== 'Checkpoint training') {
+		focusPrompt();
+		return;
+	}
+
+	report(`\n$ ${PAUSE_COMMAND}`);
+	try {
+		await pauseRanks();
+	} catch (err) {
+		// Nothing has been dumped yet, but a rank may well be sitting on its
+		// lock, so the way back is the same as after a failed dump.
+		report(`pause failed: ${err.message}`);
+		report('use Resume training before starting another round');
+		vscode.window.showErrorMessage(`FluidCR: pause failed: ${err.message}`);
+		focusPrompt();
+		return;
+	}
+	report('job paused, GPU released');
+
+	let archives;
+	try {
+		archives = await dumpContainer();
+	} catch (err) {
+		report(`checkpoint failed: ${err.message}`);
+		report('the job is still paused -- use Resume training to let it continue');
+		vscode.window.showErrorMessage(`FluidCR: checkpoint failed: ${err.message}`);
+		focusPrompt();
+		return;
+	}
+
+	report(archives.length
+		? `checkpoint written on the node: ${archives.join(', ')}`
+		: 'checkpoint done');
+	report('the job stays paused until Resume training');
+	vscode.window.showInformationMessage(
+		'FluidCR: checkpoint done. The job stays paused until Resume training.'
+	);
+	focusPrompt();
+}
+
+// Every lock a resume would remove. The directory is read from the container's
+// own environment, the same way ctrl.py reads it, so the two cannot disagree
+// about where locks live. `pause-lock` is the survivor side of a partial
+// migration: absent in a single-pod job, free to look for.
+// A loop rather than `ls`: the session speaks through a pty, and ls formats
+// for a terminal there, padding and laying its answer out in columns. This
+// prints one path per line whatever it is talking to, and says nothing at all
+// when a glob matches nothing. The trailing `true` keeps a last failed test
+// from being read as the command failing.
+const PENDING_LOCKS = 'for f in "${FLUIDCR_CHECKPOINT_DIR:-/checkpoint}"/*/lock '
+	+ '"${FLUIDCR_CHECKPOINT_DIR:-/checkpoint}"/*/pause-lock; '
+	+ 'do [ -e "$f" ] && printf "%s\\n" "$f"; done; true';
+
+/**
+ * Let a paused job carry on, whether or not it was ever dumped.
+ *
+ * `fluidcr-ctrl resume --all` is two seconds of Python interpreter and it
+ * exits 0 with nothing to do, having deleted the migration manifest, which is
+ * there after every round. So the question is asked directly instead: a lock
+ * on disk is what a resume removes, and looking for one is a shell builtin
+ * away. With nothing paused the button answers in milliseconds and the
+ * container is left alone.
+ */
+async function resumeTraining() {
+	let locks;
+	try {
+		locks = await runInSession(PENDING_LOCKS);
+	} catch (err) {
+		report(`\nresume failed: ${err.message}`);
+		vscode.window.showErrorMessage(`FluidCR: resume failed: ${err.message}`);
+		focusPrompt();
+		return;
+	}
+
+	if (!locks.trim()) {
+		report('\nnothing to resume: no job is paused');
+		focusPrompt();
+		return;
+	}
+	OUTPUT.appendLine(`pending locks:\n${locks.trimEnd()}`);
+
+	report(`\n$ ${RESUME_COMMAND}`);
+	try {
+		await runInSession(RESUME_COMMAND);
+	} catch (err) {
+		report(`resume failed: ${err.message}`);
+		vscode.window.showErrorMessage(`FluidCR: resume failed: ${err.message}`);
+		focusPrompt();
+		return;
+	}
+
+	report('training resumed, lock released');
 	focusPrompt();
 }
 
@@ -993,6 +1435,8 @@ function focusPrompt() {
 const ROUTES = {
 	'/start': 'fluidcr.startTraining',
 	'/logs': 'fluidcr.viewLogs',
+	'/checkpoint': 'fluidcr.checkpointTraining',
+	'/resume': 'fluidcr.resumeTraining',
 	'/stop': 'fluidcr.stopTraining'
 };
 
@@ -1060,6 +1504,8 @@ function activate(context) {
 		OUTPUT,
 		vscode.commands.registerCommand('fluidcr.startTraining', startTraining),
 		vscode.commands.registerCommand('fluidcr.viewLogs', viewLogs),
+		vscode.commands.registerCommand('fluidcr.checkpointTraining', checkpointTraining),
+		vscode.commands.registerCommand('fluidcr.resumeTraining', resumeTraining),
 		vscode.commands.registerCommand('fluidcr.stopTraining', stopTraining),
 		vscode.window.onDidCloseTerminal((terminal) => {
 			if (controlTerm && terminal === controlTerm.terminal) {
@@ -1067,6 +1513,7 @@ function activate(context) {
 			}
 			if (logsTerm && terminal === logsTerm.terminal) {
 				logsTerm = null;
+				logsProc = null;
 				killStrayTails();
 			}
 		})

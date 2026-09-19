@@ -1,8 +1,8 @@
 /*
  * FluidCR panel buttons.
  *
- * Adds three buttons to the panel title bar, immediately to the right of the
- * view tabs (PROBLEMS / OUTPUT / DEBUG CONSOLE / TERMINAL / PORTS).
+ * Adds the FluidCR buttons to the panel title bar, immediately to the right of
+ * the view tabs (PROBLEMS / OUTPUT / DEBUG CONSOLE / TERMINAL / PORTS).
  *
  * VS Code exposes no contribution point for that location, so the buttons are
  * built directly in the DOM. Every class name used below is internal to the
@@ -40,6 +40,20 @@
 			icon: 'codicon-output',
 			label: 'View logs',
 			title: 'Stream the training log in a terminal'
+		},
+		{
+			id: 'checkpoint',
+			route: '/checkpoint',
+			icon: 'codicon-device-camera',
+			label: 'Checkpoint training',
+			title: 'Pause the ranks and have the kubelet checkpoint the trainer container'
+		},
+		{
+			id: 'resume',
+			route: '/resume',
+			icon: 'codicon-debug-continue',
+			label: 'Resume training',
+			title: 'Let a paused training job carry on'
 		},
 		{
 			id: 'stop',

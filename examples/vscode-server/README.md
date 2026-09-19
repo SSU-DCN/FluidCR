@@ -17,8 +17,8 @@ ngại MPTCP và io_uring) nằm ở [`../coder/README.md`](../coder/README.md).
 | `workspace-pvc.yaml` | PVC NFS RWX `vscode-workspace`, mount ở `/home/jovyan/work`. Để riêng file để xoá pod không bao giờ xoá nhầm dữ liệu. |
 | `resource-claim-template-v100.yaml` | DRA template `vscode-gpu-v100`, một V100. |
 | `checkpoint-pod-vscode-server.sh` | Gọi kubelet checkpoint API cho `vscode-remote-dev/vscode` (pod một container). |
-| `rbac-exec.yaml` | ServiceAccount `vscode-exec` + Role cho `pods/exec`. Bắt buộc cho ba nút điều khiển trên panel. |
-| `ui/` | Ba nút Start/View logs/Stop gắn vào panel của code-server, kèm extension chạy lệnh. Xem *Nút điều khiển trên panel*. |
+| `rbac-exec.yaml` | ServiceAccount `vscode-exec` + Role cho `pods/exec`, kèm ClusterRole cho `nodes/checkpoint`. Bắt buộc cho các nút điều khiển trên panel. |
+| `ui/` | Năm nút Start/View logs/Checkpoint/Resume/Stop gắn vào panel của code-server, kèm extension chạy lệnh. Xem *Nút điều khiển trên panel*. |
 
 Thứ tự apply cho một setup mới:
 
@@ -180,7 +180,10 @@ những mục này khi chưa kiểm còn thứ gì khác trên node phụ thuộ
 
 ## Quy trình checkpoint
 
-Chạy ngay trên `gpu-1` (endpoint kubelet là `localhost:10250`).
+Chạy ngay trên `gpu-1` (endpoint kubelet là `localhost:10250`). Bốn bước dưới
+đây cũng chính là thứ các nút Start/Checkpoint/Resume làm thay, xem *Nút điều
+khiển trên panel*; mục này giữ bản gõ tay vì nó là chỗ giải thích vì sao từng
+bước phải như vậy.
 
 ### 1. Khởi động job với stdio trỏ vào file
 
@@ -239,9 +242,10 @@ Ba hệ quả của mấy cái pipe đó, hai cái đầu đã kiểm thực t�
 2. Khi session exec đóng, đầu đọc pipe biến mất và lần ghi log kế tiếp ăn
    EPIPE/SIGPIPE.
 3. Với CRIU, pipe chỉ có một đầu nằm trong cây dump là external pipe, phải khai
-   `--external pipe[inode]` — đường kubelet không truyền tham số đó. Dùng
-   `kubectl exec -it` thì còn thành external terminal. (Điểm này suy từ cơ chế
-   CRIU, chưa đo.)
+   `--external pipe[inode]` — đường kubelet không truyền tham số đó. (Nửa pipe
+   suy từ cơ chế CRIU, chưa đo.) Nửa tty thì đã đo: chạy job từ một phiên exec
+   có tty mà để tiến trình nào đó giữ lại fd trỏ vào pts thì dump chết với
+   `dangling tty ... on peer fd 1`, xem *Quy trình checkpoint / bước 3*.
 
 `setsid` và `nohup` lo một đường khác: nếu ai đó chạy với `kubectl exec -it`,
 process có controlling tty và ăn SIGHUP khi tty biến mất. Rẻ nên cứ giữ.
@@ -288,6 +292,19 @@ Session `kubectl exec` đang mở thì **không** cản dump: tiến trình exec
 trong PID namespace của container nhưng báo PPID 0, nên nằm ngoài cây CRIU dump
 từ PID 1 và bị bỏ qua hoàn toàn. Đã quan sát: một dump thành công trong khi
 container còn hai shell exec, và cây process sau restore không hề có chúng.
+
+Nhưng điều đó chỉ đúng cho **chính** tiến trình exec. Nếu một tiến trình *nằm
+trong* cây dump giữ fd trỏ vào pts của phiên exec thì dump chết, vì session
+leader của pts đó không được dump cùng:
+
+```
+Error (criu/tty.c:1830): tty: Found dangling tty with sid 77 pgid 77 (pts) on peer fd 1.
+Error (criu/cr-dump.c:2128): Dumping FAILED.
+```
+
+Đã gặp thật, và nguyên nhân là một shell trung gian lúc khởi động job — chi
+tiết ở *Nút điều khiển trên panel*. Quy tắc rút ra: mở bao nhiêu phiên exec
+cũng được, miễn là không tiến trình nào của job thừa kế fd của chúng.
 
 ```bash
 TOKEN=$(kubectl create token checkpoint-sa --duration=1h)
@@ -402,7 +419,7 @@ Bảng dưới là kết quả kiểm thực tế trên pod `vscode-split`:
 | Xem trạng thái worker/lock | Được | `GET http://127.0.0.1:8298/status` |
 | Ra lệnh checkpoint (bước 2) | Được | `POST http://127.0.0.1:8298/checkpoint` |
 | Cho chạy tiếp (bước 4) | Được | `POST http://127.0.0.1:8298/resume` |
-| Gọi kubelet dump (bước 3) | Được, nếu có token | `https://<node-ip>:10250/...`, cần token `checkpoint-sa` |
+| Gọi kubelet dump (bước 3) | Được | `https://<node-ip>:10250/...` với token SA của chính pod, xem bên dưới |
 | Đọc log training | Không | Log ở writable layer của `trainer`, phải `kubectl exec` |
 | Khởi động job mới, `ps`, `kill`, `nvidia-smi` | Không | Khác PID namespace, không có GPU |
 
@@ -432,8 +449,30 @@ Endpoint kubelet cũng tới được từ trong pod — đã kiểm: `wget` t�
 `https://192.168.40.246:10250/healthz` trả 401 (tức thông được, chỉ thiếu
 credential), và với token của `checkpoint-sa` thì
 `/checkpoint/anhvt/vscode-split/<container>` trả 404 cho container không tồn
-tại, nghĩa là đã qua được authn/authz. Cái còn thiếu chỉ là làm sao có token
-bên trong container.
+tại, nghĩa là đã qua được authn/authz.
+
+**Chuyện token đã giải xong, và không cần `checkpoint-sa`.** Kubelet xác thực
+bằng TokenReview rồi phân quyền bằng SubjectAccessReview, tức vẫn là RBAC bình
+thường — nên token SA mà pod đang mount sẵn ở
+`/var/run/secrets/kubernetes.io/serviceaccount/token` dùng được luôn, chỉ cần
+`vscode-exec` có quyền `create` trên `nodes/checkpoint`. ClusterRole và
+ClusterRoleBinding cho việc đó nằm trong `rbac-exec.yaml`. Chưa apply thì
+kubelet trả:
+
+```
+403 Forbidden (user=system:serviceaccount:anhvt:vscode-exec, verb=create, resource=nodes, subresource(s)=[checkpoint])
+```
+
+Hai cách từng cân nhắc và **không** dùng: cấp cho SA của pod quyền
+`serviceaccounts/token` trên `checkpoint-sa` ở namespace `default`, hoặc đặt
+thẳng `serviceAccountName: checkpoint-sa` cho pod. Cách đầu thêm một SA ở
+namespace mà pod này không có việc gì khác; cách sau đẩy trọn quyền checkpoint
+tầng node vào tay container IDE. Cách đang dùng giữ quyền đúng ở một SA, và
+thu hồi được bằng cách xoá một ClusterRoleBinding.
+
+Địa chỉ kubelet lấy từ `status.hostIP` của chính pod chứ không hardcode:
+`localhost:10250` chỉ là kubelet khi người gọi đứng trên node, còn
+`checkpoint-pod-vscode-server.sh` thì đúng là chạy trên node.
 
 Khởi động job mới từ IDE thì phải `kubectl exec`, và ba thứ nó cần nay đã có
 trong `vscode-split.yaml`:
@@ -446,11 +485,6 @@ trong `vscode-split.yaml`:
    nào cả.
 3. RBAC — `rbac-exec.yaml`, xem cảnh báo bảo mật ở mục dưới.
 
-Phần còn lại (nút dump gọi thẳng kubelet) vẫn cần token `checkpoint-sa` bên
-trong container: hoặc cho SA của pod quyền `serviceaccounts/token` trên
-`checkpoint-sa`, hoặc đặt thẳng `serviceAccountName: checkpoint-sa` cho pod.
-Cách sau đẩy quyền checkpoint ở tầng node vào tay container IDE.
-
 Một lựa chọn khác, không cần RBAC: cho PID 1 của `trainer` chạy một vòng lặp nhỏ
 đọc lệnh từ file trên PVC thay vì `sleep infinity`. Đơn giản hơn nhưng chỉ làm
 được đúng những lệnh đã định nghĩa trước, và vẫn không giải quyết được chuyện
@@ -458,13 +492,26 @@ Một lựa chọn khác, không cần RBAC: cho PID 1 của `trainer` chạy m�
 
 ## Nút điều khiển trên panel
 
-`ui/` thêm ba nút vào thanh tab của panel code-server, ngay bên phải tab PORTS:
+`ui/` thêm năm nút vào thanh tab của panel code-server, ngay bên phải tab PORTS:
 
-| Nút | Làm gì |
-| --- | --- |
-| Start training | Mở prompt trong terminal `FluidCR`. `python <file>.py` chạy detached qua launcher; lệnh khác chạy như shell thường trong `trainer` |
-| View logs | Stream `tail -n 200 -F /home/jovyan/logs/train.log` từ `trainer` |
-| Stop training | Hỏi xác nhận, rồi `kill -TERM -<pgid>` cho **mọi** launcher đang chạy |
+| Nút | Làm gì | Đường đi |
+| --- | --- | --- |
+| Start training | Mở prompt trong terminal `FluidCR`. `python <file>.py` chạy detached qua launcher; lệnh khác chạy như shell thường trong `trainer` | phiên shell |
+| View logs | Stream `tail -n 200 -F /home/jovyan/logs/train.log` từ `trainer` | `kubectl exec` riêng |
+| Checkpoint training | Hỏi xác nhận, pause job, đợi job dừng hẳn, rồi gọi kubelet dump container `trainer` | `kubectl exec` + POST kubelet |
+| Resume training | Gỡ lock để job chạy tiếp | phiên shell |
+| Stop training | Hỏi xác nhận, rồi `kill -TERM -<pgid>` cho **mọi** launcher đang chạy | phiên shell |
+
+Cột cuối là đường đi của lệnh, và nó không đồng nhất vì chi phí không giống
+nhau. Một `kubectl exec` tốn 120–140ms; cùng lệnh đó gửi vào phiên shell đang
+mở tốn 3–8ms. Start và Stop mỗi nút vốn là hai `exec` (`pgrep` rồi làm việc),
+tức ~260ms cho hai lệnh chỉ fork và gửi tín hiệu — đáng chuyển. Checkpoint thì
+ngược lại: mỗi lời gọi `fluidcr-ctrl` tốn ~2,2 giây chỉ để khởi động Python,
+sau đó CRIU chạy hàng chục giây, nên 130ms là nhiễu; đổi lại nó **cần**
+`execFile` vì phải parse JSON (pty trộn stderr vào stdout) và vì cần timeout
+riêng cho từng lệnh, thứ phiên shell không có. View logs thì không chọn được:
+`tail -F` không bao giờ kết thúc nên sẽ chiếm phiên vĩnh viễn, và nó ghi ra một
+terminal khác.
 
 Lệnh được gõ tại prompt trong terminal `FluidCR`, không phải trong hộp nhập:
 
@@ -492,9 +539,37 @@ Với lệnh training, prompt chỉ nhận phần lệnh người dùng; phần 
 ```sh
 cd /home/jovyan/work && mkdir -p /home/jovyan/logs && \
 rm -f /home/jovyan/logs/train.log && \
-setsid nohup fluidcr-launcher --debug python -u train.py \
-  >> /home/jovyan/logs/train.log 2>&1 < /dev/null &
+{ setsid nohup fluidcr-launcher --debug python -u train.py \
+    >> /home/jovyan/logs/train.log 2>&1 < /dev/null & }
 ```
+
+**Cặp ngoặc nhọn là bắt buộc, và đây là cái giá phải trả để hiểu ra.** Không có
+nó thì `&` bám vào **toàn bộ** chuỗi `&&`, nên `cd`, `mkdir`, `rm` cũng bị đẩy
+xuống nền trong một shell trung gian, và shell đó ở lại làm cha của launcher
+với nguyên fd nó được sinh ra cùng — vì redirection chỉ áp cho lệnh cuối. Khi
+Start còn chạy qua `kubectl exec sh -c`, fd đó là pipe và CRIU không phàn nàn.
+Lúc Start chuyển sang phiên shell (có pty), fd đó thành pts, và shell trung
+gian thì đã reparent về `tini` nên **nằm trong cây bị dump**, còn session leader
+của pts là tiến trình exec `PPID 0` nằm ngoài. Checkpoint chết ngay:
+
+```
+Error (criu/tty.c:1830): tty: Found dangling tty with sid 77 pgid 77 (pts) on peer fd 1.
+```
+
+Đo trong container lúc đang hỏng:
+
+```
+PID 77  PPID 0  fd1=/dev/pts/1  bash --norc --noprofile    <- phiên shell
+PID 90  PPID 1  fd1=/dev/pts/1  bash --norc --noprofile    <- shell trung gian
+PID 93  PPID 90                 fluidcr-launcher ...
+```
+
+Đưa riêng lệnh launcher xuống nền thì redirection áp đúng vào tiến trình duy
+nhất còn sống, và không còn shell trung gian: đã kiểm lại bằng cách chạy cả hai
+dạng qua một phiên pty thật với `sleep` đóng vai launcher — dạng cũ đẻ thêm một
+`bash PPID 1` giữ pts, dạng mới không đẻ gì và `sleep` có `PPID 1`. Được thêm
+một thứ không cố ý: `cd`/`mkdir`/`rm` giờ chạy đồng bộ nên workdir sai báo lỗi
+ngay, thay vì biến mất vào exit status của một job nền.
 
 `-u` được chèn tự động khi lệnh bắt đầu bằng `python`/`python3` và chưa có sẵn:
 stdout bị redirect vào file nên không có `-u` là Python đệm theo block và log
@@ -513,7 +588,57 @@ V100 và ghi xen kẽ vào cùng một file log.
 Stop hỏi xác nhận bằng một hộp thoại modal, và chỉ hỏi khi thật sự có job để
 dừng — không có job thì báo thẳng ở terminal. Hộp thoại nói rõ cái mất: trọng số
 chỉ nằm trong memfd của launcher, không có bản nào trên đĩa, nên muốn giữ thì
-phải checkpoint trước. Tắt bằng setting `fluidcr.confirmStop`.
+phải checkpoint trước. Tắt bằng setting `fluidcr.confirmStop`. Bấm rồi đổi ý
+thì terminal không in gì cả — prompt quay lại là đủ nói.
+
+### Checkpoint và Resume
+
+Checkpoint làm đúng ba bước của *Quy trình checkpoint*, chỉ bỏ phần gõ tay:
+
+1. Từ chối nếu không có launcher nào chạy, rồi hỏi xác nhận — hộp thoại nói rõ
+   job sẽ bị dừng và **ở nguyên trạng thái dừng** cho tới khi bấm Resume.
+2. `fluidcr-ctrl checkpoint --rank all` trong `trainer`.
+3. Đợi job dừng hẳn, rồi `POST https://<hostIP>:10250/checkpoint/<ns>/<pod>/<container>?timeout=600`.
+
+Bước 2 và bước 3 phải tách nhau, vì **`--rank all` không đợi**. Nhánh
+`checkpoint_ranks` trong [`../../fluidcr/ctrl.py`](../../fluidcr/ctrl.py) chỉ
+bump generation, ghi manifest, gửi SIGUSR1 rồi trả về; status nó in ra là
+`checkpoint-signalled`, nghĩa là *đã gửi tín hiệu*, không phải *đã dừng*. Chỉ
+nhánh `--pid` mới chờ lock và mới in `checkpoint-ready`. Dump ngay lúc đó là
+chụp một process còn đang giữa step và còn ôm VRAM.
+
+Nên extension tự đợi, bằng cách poll `fluidcr-ctrl status` tới khi
+`gpu_workers_alive == 0` **và** `locks` không rỗng — đúng điều kiện mà docstring
+của `status_snapshot` gọi là thời điểm duy nhất an toàn để dump. Không đối
+chiếu theo PID: tín hiệu vừa tới một worker đang sống và đang giữ GPU, nên chỉ
+worker đó rời đi mới kéo được con số về 0. Nhịp poll là 2 giây vì mỗi lần gọi
+`fluidcr-ctrl status` tốn ~2,1 giây, gần như toàn bộ là khởi động Python. Hai
+trường `own_lock` và `own_lock_age_seconds` không dùng được ở đây: pod đơn
+không đặt `FLUIDCR_CHECKPOINT_PATH` nên `checkpoint_dir` rỗng và cả hai luôn
+null; phải đọc `locks`.
+
+Dump xong job **vẫn nằm im**, kể cả khi dump lỗi. Thả nó ra là nó chạy tiếp và
+lệch khỏi trạng thái mà file tar vừa chụp, còn nếu muốn thử dump lại thì đúng
+trạng thái đó là thứ cần giữ.
+
+Resume hỏi ngược lại: có lock nào không, trước khi chạy bất cứ thứ gì.
+`fluidcr-ctrl resume --all` tốn ~2,2 giây Python và luôn exit 0 — kể cả khi
+chẳng gỡ được gì, vì `resume_all_pending` bao giờ cũng xoá thêm migration
+manifest và báo cáo nó như một mục. Tin vào exit code là báo "training resumed"
+cho một lần bấm không làm gì cả, đã gặp đúng như vậy. Kiểm lock là một lệnh
+shell, 7ms, nên khi không có gì để resume thì nút trả lời tức thì và container
+không bị đụng tới. Terminal chỉ in một trong hai câu:
+
+```
+training resumed, lock released
+nothing to resume: no job is paused
+```
+
+Lệnh kiểm là vòng `for` với `[ -e ]` chứ không phải `ls`: phiên shell chạy trên
+pty nên `ls` tự xếp cột và đệm khoảng trắng. Thư mục lấy từ
+`${FLUIDCR_CHECKPOINT_DIR:-/checkpoint}` đọc trong container, đúng biến mà
+`ctrl.py` đọc, nên hai bên không thể bất đồng về chỗ để lock. Cả `lock` lẫn
+`pause-lock` đều được tìm, vì `resume --all` gỡ cả hai.
 
 ### Hai nhánh ở prompt
 
@@ -539,6 +664,19 @@ CRI-O), trả giá đó cho từng lệnh thì gõ gì cũng thấy khựng. Ext
 một `bash` lúc gõ lệnh shell đầu tiên rồi giữ nguyên; lệnh sau chỉ là vài byte
 ghi vào pty, còn 5–7ms. Kèm theo đó `cd` và biến môi trường nhớ được giữa các
 lệnh, đúng như shell thật.
+
+Phiên đó phục vụ luôn Tab completion và ba nút Start/Stop/Resume, theo bảng ở
+đầu mục. Việc chia không dựa vào "nút hay không phải nút" mà dựa vào lệnh bên
+trong: lệnh chỉ fork và gửi tín hiệu thì 130ms tiết kiệm được là toàn bộ chi
+phí, còn lệnh gọi `fluidcr-ctrl` mất ~2,2 giây khởi động Python thì 130ms chỉ
+là 6%, không đáng đánh đổi hai thứ mà phiên không có: stdout tách khỏi stderr
+(pty trộn chung, JSON parse là chết) và timeout riêng cho từng lệnh (phiên treo
+một lệnh là treo tất cả).
+
+Chuyện tranh chấp giữa nút và người gõ thì không phải vấn đề — cùng một người
+làm cả hai việc — nhưng mỗi lệnh gửi vào phiên vẫn phải phân biệt được "chạy
+xong, không in gì" với "phiên không nhận lệnh". Trả về chuỗi rỗng cho cả hai là
+cách một nút đi tới chỗ báo cáo việc nó chưa từng làm.
 
 Bốn chi tiết làm cho nó chạy được:
 
@@ -575,6 +713,7 @@ log chảy ra, mà luồng log thì nên chỉ có log.
 | Terminal | Nội dung |
 | --- | --- |
 | `FluidCR` | Prompt nhập lệnh, lệnh đầy đủ đã bọc, output của lệnh shell, PID bị bắn tín hiệu, lý do từ chối chạy |
+| `FluidCR logs` | chỉ nội dung log |
 
 Prompt hành xử như shell ở bốn chỗ hay bị hụt: Tab hoàn thiện đường dẫn, Enter
 trên dòng trống cho dòng mới chứ không huỷ, `clear` xoá màn hình kèm scrollback,
@@ -590,7 +729,6 @@ ra khỏi `/home/jovyan/work` là editor nhìn sang một thư mục khác, ho�
 không phải theo dõi `cd` ở phía extension. Lần Tab đầu tiên tốn ~150ms vì phải
 mở phiên, các lần sau 6–7ms. Token được quote trước khi đưa vào `compgen`, nên
 `$(...)` hay backtick gõ dở được hoàn thiện như văn bản chứ không bị chạy.
-| `FluidCR logs` | chỉ nội dung log |
 
 Start và Stop dùng chung một terminal vì chúng là hai nửa của cùng một việc, đọc
 nối tiếp mới có nghĩa. Bấm Stop là panel nhảy về `FluidCR` chứ không đứng lại ở
@@ -607,8 +745,12 @@ Kéo theo: output phải chen lên **trên** dòng prompt. Mỗi lần ghi đề
 prompt (`\r\x1b[2K`), in nội dung, rồi vẽ lại prompt kèm những gì đang gõ dở,
 nên thông báo của job không phá mất dòng lệnh đang soạn.
 
-Start và Stop lấy focus vì ngay sau đó người dùng thường gõ tiếp. View logs thì
-`show(preserveFocus)`, chỉ hiện ra chứ không cướp bàn phím khỏi editor.
+Start và Stop lấy focus vì ngay sau đó người dùng thường gõ tiếp. **View logs
+cũng lấy focus, và đây là chỗ dễ nhầm**: panel luôn vẽ terminal nào đang giữ
+bàn phím, nên mở log bằng `show(preserveFocus)` trong lúc con trỏ còn ở prompt
+thì panel quay lại prompt ngay lập tức — log mở ra mà không ai nhìn thấy.
+`preserveFocus` chỉ còn đúng cho `report()`, thứ ghi trạng thái trong lúc người
+dùng đang gõ dở và không nên giật con trỏ đi.
 
 Chuỗi prompt là `fluidcr>` in đậm màu cyan qua bảng màu ANSI, nên nó đi theo
 theme terminal của người dùng chứ không bị đóng cứng một mã màu.
@@ -616,8 +758,15 @@ theme terminal của người dùng chứ không bị đóng cứng một mã m�
 **`tail` phía trong `trainer` không tự chết.** Đóng terminal log chỉ giết
 `kubectl` phía editor; exec session không có controlling terminal nên không ai
 gửi SIGHUP cho `tail`, mà nó chỉ phát hiện pipe đã đóng khi cần ghi — log im thì
-không bao giờ. Cấp tty cho exec cũng không cứu được, đã đo. Nên mỗi lần bấm View
-logs từng để lại thêm một tiến trình.
+không bao giờ. Cấp tty cho exec cũng không cứu được, đã đo, và một lần soi
+container còn thấy nguyên bằng chứng: một `/bin/bash` mồ côi 37 phút, `PPID 0`,
+vẫn đang giữ controlling terminal của phiên exec đã đóng từ lâu. Nên mỗi lần bấm
+View logs từng để lại thêm một tiến trình.
+
+Đó cũng là lý do luồng log **không** được cho một phiên shell riêng. Nghe thì
+tiện — Ctrl+C rồi `grep` ngay trong container — nhưng prompt `fluidcr>` đã là
+một shell trong đúng container đó rồi, còn cái giá là thêm một tiến trình sống
+lâu cũng mồ côi y hệt, tức phải dọn hai thứ thay vì một.
 
 Cách chữa là dọn tường minh bằng `pkill -f 't[a]il -n 200 -F <logFile>'` trong
 `trainer`, gọi ở hai chỗ: **trước** khi mở stream mới (sau thì hai `tail` trên
@@ -631,6 +780,20 @@ giữa lúc dọn và lúc ghi lại `logsTerm`, nên hai click chồng nhau đ�
 `tail`. Cờ `openingLogs` bỏ qua mọi click rơi vào lúc đang mở — chúng yêu cầu
 đúng việc đang làm. Mọi đường vào đều qua `executeCommand` trong cùng một
 extension host nên một cờ là đủ, kể cả khi mở nhiều tab.
+
+**Bấm lại khi stream còn sống thì không dựng lại gì cả**, chỉ đưa tab ra trước.
+Dựng lại là tốn một vòng tới cluster, và suốt vòng đó panel không có terminal
+log nào để vẽ nên nó rơi về prompt — thành ra mỗi lần bấm lại là một cái chớp
+sang tab khác. Stream đã kết thúc (`[log stream ended]`, ví dụ pod bị thay sau
+restore) thì mới dựng lại, nên phải theo dõi tiến trình `tail` chứ không chỉ
+xem tab còn mở hay không. `tail -F` bám theo đường dẫn nên Start xoá log rồi
+tạo file mới, stream cũ vẫn đúng.
+
+Trên nhánh có dựng lại, thứ tự cũng phải đổi: dọn `tail` cũ **trước**, rồi mới
+đóng tab cũ ngay sát lúc tạo tab mới. Đóng trước rồi mới dọn thì panel không có
+gì để vẽ trong suốt 130ms của `pkill`. Và `logsTerm` phải được xoá trước khi gọi
+`dispose()`, vì handler `onDidCloseTerminal` cũng chạy một lượt `pkill` — nhận
+nhầm lần đóng này thì cú `pkill` của nó rơi đúng vào `tail` vừa spawn.
 
 ### Cách nó chạy
 

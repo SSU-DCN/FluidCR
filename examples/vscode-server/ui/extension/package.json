@@ -26,6 +26,16 @@
         "category": "FluidCR"
       },
       {
+        "command": "fluidcr.checkpointTraining",
+        "title": "Checkpoint training",
+        "category": "FluidCR"
+      },
+      {
+        "command": "fluidcr.resumeTraining",
+        "title": "Resume training",
+        "category": "FluidCR"
+      },
+      {
         "command": "fluidcr.stopTraining",
         "title": "Stop training",
         "category": "FluidCR"
@@ -78,6 +88,26 @@
           "type": "boolean",
           "default": true,
           "description": "Ask before stopping a training job. Stopping loses the state held in the launcher's memfd."
+        },
+        "fluidcr.nodeIp": {
+          "type": "string",
+          "default": "",
+          "description": "Address of the kubelet to send the checkpoint request to. Empty means read the pod's status.hostIP."
+        },
+        "fluidcr.kubeletPort": {
+          "type": "number",
+          "default": 10250,
+          "description": "Port the kubelet serves its checkpoint endpoint on."
+        },
+        "fluidcr.checkpointTimeout": {
+          "type": "number",
+          "default": 600,
+          "description": "Seconds the kubelet is given to dump the container."
+        },
+        "fluidcr.pauseTimeout": {
+          "type": "number",
+          "default": 330,
+          "description": "Seconds to wait for every rank to reach a safe point when pausing for a checkpoint. Above fluidcr-ctrl's own 300s wait, so its report is what comes back rather than a killed exec."
         },
         "fluidcr.bridgePort": {
           "type": "number",

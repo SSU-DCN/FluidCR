@@ -29,11 +29,15 @@ const vscode = require('vscode');
 const http = require('http');
 const os = require('os');
 const fs = require('fs');
-const path = require('path');
 const { execFile, spawn } = require('child_process');
 
 const NAMESPACE_FILE = '/var/run/secrets/kubernetes.io/serviceaccount/namespace';
 const BUNDLED_KUBECTL = '/opt/remote-dev/bin/kubectl';
+
+// kubectl refuses to allocate a tty unless its own stdin is one, and here it is
+// a pipe from this process, so `script` is used to put a pty in between. That
+// tty is what gives colour and makes anything that draws a screen usable.
+const SCRIPT_BIN = '/usr/bin/script';
 
 // The bracket keeps pgrep from matching the `sh -c` process that carries this
 // very pattern on its own command line, which is what `kubectl exec` creates.
@@ -113,6 +117,8 @@ function createWritableTerminal(name) {
 	let opened = false;
 	let pending = '';
 	let child = null;
+	let forward = false;
+	let dimensions = null;
 	let prompting = null;
 
 	function emit(text) {
@@ -177,17 +183,29 @@ function createWritableTerminal(name) {
 		state.onSubmit('');
 	}
 
-	function completeBuffer() {
-		if (!prompting.complete) {
-			return;
-		}
-		const result = prompting.complete(prompting.buffer);
-		if (!result) {
+	// The answer may come from the container, so the line can have moved on by
+	// the time it arrives: a second Tab is dropped while one is in flight, and
+	// a stale answer is thrown away rather than applied to a different line.
+	async function completeBuffer() {
+		const state = prompting;
+		if (!state.complete || state.completing) {
 			return;
 		}
 
-		if (result.buffer && result.buffer !== prompting.buffer) {
-			prompting.buffer = result.buffer;
+		const asked = state.buffer;
+		state.completing = true;
+		let result;
+		try {
+			result = await state.complete(asked);
+		} finally {
+			state.completing = false;
+		}
+		if (!result || prompting !== state || state.buffer !== asked) {
+			return;
+		}
+
+		if (result.buffer && result.buffer !== state.buffer) {
+			state.buffer = result.buffer;
 			redraw();
 		}
 		if (result.listing && result.listing.length) {
@@ -253,14 +271,27 @@ function createWritableTerminal(name) {
 				child = null;
 			}
 		},
+		setDimensions(size) {
+			dimensions = size;
+		},
 		handleInput(data) {
 			if (prompting) {
 				handlePrompt(data);
 				return;
 			}
+			if (!child) {
+				return;
+			}
+			// A child on the far end of a pty gets everything typed, untouched:
+			// the pty turns Ctrl+C into a signal itself, and `top` or `less`
+			// need the other keys.
+			if (forward && child.stdin && child.stdin.writable) {
+				child.stdin.write(data);
+				return;
+			}
 			// Otherwise Ctrl+C is the only input worth honouring; there is no
 			// shell here to hand anything else to.
-			if (data === CTRL_C && child) {
+			if (data === CTRL_C) {
 				emit('^C\r\n');
 				child.kill('SIGINT');
 			}
@@ -272,8 +303,13 @@ function createWritableTerminal(name) {
 	return {
 		terminal,
 		write,
-		attach(proc) {
+		attach(proc, forwardInput) {
 			child = proc;
+			forward = Boolean(forwardInput);
+		},
+		/** The terminal's size, or null before it has ever been laid out. */
+		size() {
+			return dimensions;
 		},
 		isPrompting() {
 			return prompting !== null;
@@ -396,15 +432,37 @@ function commonPrefix(names) {
 }
 
 /**
- * Tab completion for the last word of the prompt, against the workdir.
+ * Names in `dir` starting with `prefix`, directories marked with a slash.
  *
- * The workspace PVC is mounted into both containers at the same path, so the
- * editor's own filesystem already shows exactly what the trainer will see -- no
- * kubectl round trip needed.
+ * compgen, and the quoting around it, so that a half-typed `$(...)` or backtick
+ * is completed as text instead of being run. The `cd` happens in a subshell, so
+ * looking around leaves the session where it was.
  */
-function completeWorkdirPath(buffer) {
-	const workdir = config().get('workdir');
+async function listEntries(dir, prefix) {
+	const script = `(cd -- ${shellQuote(dir)} 2>/dev/null && compgen -f -- ${shellQuote(prefix)} `
+		+ '| while IFS= read -r entry; do '
+		+ `if [ -d "$entry" ]; then printf '%s/\\n' "$entry"; else printf '%s\\n' "$entry"; fi; `
+		+ 'done)';
 
+	const output = await runShellQuiet(script);
+	return output.split('\n')
+		.map((name) => name.replace(/\r/g, ''))
+		.filter(Boolean)
+		// compgen answers a leading dot with `.` and `..`, which are never what
+		// the user is reaching for.
+		.filter((name) => name !== './' && name !== '../');
+}
+
+/**
+ * Tab completion for the last word of the prompt.
+ *
+ * The listing comes from the shell session rather than from the editor's own
+ * filesystem. Only the workspace PVC is mounted in both containers, so as soon
+ * as a `cd` leaves it the editor is looking at a different directory, or at
+ * none at all. Asking the session also means completion follows its cwd for
+ * free, without tracking it here.
+ */
+async function completePath(buffer) {
 	const cut = buffer.lastIndexOf(' ');
 	const head = buffer.slice(0, cut + 1);
 	const token = buffer.slice(cut + 1);
@@ -415,18 +473,9 @@ function completeWorkdirPath(buffer) {
 	const typedDir = token.slice(0, slash + 1);
 	const prefix = token.slice(slash + 1);
 
-	let entries;
-	try {
-		entries = fs.readdirSync(path.resolve(workdir, typedDir), { withFileTypes: true });
-	} catch (err) {
-		return null;
-	}
-
-	const names = entries
-		.filter((entry) => entry.name.startsWith(prefix))
+	const names = (await listEntries(typedDir || '.', prefix))
 		// Dotfiles only show once the user commits to one.
-		.filter((entry) => prefix.startsWith('.') || !entry.name.startsWith('.'))
-		.map((entry) => entry.name + (entry.isDirectory() ? '/' : ''))
+		.filter((name) => prefix.startsWith('.') || !name.startsWith('.'))
 		.sort();
 
 	if (names.length === 0) {
@@ -444,6 +493,271 @@ function completeWorkdirPath(buffer) {
 		return { buffer: head + typedDir + shared };
 	}
 	return { listing: names };
+}
+
+/* -- shell -------------------------------------------------------------- */
+
+/**
+ * Whether a line is a training run, i.e. `python <something>.py`.
+ *
+ * Both halves matter: the interpreter alone would catch `python --version` and
+ * `python -c ...`, which are one-off shell commands and have no business being
+ * detached into a launcher.
+ */
+function isTrainingCommand(command) {
+	const parts = command.trim().split(/\s+/);
+	return /^python[0-9.]*$/.test(parts[0]) && parts.slice(1).some((part) => part.endsWith('.py'));
+}
+
+// Commands that train but are not spelled `python <file>.py`, so they take the
+// shell branch. Running one there is legal, just rarely what was meant, so it
+// draws a warning rather than a refusal.
+const TRAINING_LIKE = /^\s*(torchrun|deepspeed|accelerate)\b|\.sh\b/;
+
+const TRAINING_LIKE_WARNING = '[fluidcr] Running as a plain shell command: no checkpoint, and the '
+	+ 'job dies when this command ends.';
+
+// The session's shell wears this as its prompt, so every command ends by
+// announcing its own exit status in the output stream. SOH, because no ordinary
+// program emits it.
+const MARK = '';
+const MARK_PATTERN = /(\d+)/;
+
+/*
+ * Aliases are lifted out of the rc files rather than sourced.
+ *
+ * Reading ~/.bashrc would define them properly, but its last line is
+ * `eval "$(conda shell.bash hook)"` -- 15 seconds in this image. The alias
+ * lines alone cost a fraction of a millisecond and are all the prompt needs.
+ */
+const ALIAS_SETUP = 'shopt -s expand_aliases; '
+	+ `eval "$(sed -n 's/^[[:space:]]*\\(alias [^=]*=.*\\)$/\\1/p' ~/.bashrc ~/.bash_aliases 2>/dev/null)"; `;
+
+function shellQuote(word) {
+	return `'${word.replace(/'/g, `'\\''`)}'`;
+}
+
+let shell = null;
+
+/** End the command the session is running, if the caller is still waiting. */
+function finishShellCommand(session, code) {
+	const resolve = session.awaiting;
+	if (!resolve) {
+		return;
+	}
+	session.awaiting = null;
+	// A captured command was never meant to be seen, so neither is its status.
+	if (session.capture === null) {
+		if (code === null) {
+			control().write('\n[shell session ended]\n');
+		} else if (code) {
+			control().write(`\n[exit ${code}]\n`);
+		}
+	}
+	resolve(code);
+}
+
+/*
+ * One shell in the trainer container, kept open for as long as the terminal is.
+ *
+ * Every `kubectl exec` costs about 145ms -- kubectl's own startup plus the trip
+ * through the API server, kubelet and CRI-O -- and spending that on each
+ * command reads as a stutter. A session pays it once; after that a command is a
+ * few bytes written to a pty, like a local terminal. `cd` and exported
+ * variables persist between commands for the same reason.
+ *
+ * The price is one bash process living in the container until the terminal is
+ * closed. It is an ordinary exec session, the same kind the log stream already
+ * leaves behind.
+ */
+function startShell() {
+	const term = control();
+
+	// --norc for the same 15 seconds the aliases dodge above: an interactive
+	// shell reads ~/.bashrc, and this one is interactive by virtue of its tty.
+	const args = ['exec', '-n', namespace(), '-i', '-t', podName(),
+		'-c', config().get('container'), '--', 'bash', '--norc', '--noprofile'];
+
+	// script(1) takes one string and hands it to sh, so every argument is
+	// quoted here; nothing else parses this line.
+	const line = [kubectl()].concat(args).map(shellQuote).join(' ');
+	OUTPUT.appendLine(`$ ${SCRIPT_BIN} -qec ${line} /dev/null`);
+
+	const session = {
+		proc: spawn(SCRIPT_BIN, ['-qec', line, '/dev/null']),
+		pending: '',
+		awaiting: null,
+		ready: false,
+		// A string while a command's output is being collected instead of shown.
+		capture: null
+	};
+
+	// Where a command's output goes: the terminal, or the caller that asked for
+	// it quietly.
+	const show = (text) => {
+		if (session.capture === null) {
+			term.write(text);
+		} else {
+			session.capture += text;
+		}
+	};
+
+	const consume = (chunk) => {
+		// script(1) opens its transcript with a pair of NUL bytes, which the
+		// terminal would render as ^@.
+		session.pending += chunk.toString().replace(/\0/g, '');
+
+		let out = '';
+		for (;;) {
+			const match = MARK_PATTERN.exec(session.pending);
+			if (!match) {
+				break;
+			}
+			out += session.pending.slice(0, match.index);
+			session.pending = session.pending.slice(match.index + match[0].length);
+
+			if (session.ready) {
+				// Flushed before the command is closed out, so that its output
+				// cannot land after the `[exit N]` line or the next prompt.
+				if (out) {
+					show(out);
+					out = '';
+				}
+				finishShellCommand(session, Number(match[1]));
+			} else {
+				// Everything up to the first marker is the shell's default
+				// prompt and the echo of the setup line, both produced before
+				// the setup had a chance to turn them off.
+				session.ready = true;
+				out = '';
+			}
+		}
+
+		// A marker split across two chunks must not reach the terminal as text.
+		const mark = session.pending.lastIndexOf(MARK);
+		if (mark === -1) {
+			out += session.pending;
+			session.pending = '';
+		} else {
+			out += session.pending.slice(0, mark);
+			session.pending = session.pending.slice(mark);
+		}
+
+		if (out && session.ready) {
+			show(out);
+		}
+	};
+
+	session.proc.stdout.on('data', consume);
+	session.proc.stderr.on('data', consume);
+	session.proc.on('error', (err) => term.write(`\n[shell failed: ${err.message}]\n`));
+	session.proc.on('close', () => {
+		if (shell === session) {
+			shell = null;
+		}
+		finishShellCommand(session, null);
+	});
+
+	// Readline goes first: it would otherwise take the marker byte as its own
+	// beginning-of-line key and wrap every command in bracketed-paste escapes.
+	// The marker itself is written with ANSI-C quoting, so no control byte is
+	// ever sent as input. PS2 is silenced so an unbalanced quote leaves no
+	// stray '>' in the stream.
+	session.proc.stdin.write(
+		`set +o emacs; set +o vi; stty -echo; PS1=$'\\001$?\\001'; PS2=''; `
+		+ `${ALIAS_SETUP}cd ${config().get('workdir')}\n`
+	);
+
+	term.attach(session.proc, true);
+	return session;
+}
+
+function ensureShell() {
+	if (shell && shell.proc.stdin.writable) {
+		return shell;
+	}
+	shell = startShell();
+	return shell;
+}
+
+/**
+ * Run one command in the trainer container's session, streaming it into the
+ * control terminal. Resolves when the command exits.
+ */
+function runShell(command) {
+	return new Promise((resolve) => {
+		if (!fs.existsSync(SCRIPT_BIN)) {
+			// Without a pty the shell is not interactive, prints no prompt, and
+			// there is nothing to read an exit status from.
+			control().write(`\n[shell commands need ${SCRIPT_BIN}, which this container does not have]\n`);
+			resolve();
+			return;
+		}
+
+		let session;
+		try {
+			session = ensureShell();
+		} catch (err) {
+			control().write(`\n[cannot open a shell: ${err.message}]\n`);
+			resolve();
+			return;
+		}
+
+		// Enter can beat a Tab's answer back from the container. The completion
+		// gives way here, which also hands the output stream back to the
+		// terminal before the command starts writing to it.
+		finishShellCommand(session, 0);
+
+		OUTPUT.appendLine(`> ${command}`);
+		session.awaiting = resolve;
+
+		// A prefix, so a command ending in `&` still parses. -echo because the
+		// prompt has already shown what was typed, and re-asserted every time
+		// because a full-screen program may have turned it back on; the size
+		// rides along so a resized terminal reaches the far end.
+		const size = control().size();
+		const dimensions = size ? ` rows ${size.rows} cols ${size.columns}` : '';
+		session.proc.stdin.write(`stty -echo${dimensions} 2>/dev/null; ${command}\n`);
+	});
+}
+
+/**
+ * Run one command in the session and hand back its output instead of showing
+ * it. For looking around the container -- what completion needs -- where
+ * neither the command nor its result belongs on screen.
+ *
+ * Gives '' rather than failing: an answer that cannot be had is the same as no
+ * matches, and a Tab is not worth an error line.
+ */
+function runShellQuiet(command) {
+	return new Promise((resolve) => {
+		if (!fs.existsSync(SCRIPT_BIN)) {
+			resolve('');
+			return;
+		}
+
+		let session;
+		try {
+			session = ensureShell();
+		} catch (err) {
+			resolve('');
+			return;
+		}
+		if (session.awaiting) {
+			// The session runs one command at a time, and the one in flight owns
+			// the output stream.
+			resolve('');
+			return;
+		}
+
+		session.capture = '';
+		session.awaiting = () => {
+			const captured = session.capture;
+			session.capture = null;
+			resolve(captured);
+		};
+		session.proc.stdin.write(`stty -echo 2>/dev/null; ${command}\n`);
+	});
 }
 
 /* -- commands ----------------------------------------------------------- */
@@ -465,8 +779,9 @@ async function runStart(command) {
 	report(`started "${command}" -- output goes to ${config().get('logFile')}`);
 }
 
-const HINT = 'Command to run in the trainer container. Tab completes paths, '
-	+ 'Enter starts, Up recalls, clear wipes the screen, Ctrl+C cancels.';
+const HINT = 'Command to run in the trainer container. `python <file>.py` runs under '
+	+ 'fluidcr-launcher, in the background; anything else runs here like a normal shell. '
+	+ 'Tab completes paths, Up recalls, clear wipes the screen, Ctrl+C cancels.';
 
 /**
  * Keep a prompt live in the control terminal.
@@ -484,7 +799,7 @@ function armPrompt(options) {
 	term.prompt({
 		hint: (options && options.hint) ? HINT : null,
 		prefill: (options && options.prefill) ? lastCommand() : '',
-		complete: completeWorkdirPath,
+		complete: completePath,
 		onSubmit: runPromptLine
 	});
 	return term;
@@ -493,6 +808,17 @@ function armPrompt(options) {
 async function runPromptLine(line) {
 	if (!line) {
 		// Ctrl+C, the way a shell drops the line and prompts again.
+		armPrompt();
+		return;
+	}
+
+	// Anything that is not a training run is just a command in the trainer
+	// container: no launcher, no detaching, and the log file is left alone.
+	if (!isTrainingCommand(line)) {
+		if (TRAINING_LIKE.test(line)) {
+			control().write(`${TRAINING_LIKE_WARNING}\n`);
+		}
+		await runShell(line);
 		armPrompt();
 		return;
 	}
@@ -531,18 +857,62 @@ async function startTraining(command) {
 	term.terminal.show();
 }
 
-function viewLogs() {
+const TAIL_ARGS = ['tail', '-n', '200', '-F'];
+
+/*
+ * Kill any log tail left behind in the trainer container.
+ *
+ * Closing the terminal kills the local kubectl, but the `tail` on the far side
+ * outlives it: an exec session has no controlling terminal, so nothing sends it
+ * a SIGHUP, and it only notices the closed pipe when it next has something to
+ * write -- which, on a quiet log, is never. Without this every click on View
+ * logs would leave one more behind. Giving the exec a pty does not help; that
+ * was measured.
+ *
+ * The bracket keeps the pattern from matching the `sh -c` that carries it.
+ */
+function killStrayTails() {
+	const pattern = `t[a]il ${TAIL_ARGS.slice(1).join(' ')} ${config().get('logFile')}`;
+	// pkill exits 1 when nothing matched, which is the normal case.
+	return execInTrainer(`pkill -f '${pattern}' || true`).catch((err) => {
+		OUTPUT.appendLine(`could not clean up old log tails: ${err.message}`);
+	});
+}
+
+// Cleared once the stream is running. Starting one takes a round trip to the
+// cluster, and until it finishes `logsTerm` is still null, so a second click
+// arriving in that window would find nothing to dispose, clean up a tail that
+// has not been started yet, and leave two streams on the same file.
+let openingLogs = false;
+
+async function viewLogs() {
+	if (openingLogs) {
+		return;
+	}
+	openingLogs = true;
+	try {
+		await openLogs();
+	} finally {
+		openingLogs = false;
+	}
+}
+
+async function openLogs() {
 	if (logsTerm) {
 		logsTerm.terminal.dispose();
 		logsTerm = null;
 	}
+
+	// Before the new stream, not after: two tails on one file would double
+	// every line.
+	await killStrayTails();
 
 	const term = createWritableTerminal('FluidCR logs');
 	logsTerm = term;
 
 	// -F rather than -f so the tail reattaches if the log is rotated, and so it
 	// waits for the file instead of failing when no job has ever run.
-	const args = execArgs(['tail', '-n', '200', '-F', config().get('logFile')]);
+	const args = execArgs(TAIL_ARGS.concat(config().get('logFile')));
 	OUTPUT.appendLine(`$ ${kubectl()} ${args.join(' ')}`);
 
 	const proc = spawn(kubectl(), args);
@@ -697,6 +1067,7 @@ function activate(context) {
 			}
 			if (logsTerm && terminal === logsTerm.terminal) {
 				logsTerm = null;
+				killStrayTails();
 			}
 		})
 	);

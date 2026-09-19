@@ -462,7 +462,7 @@ Một lựa chọn khác, không cần RBAC: cho PID 1 của `trainer` chạy m�
 
 | Nút | Làm gì |
 | --- | --- |
-| Start training | Mở prompt trong terminal `FluidCR`; gõ lệnh, Enter chạy detached trong `trainer`, Ctrl+C huỷ |
+| Start training | Mở prompt trong terminal `FluidCR`. `python <file>.py` chạy detached qua launcher; lệnh khác chạy như shell thường trong `trainer` |
 | View logs | Stream `tail -n 200 -F /home/jovyan/logs/train.log` từ `trainer` |
 | Stop training | Hỏi xác nhận, rồi `kill -TERM -<pgid>` cho **mọi** launcher đang chạy |
 
@@ -483,11 +483,11 @@ ký tự thô nên phải tự xử lý echo, Backspace (`\b \b`), Ctrl+C và m�
 để gọi lại lệnh trước. Lệnh trước lưu trong `globalState` của extension nên sống
 qua mỗi lần reload cửa sổ.
 
-Gọi từ Command Palette thì vẫn rơi về `showInputBox`, vì ở đó không có terminal
-nào đang chờ.
+Gọi từ Command Palette cũng mở đúng prompt đó. Truyền sẵn lệnh (từ palette hoặc
+body của bridge) thì chạy thẳng, bỏ qua prompt.
 
-Prompt chỉ nhận phần lệnh người dùng. Phần bọc quanh là cố định và không hiện
-ra:
+Với lệnh training, prompt chỉ nhận phần lệnh người dùng; phần bọc quanh là cố
+định và không hiện ra:
 
 ```sh
 cd /home/jovyan/work && mkdir -p /home/jovyan/logs && \
@@ -515,6 +515,57 @@ dừng — không có job thì báo thẳng ở terminal. Hộp thoại nói rõ
 chỉ nằm trong memfd của launcher, không có bản nào trên đĩa, nên muốn giữ thì
 phải checkpoint trước. Tắt bằng setting `fluidcr.confirmStop`.
 
+### Hai nhánh ở prompt
+
+Một dòng là lệnh training khi token đầu khớp `^python[0-9.]*$` **và** có tham số
+kết thúc `.py`. Cần cả hai vế: chỉ xét tên interpreter thì `python --version` và
+`python -c ...` cũng bị đẩy vào launcher.
+
+Mọi dòng còn lại chạy như shell thường trong `trainer`, in kết quả ngay tại
+terminal `FluidCR`, không đụng tới launcher và không xoá log.
+
+```
+fluidcr> python train.py     → bọc launcher, chạy nền, xem bằng View logs
+fluidcr> ll / pwd / nvidia-smi → chạy ngay tại chỗ, có màu, có mã thoát
+```
+
+`torchrun`, `deepspeed`, `accelerate`, `bash *.sh` cũng train nhưng không khớp
+luật, nên chúng đi nhánh shell kèm một dòng nhắc — chạy ở đó thì không có
+checkpoint và job chết khi lệnh kết thúc.
+
+**Nhánh shell là một session, không phải mỗi lệnh một `kubectl exec`.** Mỗi
+`exec` tốn ~145ms (55ms khởi động kubectl, còn lại là API server → kubelet →
+CRI-O), trả giá đó cho từng lệnh thì gõ gì cũng thấy khựng. Extension mở đúng
+một `bash` lúc gõ lệnh shell đầu tiên rồi giữ nguyên; lệnh sau chỉ là vài byte
+ghi vào pty, còn 5–7ms. Kèm theo đó `cd` và biến môi trường nhớ được giữa các
+lệnh, đúng như shell thật.
+
+Bốn chi tiết làm cho nó chạy được:
+
+- **pty qua `script -qec`.** `kubectl exec -t` từ chối cấp tty khi stdin của nó
+  không phải tty, mà ở đây stdin là pipe từ Node. `script` chèn một pty vào
+  giữa. Có tty mới có màu và mới chạy được `top`/`vim`. Kích thước lấy từ
+  `setDimensions` rồi gửi kèm `stty rows/cols` trước mỗi lệnh.
+- **`--norc`.** Shell tương tác sẽ đọc `~/.bashrc`, mà dòng cuối file là
+  `eval "$(conda shell.bash hook)"` — 15 giây trong image này, trả giá mỗi lệnh
+  và nhìn y hệt treo. Alias được lấy riêng bằng `sed` từ `~/.bashrc` và
+  `~/.bash_aliases` rồi `shopt -s expand_aliases`, nên `ll` vẫn chạy với chi phí
+  gần bằng không.
+- **`set +o emacs; set +o vi`.** Readline hiểu byte đánh dấu (SOH) là phím
+  Ctrl+A của chính nó và băm nát dòng lệnh, lại còn bọc mỗi lệnh trong escape
+  bracketed-paste.
+- **Dấu hiệu kết thúc lệnh.** `PS1` được đặt thành `$'\001$?\001'`, nên hết mỗi
+  lệnh là luồng output mang theo mã thoát của nó; extension cắt dấu đó ra, in
+  `[exit N]` nếu khác 0, rồi vẽ lại prompt. Viết bằng ANSI-C quoting để không
+  byte điều khiển nào đi vào input.
+
+Lệnh của người dùng đi như một argv riêng, chạy bằng `eval "$1"`, nên không phải
+lo tầng quoting nào; `stty -echo` gửi lại trước mỗi lệnh phòng khi một chương
+trình toàn màn hình bật echo trở lại.
+
+Giá phải trả: một `bash` gắn pty sống trong `trainer` cho tới khi đóng terminal
+`FluidCR`. Đã kiểm: checkpoint và restore vẫn chạy bình thường khi nó đang mở.
+
 ### Hai terminal
 
 Cả hai đều là `Pseudoterminal` do extension tự ghi vào, không phải terminal
@@ -523,7 +574,7 @@ log chảy ra, mà luồng log thì nên chỉ có log.
 
 | Terminal | Nội dung |
 | --- | --- |
-| `FluidCR` | Prompt nhập lệnh, lệnh đầy đủ đã bọc, PID bị bắn tín hiệu, lý do từ chối chạy |
+| `FluidCR` | Prompt nhập lệnh, lệnh đầy đủ đã bọc, output của lệnh shell, PID bị bắn tín hiệu, lý do từ chối chạy |
 
 Prompt hành xử như shell ở bốn chỗ hay bị hụt: Tab hoàn thiện đường dẫn, Enter
 trên dòng trống cho dòng mới chứ không huỷ, `clear` xoá màn hình kèm scrollback,
@@ -531,9 +582,14 @@ mũi tên lên gọi lại lệnh trước. Ctrl+C mới là huỷ.
 
 Tab hoàn thiện theo quy ước quen thuộc: khớp đúng một thì điền nốt (thư mục thêm
 `/`, file thêm dấu cách), khớp nhiều thì điền phần chung, không dài thêm được
-nữa thì liệt kê. Danh sách đọc thẳng từ filesystem của container `vscode`, không
-qua `kubectl`: PVC workspace mount vào cả hai container ở cùng đường dẫn, nên
-cái editor thấy đúng là cái `trainer` sẽ thấy.
+nữa thì liệt kê. Danh sách hỏi thẳng phiên shell trong `trainer` (`compgen -f`
+chạy trong subshell nên không đổi cwd của phiên) chứ không đọc filesystem của
+container `vscode`: chỉ PVC workspace mới mount ở cả hai container, nên vừa `cd`
+ra khỏi `/home/jovyan/work` là editor nhìn sang một thư mục khác, hoặc không có
+— đó là lúc Tab im lặng. Hỏi phiên shell cũng khiến Tab bám theo cwd hiện tại mà
+không phải theo dõi `cd` ở phía extension. Lần Tab đầu tiên tốn ~150ms vì phải
+mở phiên, các lần sau 6–7ms. Token được quote trước khi đưa vào `compgen`, nên
+`$(...)` hay backtick gõ dở được hoàn thiện như văn bản chứ không bị chạy.
 | `FluidCR logs` | chỉ nội dung log |
 
 Start và Stop dùng chung một terminal vì chúng là hai nửa của cùng một việc, đọc
@@ -557,8 +613,24 @@ Start và Stop lấy focus vì ngay sau đó người dùng thường gõ tiếp
 Chuỗi prompt là `fluidcr>` in đậm màu cyan qua bảng màu ANSI, nên nó đi theo
 theme terminal của người dùng chứ không bị đóng cứng một mã màu.
 
-Đóng terminal log thì tiến trình `kubectl` chết theo, không để lại `tail` treo
-bên trong `trainer`. Ctrl+C cũng gửi SIGINT xuống đúng tiến trình đó.
+**`tail` phía trong `trainer` không tự chết.** Đóng terminal log chỉ giết
+`kubectl` phía editor; exec session không có controlling terminal nên không ai
+gửi SIGHUP cho `tail`, mà nó chỉ phát hiện pipe đã đóng khi cần ghi — log im thì
+không bao giờ. Cấp tty cho exec cũng không cứu được, đã đo. Nên mỗi lần bấm View
+logs từng để lại thêm một tiến trình.
+
+Cách chữa là dọn tường minh bằng `pkill -f 't[a]il -n 200 -F <logFile>'` trong
+`trainer`, gọi ở hai chỗ: **trước** khi mở stream mới (sau thì hai `tail` trên
+cùng một file sẽ nhân đôi mọi dòng), và khi terminal log bị đóng. Dấu ngoặc là
+mẹo giống `LAUNCHER_PATTERN`, để pattern không khớp chính tiến trình `sh -c`
+đang mang nó.
+
+Riêng việc bấm nhanh liên tiếp cần thêm một cờ khoá. `viewLogs` có một `await`
+giữa lúc dọn và lúc ghi lại `logsTerm`, nên hai click chồng nhau đều thấy
+`logsTerm === null`, cùng `pkill` lúc chưa có gì để giết, rồi mỗi bên spawn một
+`tail`. Cờ `openingLogs` bỏ qua mọi click rơi vào lúc đang mở — chúng yêu cầu
+đúng việc đang làm. Mọi đường vào đều qua `executeCommand` trong cùng một
+extension host nên một cờ là đủ, kể cả khi mở nhiều tab.
 
 ### Cách nó chạy
 
@@ -634,6 +706,13 @@ cổng 39217, và extension mới sẽ báo `EADDRINUSE` ở output channel. Log
   listener 39217 biến mất. Không ảnh hưởng gì tới job đang chạy (job detached
   trong `trainer`), chỉ là không gọi `curl` vào cổng proxy để thử khi chưa mở
   IDE được.
+- **Nhánh shell cần `/usr/bin/script` trong container `vscode`.** Không có nó
+  thì không cấp được pty, shell không tương tác, không in prompt, và không có
+  gì để đọc mã thoát ra. Extension báo thẳng ở terminal thay vì chạy nửa vời.
+- **Lệnh shell chạy foreground.** Gõ `sleep 300` là ngồi đợi, Ctrl+C để thoát —
+  tín hiệu đi qua pty tới tiến trình phía xa, đúng như terminal thường. Ghi file
+  ra ngoài PVC (ví dụ `pip install`) thì rơi vào `rootfs-diff.tar` của
+  checkpoint và được replay khi restore.
 - **Nâng cấp code-server xoá bản vá.** `install.sh` ghi vào
   `lib/code-server-<version>/`; bản mới tạo thư mục mới và bản vá thành mồ côi,
   giao diện lặng lẽ trở về như cũ. Chạy lại `install.sh` là xong.

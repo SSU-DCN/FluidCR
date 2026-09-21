@@ -1,0 +1,69 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fluidcr-api
+  namespace: anhvt
+  labels:
+    app: fluidcr-api
+spec:
+  # One replica on purpose. Jobs live in the process's memory, so a second pod
+  # would answer GET /jobs/{id} with a 404 for a job the first one is running,
+  # and neither would know the other had a container busy.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: fluidcr-api
+  template:
+    metadata:
+      labels:
+        app: fluidcr-api
+    spec:
+      serviceAccountName: fluidcr-api
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        runAsNonRoot: true
+      containers:
+      - name: api
+        image: 192.168.40.246:30080/anhvt/fluidcr-api:0.1.0
+        imagePullPolicy: IfNotPresent
+        ports:
+        - containerPort: 8080
+          name: http
+        env:
+        - name: FLUIDCR_API_KUBECTL
+          value: /usr/local/bin/kubectl
+        - name: FLUIDCR_API_KUBELET_PORT
+          value: "10250"
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: http
+          initialDelaySeconds: 3
+          periodSeconds: 10
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: http
+          # Well above the longest step: a checkpoint holds a worker thread for
+          # minutes, and restarting the pod underneath it would lose the job.
+          initialDelaySeconds: 15
+          periodSeconds: 30
+          timeoutSeconds: 10
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: "1"
+            memory: 512Mi
+        volumeMounts:
+        - mountPath: /tmp
+          name: tmp
+      volumes:
+      # Rendered manifests live here. An emptyDir rather than the writable
+      # layer so the readOnlyRootFilesystem option stays open later.
+      - name: tmp
+        emptyDir: {}

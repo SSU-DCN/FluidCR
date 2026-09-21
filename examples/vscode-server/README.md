@@ -19,6 +19,7 @@ ngại MPTCP và io_uring) nằm ở [`../coder/README.md`](../coder/README.md).
 | `checkpoint-pod-vscode-server.sh` | Gọi kubelet checkpoint API cho `vscode-remote-dev/vscode` (pod một container). |
 | `rbac-exec.yaml` | ServiceAccount `vscode-exec` + Role cho `pods/exec`, kèm ClusterRole cho `nodes/checkpoint`. Bắt buộc cho các nút điều khiển trên panel. |
 | `ui/` | Năm nút Start/View logs/Checkpoint/Resume/Stop gắn vào panel của code-server, kèm extension chạy lệnh. Xem *Nút điều khiển trên panel*. |
+| `api/` | Hai endpoint HTTP `POST /api/v1/checkpoint` và `POST /api/v1/restore`, cùng luồng với nút trên panel nhưng gọi được từ ngoài IDE. Xem [`api/README.md`](api/README.md). |
 
 Thứ tự apply cho một setup mới:
 

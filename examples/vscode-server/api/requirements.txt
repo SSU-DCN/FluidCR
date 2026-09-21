@@ -1,0 +1,4 @@
+# Pinned to what the tests were run against.
+fastapi==0.141.1
+uvicorn[standard]==0.53.0
+pyyaml==6.0.3

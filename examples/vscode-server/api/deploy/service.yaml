@@ -1,0 +1,16 @@
+# NodePort because the caller is outside the cluster. Inside it, the API is
+# http://fluidcr-api.anhvt.svc:8080 and the NodePort is unnecessary.
+apiVersion: v1
+kind: Service
+metadata:
+  name: fluidcr-api
+  namespace: anhvt
+spec:
+  type: NodePort
+  selector:
+    app: fluidcr-api
+  ports:
+  - name: http
+    port: 8080
+    targetPort: http
+    nodePort: 30088

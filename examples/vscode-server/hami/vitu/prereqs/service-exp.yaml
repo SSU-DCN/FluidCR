@@ -1,0 +1,16 @@
+# nodePort 30891 thuộc về Service cùng tên ở namespace `anhvt`
+# (../../service-exp.yaml), nên bản này lấy 30892 để hai pod chạy song song
+# được.
+apiVersion: v1
+kind: Service
+metadata:
+  name: vscode-split
+  namespace: anhvt-cr
+spec:
+  type: NodePort
+  selector:
+    app: vscode-split
+  ports:
+  - port: 8890
+    targetPort: 8890
+    nodePort: 30892

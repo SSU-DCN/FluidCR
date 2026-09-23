@@ -1,45 +1,19 @@
-# Base manifest for a restored vscode-split pod.
-#
-# A verbatim copy of ../hami/vscode-split-restore-hami-v2.yaml, kept here so the
-# API has one file it owns. It is a valid manifest on its own: `kubectl apply -f`
-# works after editing the annotation by hand, which is what makes it reviewable.
-#
-# POST /api/v1/restore loads it with PyYAML and patches exactly these fields:
-#
-#   metadata.name                                    <- request.pod
-#   metadata.namespace                               <- request.namespace
-#   metadata.annotations."checkpoint-restore.crio.io/<container>"
-#                                                    <- request.checkpoint_path
-#                                        (any other key of that prefix is dropped)
-#   spec.nodeSelector."kubernetes.io/hostname"       <- request.node
-#   spec.resourceClaims[0].resourceClaimTemplateName <- request.resource_claim_template
-#   the trainer container's .image                   <- request.image
-#
-# Everything else -- the init containers, the PVC, the hostPath, the AVX2
-# environment, the vscode container -- is fixed. Change it by editing this file
-# and rebuilding the image, not through the API.
 apiVersion: v1
 kind: Pod
 metadata:
   name: vscode-split
-  namespace: anhvt
+  namespace: anhvt-cr
   annotations:
-    checkpoint-restore.crio.io/trainer: /var/lib/kubelet/checkpoints/checkpoint-vscode-split_anhvt-trainer-2026-09-19T17:41:04+09:00.tar
     cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
   labels:
-    hami.io/dra: "true"
     app: vscode-split
 spec:
-  runtimeClassName: nvidia-cdi
   serviceAccountName: vscode-exec
 
   # gpu-1 is the only node with a HAMi ResourceSlice for V100 devices; gpu-3
   # publishes an RTX 5090 and storage-gpu-0 has no working kubelet plugin.
   nodeSelector:
     kubernetes.io/hostname: gpu-1
-  resourceClaims:
-    - name: gpu
-      resourceClaimTemplateName: vscode-gpu-hami-v100-16gb
 
   restartPolicy: Never
   securityContext:
@@ -102,20 +76,8 @@ spec:
     - mountPath: /opt/remote-dev
       name: remote-dev
 
-  # # restore with hami
-  # - name: fix-hami-dir-perms
-  #   image: 192.168.40.246:30080/anhvt/curl:8.11.1
-  #   imagePullPolicy: IfNotPresent
-  #   command: ["sh", "-c", "chmod 0777 /mnt/hami-dir && ls -ld /mnt/hami-dir"]
-  #   securityContext:
-  #     runAsUser: 0
-  #     runAsGroup: 0
-  #   volumeMounts:
-  #   - mountPath: /mnt/hami-dir
-  #     name: hami-container-dir
-
   containers:
-  # Editor only. Never checkpointed, holds no GPU claim.
+  # Editor only. Never checkpointed, holds no GPU.
   - name: vscode
     image: 192.168.40.246:30080/anhvt/kernel-huggingface-gpu:3.2.3-cu128
     imagePullPolicy: IfNotPresent
@@ -123,8 +85,9 @@ spec:
     args:
     - |
       # --extensions-dir keeps the FluidCR extension (installed by
-      # ../ui/install.sh) on the hostPath. The default location is under $HOME
-      # on the container's writable layer, which every pod recreate wipes.
+      # ../../ui/install.sh) on the hostPath. The default location is under
+      # $HOME on the container's writable layer, which every pod recreate
+      # wipes.
       exec /opt/remote-dev/bin/code-server \
         --bind-addr 0.0.0.0:8890 --auth none \
         --extensions-dir /opt/remote-dev/extensions \
@@ -148,14 +111,19 @@ spec:
     - mountPath: /home/jovyan/work
       name: workspace
 
+  # The container that gets checkpointed. PID 1 idles so the container
+  # outlives any individual training run; jobs are started detached
+  # (setsid nohup) and reparent to it, which keeps them inside the dumped tree
+  # while keeping them off any pty.
   - name: trainer
     image: 192.168.40.246:30080/anhvt/kernel-huggingface-gpu:3.2.3-cu128
     imagePullPolicy: IfNotPresent
     command: ["sh", "-c"]
     args:
     - |
-      # Same offline wheel install as ../vscode-split.yaml: site-packages lives
-      # in the container's writable layer, so it is gone on every pod recreate.
+      # Same offline wheel install as ../../vscode-split.yaml: site-packages
+      # lives in the container's writable layer, so it is gone on every pod
+      # recreate.
       WHEEL=$(ls /home/jovyan/work/dist/fluidcr-*.whl 2>/dev/null | tail -1)
       if [ -n "$WHEEL" ]; then
         echo "[startup] installing $WHEEL"
@@ -213,20 +181,29 @@ spec:
       value: AVX512F AVX512CD AVX512_SKX
     ###
     resources:
-      claims:
-        - name: gpu
+      # Device request in the HAMi device-plugin form, as in ./example.yaml,
+      # instead of the ResourceClaimTemplate used by ../vscode-split-hami.yaml.
+      # The hami-dra webhook replaces these three keys on admission with a
+      # generated ResourceClaim named
+      # `anhvt-cr-vscode-split-trainer` (namespace-pod-container), carrying
+      # `capacity.requests {cores: 30, memory: 8Gi}` against device class
+      # hami-core-gpu.project-hami.io. `kubectl get pod vscode-split -o yaml`
+      # therefore shows `resources.claims`, not the limits written here.
+      #
+      # Slice of one physical GPU: 30% of the SMs and 8Gi of the 32Gi
+      # framebuffer, so nvidia-smi in this container reports 8192MiB.
+      limits:
+        nvidia.com/gpu: 1
+        nvidia.com/gpumem: 8192
+        nvidia.com/gpucores: 30
+        cpu: "4"
+        memory: 16Gi
       requests:
         cpu: "2"
         memory: 8Gi
-      limits:
-        cpu: "4"
-        memory: 16Gi
     volumeMounts:
     - mountPath: /home/jovyan/work
       name: workspace
-    # # restore with hami
-    # - mountPath: /usr/local/vgpu/containers/7c1161f3-81e6-4f3d-82ce-6ff5149f397c_trainer
-    #   name: hami-container-dir
 
   volumes:
   - name: remote-dev
@@ -236,9 +213,3 @@ spec:
   - name: workspace
     persistentVolumeClaim:
       claimName: vscode-workspace
-  # # restore with hami
-  # - name: hami-container-dir
-  #   hostPath:
-  #     path: /usr/local/vgpu/containers/7c1161f3-81e6-4f3d-82ce-6ff5149f397c_trainer
-  #     type: DirectoryOrCreate
-

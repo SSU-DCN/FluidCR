@@ -1,1 +1,1 @@
-"""HTTP API around the checkpoint/restore flow of the vscode-split pod."""
+"""HTTP API around the checkpoint flow of the vscode-split pod."""

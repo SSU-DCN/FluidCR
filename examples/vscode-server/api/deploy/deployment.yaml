@@ -2,13 +2,13 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: fluidcr-api
-  namespace: anhvt
+  namespace: anhvt-cr
   labels:
     app: fluidcr-api
 spec:
-  # One replica on purpose. Jobs live in the process's memory, so a second pod
-  # would answer GET /jobs/{id} with a 404 for a job the first one is running,
-  # and neither would know the other had a container busy.
+  # One replica on purpose. The "one round at a time per container" lock lives
+  # in the process's memory, so a second pod would happily start a second dump
+  # of a container the first one is already dumping.
   replicas: 1
   strategy:
     type: Recreate
@@ -21,13 +21,23 @@ spec:
         app: fluidcr-api
     spec:
       serviceAccountName: fluidcr-api
+      # storage-gpu-0's CRI-O is not configured for the plain-HTTP registry at
+      # 192.168.40.246:30080, so a pod scheduled there never pulls this image.
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - key: kubernetes.io/hostname
+                operator: In
+                values: ["gpu-1", "gpu-3"]
       securityContext:
         runAsUser: 1000
         runAsGroup: 1000
         runAsNonRoot: true
       containers:
       - name: api
-        image: 192.168.40.246:30080/anhvt/fluidcr-api:0.1.0
+        image: 192.168.40.246:30080/anhvt/fluidcr-api:0.3.0
         imagePullPolicy: IfNotPresent
         ports:
         - containerPort: 8080
@@ -47,8 +57,9 @@ spec:
           httpGet:
             path: /healthz
             port: http
-          # Well above the longest step: a checkpoint holds a worker thread for
-          # minutes, and restarting the pod underneath it would lose the job.
+          # Well above the longest step: a round holds a worker thread for
+          # minutes, and restarting the pod underneath it would cut the answer
+          # off with the job left paused.
           initialDelaySeconds: 15
           periodSeconds: 30
           timeoutSeconds: 10
@@ -63,7 +74,7 @@ spec:
         - mountPath: /tmp
           name: tmp
       volumes:
-      # Rendered manifests live here. An emptyDir rather than the writable
-      # layer so the readOnlyRootFilesystem option stays open later.
+      # An emptyDir rather than the writable layer, so the
+      # readOnlyRootFilesystem option stays open later.
       - name: tmp
         emptyDir: {}

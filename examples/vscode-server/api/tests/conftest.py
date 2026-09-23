@@ -1,14 +1,9 @@
-"""Fixtures. Nothing here reaches a cluster: kube.py is replaced wholesale.
-
-The flows are exercised exactly as main.py runs them -- through `_run`, so that
-the mapping from an exception to a failed job is under test too, not just the
-happy path.
-"""
+"""Fixtures. Nothing here reaches a cluster: kube.py is replaced wholesale."""
 
 import json
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Sequence
 
 import pytest
 
@@ -17,12 +12,13 @@ if str(API_ROOT) not in sys.path:
     sys.path.insert(0, str(API_ROOT))
 
 from app import kube  # noqa: E402
-from app.jobs import Job, JobStore  # noqa: E402
-from app.main import _run  # noqa: E402
 
 PARKED_STATUS = json.dumps({"gpu_workers_alive": 0, "locks": ["/home/jovyan/checkpoints/1/lock"]})
 BUSY_STATUS = json.dumps({"gpu_workers_alive": 1, "locks": []})
-ARCHIVE = "/var/lib/kubelet/checkpoints/checkpoint-vscode-split_anhvt-trainer-2026-09-19T17:41:04+09:00.tar"
+ARCHIVE = (
+    "/var/lib/kubelet/checkpoints/"
+    "checkpoint-vscode-split_anhvt-cr-trainer-2026-09-19T17:41:04+09:00.tar"
+)
 
 
 def result(exit_code: int = 0, stdout: str = "", stderr: str = "", command: str = "fake") -> kube.CommandResult:
@@ -57,8 +53,6 @@ class FakeCluster:
         self.resume = result(0, "")
 
         self.post_response: Any = (200, json.dumps({"items": [ARCHIVE]}))
-
-        self.apply_result = result(0, "pod/vscode-split created")
         self.pods: List[Any] = [running_pod()]
 
     # -- kube.py replacements --------------------------------------------
@@ -78,11 +72,6 @@ class FakeCluster:
         self.commands.append(f"POST {address}/checkpoint/{namespace}/{pod}/{container}?timeout={seconds}")
         return self._answer(self.post_response)
 
-    def apply_manifest(self, path):
-        self.commands.append(f"kubectl apply -f {path}")
-        self.applied_path = path
-        return self.apply_result
-
     def get_pod(self, namespace, pod):
         self.commands.append(f"get pod {namespace}/{pod}")
         return self._answer(_next(self.pods))
@@ -94,12 +83,7 @@ class FakeCluster:
         return value
 
     def install(self, monkeypatch: pytest.MonkeyPatch) -> "FakeCluster":
-        for name in (
-            "exec_in_container",
-            "post_checkpoint",
-            "apply_manifest",
-            "get_pod",
-        ):
+        for name in ("exec_in_container", "post_checkpoint", "get_pod"):
             monkeypatch.setattr(kube, name, getattr(self, name))
         return self
 
@@ -111,35 +95,31 @@ def cluster(monkeypatch: pytest.MonkeyPatch) -> FakeCluster:
 
 @pytest.fixture(autouse=True)
 def fast_polls(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The real intervals are two and three seconds, for a job that lasts minutes."""
+    """The real interval is two seconds, for a wait that lasts minutes."""
     monkeypatch.setattr("app.checkpoint.PARK_POLL_INTERVAL", 0)
-    monkeypatch.setattr("app.restore.READY_POLL_INTERVAL", 0)
 
 
-@pytest.fixture(autouse=True)
-def manifest_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
-    directory = tmp_path / "manifests"
-    monkeypatch.setattr("app.restore.MANIFEST_DIR", directory)
-    return directory
+class Round:
+    """One finished round: the five fields it answered, and what it logged."""
 
+    def __init__(self, result: Dict[str, str], lines: List[str]) -> None:
+        self.result = result
+        self.lines = lines
 
-@pytest.fixture(autouse=True)
-def store(monkeypatch: pytest.MonkeyPatch) -> JobStore:
-    """A store per test: the module singleton would carry jobs between them."""
-    fresh = JobStore()
-    monkeypatch.setattr("app.jobs.STORE", fresh)
-    monkeypatch.setattr("app.main.STORE", fresh)
-    return fresh
+    def __getitem__(self, field: str) -> str:
+        return self.result[field]
 
 
 @pytest.fixture
-def run_flow():
-    """Run a flow the way main.py does, and hand back the finished job."""
+def run_round():
+    """Run a round the way the route does, with the log captured."""
 
-    def _run_flow(kind: str, request: Any, runner) -> Job:
-        target = f"{request.namespace}/{request.pod}/{request.container}"
-        job = Job(f"{kind}-test", kind, target, request)
-        _run(job, runner)
-        return job
+    def _run(**overrides) -> Round:
+        from app.checkpoint import run_checkpoint
 
-    return _run_flow
+        lines: List[str] = []
+        arguments = {"namespace": "anhvt-cr", "pod": "vscode-split", "container": "trainer"}
+        arguments.update(overrides)
+        return Round(run_checkpoint(log=lines.append, **arguments), lines)
+
+    return _run

@@ -24,13 +24,9 @@ COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
-COPY templates ./templates
 
-# Rendered manifests are kept for GET /jobs/{id}/manifest, so the directory has
-# to be writable by the unprivileged user the Deployment runs as.
 RUN useradd --uid 1000 --create-home fluidcr \
- && mkdir -p /tmp/fluidcr-api \
- && chown -R fluidcr:fluidcr /srv/fluidcr-api /tmp/fluidcr-api
+ && chown -R fluidcr:fluidcr /srv/fluidcr-api
 USER 1000
 
 EXPOSE 8080

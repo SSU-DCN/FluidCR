@@ -1,130 +1,145 @@
-"""HTTP surface.
+"""HTTP surface: one call, one answer.
 
-Two things happen here and nothing else: a request is turned into a job, and a
-job is read back. The flows themselves live in checkpoint.py and restore.py,
-and the cluster is only ever touched through kube.py.
-
-    POST /api/v1/checkpoint      202 -> job_id
-    POST /api/v1/restore         202 -> job_id
-    GET  /api/v1/jobs            recent jobs, newest first
-    GET  /api/v1/jobs/{id}       one job, with every step it has run
-    GET  /api/v1/jobs/{id}/manifest   the YAML a restore applied
+    POST /api/v1/vscode/checkpoint/{namespace}/{pod}/{container}
     GET  /healthz
+
+The checkpoint blocks for as long as the round takes -- a minute to a quarter of
+an hour -- and then answers five fields:
+
+    {
+      "status": "succeeded",
+      "message": "checkpoint written on node gpu-1",
+      "node": "gpu-1",
+      "checkpoint_path": "/var/lib/kubelet/checkpoints/checkpoint-....tar",
+      "resume_after_checkpoint": "false"
+    }
+
+Every value is a string. A field with nothing to say is an empty string rather
+than a null, and the flag is `"true"`/`"false"` rather than a boolean, so that
+the answer reads the same in every language that parses it.
+
+Every step the round ran -- the commands, their exit codes, what they printed --
+goes to this process's stdout instead, one line per step, prefixed with the
+container it belongs to:
+
+    kubectl logs deploy/fluidcr-api -n anhvt-cr
 """
 
-import asyncio
-from typing import Any, Callable, Dict, List, Set
+import sys
+import threading
+from typing import Annotated, Any, Dict, Set
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import PlainTextResponse
+from fastapi import FastAPI, HTTPException, Path, Query
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 
-from . import checkpoint as checkpoint_flow
 from . import kube
-from . import restore as restore_flow
-from .jobs import STORE, Job, JobBusy, JobFailure
-from .models import CheckpointRequest, JobCreated, JobView, RestoreRequest
+from .checkpoint import run_checkpoint
 
 app = FastAPI(
-    title="FluidCR vscode-server checkpoint/restore API",
+    title="FluidCR vscode-server checkpoint API",
     description=__doc__,
-    version="0.1.0",
+    version="0.3.0",
 )
 
-# asyncio holds only a weak reference to a task, so a running flow would be
-# free to be collected mid-job without this.
-_TASKS: Set[asyncio.Task] = set()
+# One round at a time per container: a second dump of a container already being
+# dumped is refused by the kubelet anyway, after having disturbed a job that is
+# already paused.
+_LOCK = threading.Lock()
+_RUNNING: Set[str] = set()
 
 
-def _target(namespace: str, pod: str, container: str) -> str:
-    return f"{namespace}/{pod}/{container}"
+class CheckpointResult(BaseModel):
+    """What a finished round says. Five strings, always all five."""
+
+    status: str = Field(description="`succeeded` or `failed`.")
+    message: str = Field(description="One line: what was written, or why it stopped.")
+    node: str = Field(
+        description="The node the archive was written on; empty if the round never got that far."
+    )
+    checkpoint_path: str = Field(
+        description="The archive on that node; empty unless the round succeeded."
+    )
+    resume_after_checkpoint: str = Field(
+        description="`true` or `false`: the flag this round was asked for."
+    )
 
 
-def _run(job: Job, runner: Callable[[Job, Any], Dict[str, Any]]) -> None:
-    """Run a flow to its end in a worker thread, and close the job.
+@app.post(
+    "/api/v1/vscode/checkpoint/{namespace}/{pod}/{container}",
+    response_model=CheckpointResult,
+    responses={500: {"model": CheckpointResult, "description": "The round failed."}},
+)
+def checkpoint_container(
+    namespace: Annotated[str, Path(min_length=1)],
+    pod: Annotated[str, Path(min_length=1)],
+    container: Annotated[str, Path(min_length=1)],
+    resume_after_checkpoint: Annotated[
+        bool,
+        Query(description="Run `fluidcr-ctrl resume --all` afterwards, dump or no dump."),
+    ] = False,
+    pause_timeout: Annotated[
+        int,
+        Query(ge=1, le=3600, description="Seconds to wait for the workers to release the GPU."),
+    ] = 330,
+    checkpoint_timeout: Annotated[
+        int,
+        Query(ge=1, le=3600, description="Seconds handed to the kubelet for the dump itself."),
+    ] = 600,
+) -> JSONResponse:
+    target = f"{namespace}/{pod}/{container}"
+    if not _claim(target):
+        raise HTTPException(status_code=409, detail=f"a checkpoint of {target} is already running")
 
-    Every exception ends up as a failed job with a message, because there is no
-    caller left to raise at: the HTTP request returned when the job was created.
-    """
-    job.start()
     try:
-        job.complete("succeeded", result=runner(job, job.request))
-    except JobFailure as err:
-        job.complete("failed", error=str(err))
-    except kube.CommandError as err:
-        job.complete("failed", error=str(err))
-    except Exception as err:  # noqa: BLE001 - nothing above us can report this
-        job.complete("failed", error=f"unexpected error: {err!r}")
-    finally:
-        STORE.release(job)
-
-
-def _start(kind: str, request: Any, runner: Callable[[Job, Any], Dict[str, Any]]) -> JobCreated:
-    try:
-        job = STORE.create(
-            kind,
-            _target(request.namespace, request.pod, request.container),
-            request,
+        result = run_checkpoint(
+            namespace,
+            pod,
+            container,
+            resume_after_checkpoint=resume_after_checkpoint,
+            pause_timeout=pause_timeout,
+            checkpoint_timeout=checkpoint_timeout,
+            log=_logger(target),
         )
-    except JobBusy as busy:
-        # One round at a time per container. A second dump while the first is
-        # still running is refused by the kubelet anyway, having first disturbed
-        # a job that is already paused.
-        raise HTTPException(status_code=409, detail=str(busy)) from busy
+    finally:
+        _release(target)
 
-    task = asyncio.get_running_loop().create_task(asyncio.to_thread(_run, job, runner))
-    _TASKS.add(task)
-    task.add_done_callback(_TASKS.discard)
-
-    return JobCreated(job_id=job.id, kind=job.kind, phase=job.phase, href=f"/api/v1/jobs/{job.id}")
-
-
-@app.post("/api/v1/checkpoint", response_model=JobCreated, status_code=202)
-async def create_checkpoint(request: CheckpointRequest) -> JobCreated:
-    """Pause the ranks, dump the container, and report where the archive landed."""
-    return _start("checkpoint", request, checkpoint_flow.run_checkpoint)
-
-
-@app.post("/api/v1/restore", response_model=JobCreated, status_code=202)
-async def create_restore(request: RestoreRequest) -> JobCreated:
-    """Apply a pod built from the restore template and the caller's archive."""
-    return _start("restore", request, restore_flow.run_restore)
-
-
-@app.get("/api/v1/jobs", response_model=List[JobView])
-async def list_jobs() -> List[JobView]:
-    return [JobView(**job.snapshot()) for job in STORE.list()]
-
-
-@app.get("/api/v1/jobs/{job_id}", response_model=JobView)
-async def read_job(job_id: str) -> JobView:
-    job = STORE.get(job_id)
-    if job is None:
-        raise HTTPException(status_code=404, detail=f"no job {job_id}")
-    return JobView(**job.snapshot())
-
-
-@app.get("/api/v1/jobs/{job_id}/manifest", response_class=PlainTextResponse)
-async def read_manifest(job_id: str) -> str:
-    """The exact YAML a restore applied, as it was written to disk."""
-    job = STORE.get(job_id)
-    if job is None:
-        raise HTTPException(status_code=404, detail=f"no job {job_id}")
-    if not job.manifest_path:
-        raise HTTPException(status_code=404, detail=f"job {job_id} rendered no manifest")
-    try:
-        with open(job.manifest_path, "r", encoding="utf-8") as handle:
-            return handle.read()
-    except OSError as err:
-        raise HTTPException(status_code=410, detail=f"{job.manifest_path}: {err}") from err
+    # A failed round is a 500 with the same five fields, so `curl -f` and a
+    # `jq .message` read the same answer.
+    payload = CheckpointResult(**result)
+    return JSONResponse(
+        status_code=200 if payload.status == "succeeded" else 500,
+        content=payload.model_dump(),
+    )
 
 
 @app.get("/healthz")
-async def healthz() -> Dict[str, Any]:
-    """Liveness, plus the two settings most likely to be wrong in a new deploy."""
+def healthz() -> Dict[str, Any]:
     return {
         "status": "ok",
         "kubectl": kube.KUBECTL,
         "kubelet_port": kube.KUBELET_PORT,
-        "template": str(restore_flow.TEMPLATE_PATH),
-        "template_present": restore_flow.TEMPLATE_PATH.exists(),
+        "running": sorted(_RUNNING),
     }
+
+
+def _logger(target: str):
+    """One line per step on stdout, tagged so parallel rounds stay readable."""
+
+    def log(line: str) -> None:
+        print(f"[{target}] {line}", file=sys.stdout, flush=True)
+
+    return log
+
+
+def _claim(target: str) -> bool:
+    with _LOCK:
+        if target in _RUNNING:
+            return False
+        _RUNNING.add(target)
+        return True
+
+
+def _release(target: str) -> None:
+    with _LOCK:
+        _RUNNING.discard(target)

@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 # Overridable so the API can also be run outside the cluster, where the
 # projected token is not mounted and one has to be minted by hand:
-#   kubectl create token fluidcr-api -n anhvt --duration=1h > /tmp/token
+#   kubectl create token fluidcr-api -n anhvt-cr --duration=1h > /tmp/token
 TOKEN_FILE = os.environ.get(
     "FLUIDCR_API_TOKEN_FILE", "/var/run/secrets/kubernetes.io/serviceaccount/token"
 )
@@ -129,13 +129,6 @@ def get_pod(namespace: str, pod: str) -> Dict[str, Any]:
         raise CommandError(result, f"cannot parse `{result.command}`: {err}") from err
 
 
-def container_ready(pod_object: Dict[str, Any], container: str) -> bool:
-    for status in (pod_object.get("status") or {}).get("containerStatuses") or []:
-        if status.get("name") == container:
-            return bool(status.get("ready"))
-    return False
-
-
 def service_account_token() -> str:
     """The pod's own token.
 
@@ -199,7 +192,3 @@ def checkpoint_archives(body: str) -> List[str]:
         return []
     items = payload.get("items")
     return [str(item) for item in items] if isinstance(items, list) else []
-
-
-def apply_manifest(path: str) -> CommandResult:
-    return kubectl(["apply", "-f", path])

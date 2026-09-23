@@ -1,24 +1,22 @@
-"""The HTTP surface: a job is started, then polled."""
-
-import threading
-import time
+"""The HTTP surface: one POST, one answer."""
 
 import pytest
-import yaml
-from conftest import ARCHIVE, result
+from conftest import ARCHIVE
 from fastapi.testclient import TestClient
 
-from app import checkpoint as checkpoint_flow
+from app import main
 from app.main import app
 
-CHECKPOINT_BODY = {"namespace": "anhvt", "pod": "vscode-split", "container": "trainer"}
-RESTORE_BODY = {
-    "namespace": "anhvt",
-    "pod": "vscode-split-restored",
-    "container": "trainer",
-    "checkpoint_path": ARCHIVE,
-    "node": "gpu-1",
-}
+TARGET = "anhvt-cr/vscode-split/trainer"
+URL = f"/api/v1/vscode/checkpoint/{TARGET}"
+
+
+@pytest.fixture(autouse=True)
+def no_round_left_behind():
+    """The set of busy containers outlives a test; a leak would fail the next one."""
+    main._RUNNING.clear()
+    yield
+    main._RUNNING.clear()
 
 
 @pytest.fixture
@@ -27,132 +25,104 @@ def client() -> TestClient:
         yield test_client
 
 
-def wait_for(client: TestClient, job_id: str, seconds: float = 10.0) -> dict:
-    """Poll a job until it is done, the way a caller of this API would."""
-    deadline = time.monotonic() + seconds
-    while True:
-        body = client.get(f"/api/v1/jobs/{job_id}").json()
-        if body["phase"] in ("succeeded", "failed"):
-            return body
-        if time.monotonic() >= deadline:
-            raise AssertionError(f"job {job_id} still {body['phase']} after {seconds}s")
-        time.sleep(0.02)
+def test_a_finished_round_is_answered_as_json(client, cluster):
+    response = client.post(URL)
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "succeeded",
+        "message": "checkpoint written on node gpu-1",
+        "node": "gpu-1",
+        "checkpoint_path": ARCHIVE,
+        "resume_after_checkpoint": "false",
+    }
 
 
-def test_checkpoint_answers_202_and_finishes_in_the_background(client, cluster):
-    response = client.post("/api/v1/checkpoint", json=CHECKPOINT_BODY)
-
-    assert response.status_code == 202
-    created = response.json()
-    assert created["phase"] in ("pending", "running")
-    assert created["href"] == f"/api/v1/jobs/{created['job_id']}"
-
-    job = wait_for(client, created["job_id"])
-    assert job["phase"] == "succeeded", job["error"]
-    assert job["result"]["checkpoint_path"] == ARCHIVE
-    assert job["target"] == "anhvt/vscode-split/trainer"
-
-
-def test_a_failed_job_carries_its_error_and_its_steps(client, cluster):
+def test_a_failed_round_is_a_500_with_the_same_five_fields(client, cluster):
     cluster.post_response = (500, "checkpointing of trainer failed")
 
-    created = client.post("/api/v1/checkpoint", json=CHECKPOINT_BODY).json()
-    job = wait_for(client, created["job_id"])
+    response = client.post(URL)
 
-    assert job["phase"] == "failed"
-    assert "kubelet answered 500" in job["error"]
-    assert [step["name"] for step in job["steps"]] == ["pause", "wait-for-park", "locate-kubelet", "dump"]
-    assert job["steps"][0]["stdout"] == "PID 123: checkpoint-signalled"
-
-
-def test_restore_serves_the_manifest_it_applied(client, cluster):
-    created = client.post("/api/v1/restore", json=RESTORE_BODY).json()
-    job = wait_for(client, created["job_id"])
-    assert job["phase"] == "succeeded", job["error"]
-
-    manifest = client.get(f"/api/v1/jobs/{created['job_id']}/manifest")
-    assert manifest.status_code == 200
-    applied = yaml.safe_load(manifest.text)
-    assert applied["metadata"]["name"] == "vscode-split-restored"
+    assert response.status_code == 500
+    assert response.json() == {
+        "status": "failed",
+        "message": "kubelet answered 500: checkpointing of trainer failed -- the job is still paused",
+        "node": "gpu-1",
+        "checkpoint_path": "",
+        "resume_after_checkpoint": "false",
+    }
 
 
-def test_a_checkpoint_job_has_no_manifest(client, cluster):
-    created = client.post("/api/v1/checkpoint", json=CHECKPOINT_BODY).json()
-    wait_for(client, created["job_id"])
+def test_the_steps_are_logged_rather_than_answered(client, cluster, capfd):
+    """The answer has five fields; the round itself is read in the pod log."""
+    client.post(URL)
 
-    response = client.get(f"/api/v1/jobs/{created['job_id']}/manifest")
-
-    assert response.status_code == 404
-    assert "rendered no manifest" in response.json()["detail"]
-
-
-def test_one_round_at_a_time_per_container(client, cluster, monkeypatch):
-    """A second dump of a container already being dumped is refused."""
-    release = threading.Event()
-
-    def blocking(job, request):
-        assert release.wait(timeout=10), "the first job was never released"
-        return {"checkpoint_path": ARCHIVE}
-
-    monkeypatch.setattr(checkpoint_flow, "run_checkpoint", blocking)
-
-    first = client.post("/api/v1/checkpoint", json=CHECKPOINT_BODY)
-    assert first.status_code == 202
-
-    try:
-        second = client.post("/api/v1/checkpoint", json=CHECKPOINT_BODY)
-        assert second.status_code == 409
-        assert first.json()["job_id"] in second.json()["detail"]
-
-        # A different container is not blocked by it.
-        other = client.post("/api/v1/checkpoint", json={**CHECKPOINT_BODY, "container": "vscode"})
-        assert other.status_code == 202
-    finally:
-        release.set()
-
-    wait_for(client, first.json()["job_id"])
-    # And once it is done, the container is free again.
-    assert client.post("/api/v1/checkpoint", json=CHECKPOINT_BODY).status_code == 202
+    logged = capfd.readouterr().out.splitlines()
+    assert f"[{TARGET}] waiting for the workers to release the GPU" in logged
+    assert f"[{TARGET}] succeeded: checkpoint written on node gpu-1" in logged
 
 
-def test_jobs_are_listed_newest_first(client, cluster):
-    first = client.post("/api/v1/checkpoint", json=CHECKPOINT_BODY).json()
-    wait_for(client, first["job_id"])
-    second = client.post("/api/v1/restore", json=RESTORE_BODY).json()
-    wait_for(client, second["job_id"])
+def test_the_queries_reach_the_flow(client, cluster):
+    body = client.post(URL, params={"resume_after_checkpoint": "true", "checkpoint_timeout": 42}).json()
 
-    listed = client.get("/api/v1/jobs").json()
-
-    assert [job["job_id"] for job in listed] == [second["job_id"], first["job_id"]]
+    assert cluster.execs[-1] == ("fluidcr-ctrl", "resume", "--all")
+    assert body["resume_after_checkpoint"] == "true"
+    assert "?timeout=42" in [command for command in cluster.commands if command.startswith("POST")][0]
 
 
-def test_an_unknown_job_is_404(client):
-    assert client.get("/api/v1/jobs/checkpoint-9999").status_code == 404
-
-
-@pytest.mark.parametrize(
-    "field, value",
-    [
-        ("checkpoint_path", "checkpoint-vscode-split.tar"),
-        ("checkpoint_path", "/var/lib/kubelet/checkpoints/archive.tar.gz"),
-        ("node", ""),
-        ("namespace", ""),
-    ],
-)
-def test_a_restore_that_cannot_work_is_refused_before_any_job(client, field, value):
-    """Caught here rather than by CRI-O minutes later, on a pod that is already up."""
-    response = client.post("/api/v1/restore", json={**RESTORE_BODY, field: value})
+@pytest.mark.parametrize("params", [{"pause_timeout": 0}, {"checkpoint_timeout": 4000}, {"pause_timeout": "soon"}])
+def test_a_timeout_out_of_range_is_refused_before_anything_runs(client, cluster, params):
+    response = client.post(URL, params=params)
 
     assert response.status_code == 422
-    assert client.get("/api/v1/jobs").json() == []
+    assert cluster.execs == []
+
+
+def test_one_round_at_a_time_per_container(client, cluster):
+    """A second dump of a container already being dumped is refused."""
+    assert main._claim(TARGET)
+    try:
+        second = client.post(URL)
+        assert second.status_code == 409
+        assert second.json()["detail"] == f"a checkpoint of {TARGET} is already running"
+
+        # A different container is not blocked by it.
+        other = client.post("/api/v1/vscode/checkpoint/anhvt-cr/vscode-split/vscode")
+        assert other.status_code == 200
+    finally:
+        main._release(TARGET)
+
+    # And once it is done, the container is free again.
+    assert client.post(URL).status_code == 200
+
+
+def test_the_container_is_held_for_the_round_and_freed_after(client, cluster, monkeypatch):
+    held = []
+
+    def watching(namespace, pod, container, **options):
+        held.append(sorted(main._RUNNING))
+        return {
+            "status": "succeeded",
+            "message": "checkpoint written on node gpu-1",
+            "node": "gpu-1",
+            "checkpoint_path": "/var/lib/kubelet/checkpoints/x.tar",
+            "resume_after_checkpoint": "false",
+        }
+
+    monkeypatch.setattr(main, "run_checkpoint", watching)
+
+    client.post(URL)
+
+    assert held == [[TARGET]]
+    assert main._RUNNING == set()
 
 
 def test_healthz_reports_what_a_deploy_gets_wrong(client):
     body = client.get("/healthz").json()
 
     assert body["status"] == "ok"
-    assert body["template_present"] is True
     assert body["kubelet_port"] == 10250
+    assert body["running"] == []
 
 
 def test_the_token_file_can_be_moved(monkeypatch, tmp_path):

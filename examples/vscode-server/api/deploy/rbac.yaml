@@ -1,42 +1,39 @@
 # What the API needs, and nothing more.
 #
-# A separate account from `vscode-exec`: that one belongs to the pod being
-# checkpointed and deliberately cannot create pods, which a restore has to do.
-# Keeping them apart means granting `pods: create` here does not also hand it to
-# every editor session.
+# A separate account from `vscode-exec`, which belongs to the pod being
+# checkpointed: an account that can dump a container should not be the one
+# handed to every editor session.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: fluidcr-api
-  namespace: anhvt
+  namespace: anhvt-cr
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: fluidcr-api
-  namespace: anhvt
+  namespace: anhvt-cr
 rules:
 # `get` for the pod's status.hostIP, which is how the API finds the kubelet to
-# post the dump to, and for the readiness poll a resume-after-restore does.
-# `list` is not used by the API itself; it is what makes `kubectl get pods` work
-# when debugging from inside the container.
+# post the dump to. `list` is not used by the API itself; it is what makes
+# `kubectl get pods` work when debugging from inside the container.
 - apiGroups: [""]
   resources: ["pods"]
-  verbs: ["get", "list", "create"]
+  verbs: ["get", "list"]
 # kubectl exec resolves the pod before opening the stream, so plain `get` on
 # pods above is required alongside this subresource.
 - apiGroups: [""]
   resources: ["pods/exec"]
   verbs: ["create"]
-# No `delete`: a restore onto a name that is taken is reported to the caller as
-# kubectl put it. Removing the pod that holds the name is their decision, not
-# this API's.
+# No `create` on pods: this API only checkpoints. Restore will need it, and is
+# a good moment to ask again whether it belongs to this account.
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: fluidcr-api
-  namespace: anhvt
+  namespace: anhvt-cr
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
@@ -44,7 +41,7 @@ roleRef:
 subjects:
 - kind: ServiceAccount
   name: fluidcr-api
-  namespace: anhvt
+  namespace: anhvt-cr
 ---
 # The checkpoint endpoint belongs to the kubelet, not to the API server, but the
 # kubelet authorises a request by asking the API server a SubjectAccessReview,
@@ -69,4 +66,4 @@ roleRef:
 subjects:
 - kind: ServiceAccount
   name: fluidcr-api
-  namespace: anhvt
+  namespace: anhvt-cr

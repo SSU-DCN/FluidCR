@@ -57,7 +57,7 @@
         "fluidcr.pod": {
           "type": "string",
           "default": "",
-          "description": "Pod name. Empty means use this container's hostname, which is the pod name."
+          "description": "Pod name. Empty means read it from /etc/hostname, which the kubelet writes with the name of the pod this container is in."
         },
         "fluidcr.kubectl": {
           "type": "string",

@@ -15,19 +15,25 @@ metadata:
   name: fluidcr-api
   namespace: anhvt-cr
 rules:
-# `get` for the pod's status.hostIP, which is how the API finds the kubelet to
-# post the dump to. `list` is not used by the API itself; it is what makes
-# `kubectl get pods` work when debugging from inside the container.
+# `get` reads the pod three times over: status.hostIP to find the kubelet to
+# post a dump to, the last-applied annotation a restore is rebuilt from, and
+# the container status a restore waits on. `create` is the restore itself.
+# `list` is not used by the API; it is what makes `kubectl get pods` work when
+# debugging from inside the container.
 - apiGroups: [""]
   resources: ["pods"]
-  verbs: ["get", "list"]
+  verbs: ["get", "list", "create"]
 # kubectl exec resolves the pod before opening the stream, so plain `get` on
 # pods above is required alongside this subresource.
 - apiGroups: [""]
   resources: ["pods/exec"]
   verbs: ["create"]
-# No `create` on pods: this API only checkpoints. Restore will need it, and is
-# a good moment to ask again whether it belongs to this account.
+# No `delete` here, deliberately: a restore refuses to run until the name it
+# needs is free, and the caller is the one who runs the delete. Note that this
+# withholds nothing today -- the enterprise-gateway chart binds ClusterRole
+# `kernel-controller` to the group `system:serviceaccounts`, so every account in
+# the cluster already has create and delete on pods. What keeps this API from
+# removing a pod is that it has no code that does, not this rule.
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

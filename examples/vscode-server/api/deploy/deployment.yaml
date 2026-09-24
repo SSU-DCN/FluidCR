@@ -37,8 +37,8 @@ spec:
         runAsNonRoot: true
       containers:
       - name: api
-        image: 192.168.40.246:30080/anhvt/fluidcr-api:0.3.0
-        imagePullPolicy: IfNotPresent
+        image: 192.168.40.246:30080/anhvt/fluidcr-api:0.1.0
+        imagePullPolicy: Always
         ports:
         - containerPort: 8080
           name: http

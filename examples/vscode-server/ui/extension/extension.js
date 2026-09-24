@@ -33,6 +33,7 @@ const fs = require('fs');
 const { execFile, spawn } = require('child_process');
 
 const NAMESPACE_FILE = '/var/run/secrets/kubernetes.io/serviceaccount/namespace';
+const HOSTNAME_FILE = '/etc/hostname';
 const TOKEN_FILE = '/var/run/secrets/kubernetes.io/serviceaccount/token';
 const BUNDLED_KUBECTL = '/opt/remote-dev/bin/kubectl';
 
@@ -98,9 +99,34 @@ function kubectl() {
 }
 
 function podName() {
-	// The container's hostname is the pod name, which keeps this working after a
-	// restore into a differently named pod.
-	return config().get('pod') || os.hostname();
+	// The pod name, read from /etc/hostname rather than with os.hostname().
+	//
+	// os.hostname() is gethostname(2), which reads the nodename of the UTS
+	// namespace -- and that namespace belongs to the pod, not to a container.
+	// Restoring the trainer sets it back to whatever it was when the checkpoint
+	// was taken, so a restore into a differently named pod leaves every container
+	// in the pod reporting the old name, this one included even though it is
+	// never checkpointed. Every kubectl exec below would then go to a pod that no
+	// longer exists.
+	//
+	// /etc/hostname is an ordinary file the kubelet writes per container and
+	// bind-mounts in. It is outside the image, so the restore does not carry an
+	// old copy over, and it still names the pod we are actually in. The kubelet
+	// truncates it to 63 characters, exactly as it does the nodename, so nothing
+	// is lost relative to os.hostname() -- which stays as the last resort.
+	const configured = config().get('pod');
+	if (configured) {
+		return configured;
+	}
+	try {
+		const named = fs.readFileSync(HOSTNAME_FILE, 'utf8').trim();
+		if (named) {
+			return named;
+		}
+	} catch (err) {
+		OUTPUT.appendLine(`cannot read ${HOSTNAME_FILE}: ${err.message}`);
+	}
+	return os.hostname();
 }
 
 function execArgs(rest) {

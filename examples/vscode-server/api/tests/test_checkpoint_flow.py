@@ -1,8 +1,8 @@
-"""The checkpoint flow: the five fields it answers, and the log it leaves."""
+"""The checkpoint flow: the six fields it answers, and the log it leaves."""
 
 import json
 
-from conftest import ARCHIVE, BUSY_STATUS, PARKED_STATUS, result
+from conftest import ARCHIVE, BUSY_STATUS, PARKED_STATUS, POD_YAML, result, running_pod
 
 
 def test_dumps_after_the_workers_have_released_the_gpu(cluster, run_round):
@@ -14,13 +14,16 @@ def test_dumps_after_the_workers_have_released_the_gpu(cluster, run_round):
         "node": "gpu-1",
         "checkpoint_path": ARCHIVE,
         "resume_after_checkpoint": "false",
+        "pod_yaml": POD_YAML,
     }
-    # The order is the point: signal, then wait for the GPU, then dump.
-    assert round_.lines[:4] == [
+    # The order is the point: read the pod, then signal, then wait for the GPU,
+    # then dump. Nothing is disturbed before the pod has been read.
+    assert round_.lines[:5] == [
+        "kubelet at 10.0.0.1:10250, node gpu-1",
+        f"manifest captured ({len(POD_YAML.splitlines())} lines)",
         "$ kubectl exec -n anhvt-cr vscode-split -c trainer -- fluidcr-ctrl checkpoint --rank all",
         "PID 123: checkpoint-signalled",
         "waiting for the workers to release the GPU",
-        "job paused, GPU released (1 lock(s) on disk)",
     ]
     assert ("fluidcr-ctrl", "checkpoint", "--rank", "all") in cluster.execs
 
@@ -92,11 +95,12 @@ def test_a_job_that_never_releases_the_gpu_is_a_failure(cluster, run_round):
     )
     # Nothing was dumped: a container still holding VRAM is not worth an archive.
     assert round_["checkpoint_path"] == ""
-    assert round_["node"] == ""
+    # The node was read before the pause, so a retry already knows where to look.
+    assert round_["node"] == "gpu-1"
 
 
 def test_the_wait_reports_while_it_waits(cluster, run_round, monkeypatch):
-    monkeypatch.setattr("app.checkpoint.WAIT_REPORT_INTERVAL", 0)
+    monkeypatch.setattr("app.workers.WAIT_REPORT_INTERVAL", 0)
     cluster.statuses = [result(0, BUSY_STATUS), result(0, PARKED_STATUS)]
 
     round_ = run_round()
@@ -172,23 +176,60 @@ def test_a_status_that_is_not_json_is_a_failure(cluster, run_round):
 
 def test_a_pod_without_a_host_ip_is_a_failure(cluster, run_round):
     """status.hostIP is how the kubelet to post to is found."""
-    from conftest import running_pod
-
     unscheduled = running_pod()
     del unscheduled["status"]["hostIP"]
     cluster.pods = [unscheduled]
 
     round_ = run_round()
 
-    assert round_["message"].startswith("pod anhvt-cr/vscode-split has no status.hostIP yet")
+    assert round_["message"] == "pod anhvt-cr/vscode-split has no status.hostIP yet"
     assert round_["node"] == ""
+    # Read first, signal second: a job is not parked for a round that cannot dump.
+    assert cluster.execs == []
 
 
-def test_the_kubelet_is_located_with_a_single_read(cluster, run_round):
+def test_the_kubelet_and_the_manifest_come_from_a_single_read(cluster, run_round):
     """One `kubectl get pod`, not one per field it answers."""
-    run_round()
+    round_ = run_round()
 
     assert cluster.commands.count("get pod anhvt-cr/vscode-split") == 1
+    assert round_["node"] == "gpu-1"
+    assert round_["pod_yaml"] == POD_YAML
+
+
+def test_the_applied_manifest_is_carried_back_for_a_later_restore(cluster, run_round):
+    """Not the pod as the API server holds it: an admission webhook rewrote that."""
+    round_ = run_round()
+
+    assert "kind: Pod" in round_["pod_yaml"]
+    # The hami device-plugin keys the webhook replaces with a ResourceClaim.
+    assert "nvidia.com/gpumem" in round_["pod_yaml"]
+
+
+def test_a_pod_that_was_never_applied_still_gets_its_archive(cluster, run_round):
+    """`kubectl create` leaves no last-applied annotation to capture."""
+    cluster.pods = [running_pod(applied=None)]
+
+    round_ = run_round()
+
+    assert round_["status"] == "succeeded"
+    assert round_["checkpoint_path"] == ARCHIVE
+    assert round_["pod_yaml"] == ""
+    assert any(line.startswith("no manifest captured") for line in round_.lines)
+
+
+def test_an_unreadable_manifest_is_logged_and_not_fatal(cluster, run_round):
+    broken = running_pod()
+    broken["metadata"]["annotations"] = {
+        "kubectl.kubernetes.io/last-applied-configuration": "{not json"
+    }
+    cluster.pods = [broken]
+
+    round_ = run_round()
+
+    assert round_["status"] == "succeeded"
+    assert round_["pod_yaml"] == ""
+    assert any("not valid JSON" in line for line in round_.lines)
 
 
 def test_an_unexpected_error_is_still_an_answer(cluster, run_round):
@@ -198,9 +239,8 @@ def test_an_unexpected_error_is_still_an_answer(cluster, run_round):
     round_ = run_round()
 
     assert round_["status"] == "failed"
-    assert round_["message"] == (
-        "unexpected error: ValueError('kubectl went missing') -- the job is still paused"
-    )
+    # Nothing was paused, so nothing is left paused: the read comes first.
+    assert round_["message"] == "unexpected error: ValueError('kubectl went missing')"
 
 
 def test_the_timeout_reaches_the_kubelet(cluster, run_round):

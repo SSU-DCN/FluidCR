@@ -11,6 +11,7 @@ Two channels, for two different servers:
 
 import json
 import os
+import re
 import ssl
 import subprocess
 import urllib.error
@@ -33,6 +34,10 @@ KUBELET_PORT = int(os.environ.get("FLUIDCR_API_KUBELET_PORT", "10250"))
 # Reading a field out of the API server is a round trip, not a job: a minute is
 # already generous, and hanging longer than that hides a broken kubeconfig.
 QUERY_TIMEOUT = 60
+
+# `Error from server (NotFound): pods "vscode-split" not found`. Matched rather
+# than parsed: kubectl has no exit code for it.
+NOT_FOUND = re.compile(r"\(NotFound\)|not found", re.IGNORECASE)
 
 
 @dataclass
@@ -60,7 +65,7 @@ class CommandError(RuntimeError):
         self.result = result
 
 
-def run(argv: Sequence[str], timeout: int) -> CommandResult:
+def run(argv: Sequence[str], timeout: int, stdin: Optional[str] = None) -> CommandResult:
     """Run a command to completion.
 
     A timeout is reported as an ordinary failed result with exit code -1 rather
@@ -71,6 +76,7 @@ def run(argv: Sequence[str], timeout: int) -> CommandResult:
     try:
         completed = subprocess.run(
             list(argv),
+            input=stdin,
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -96,8 +102,10 @@ def _text(value: Any) -> str:
     return str(value)
 
 
-def kubectl(args: Sequence[str], timeout: int = QUERY_TIMEOUT) -> CommandResult:
-    return run([KUBECTL, *args], timeout=timeout)
+def kubectl(
+    args: Sequence[str], timeout: int = QUERY_TIMEOUT, stdin: Optional[str] = None
+) -> CommandResult:
+    return run([KUBECTL, *args], timeout=timeout, stdin=stdin)
 
 
 def exec_in_container(
@@ -123,6 +131,35 @@ def get_pod(namespace: str, pod: str) -> Dict[str, Any]:
     result = kubectl(["get", "pod", "-n", namespace, pod, "-o", "json"])
     if not result.ok:
         raise CommandError(result)
+    return _parse_pod(result)
+
+
+def find_pod(namespace: str, pod: str) -> Optional[Dict[str, Any]]:
+    """The pod object, or None if the API server says there is no such pod.
+
+    A restore has to tell "this name is free" from "the API server could not be
+    asked", and only the first is an answer. Anything else is still a
+    CommandError.
+    """
+    result = kubectl(["get", "pod", "-n", namespace, pod, "-o", "json"])
+    if result.ok:
+        return _parse_pod(result)
+    if NOT_FOUND.search(result.output):
+        return None
+    raise CommandError(result)
+
+
+def apply_manifest(manifest: str, timeout: int = QUERY_TIMEOUT) -> CommandResult:
+    """`kubectl apply -f -`, with the manifest on stdin.
+
+    No temporary file: the manifest this API applies is the one it just built
+    in memory, and a file would be a second copy to keep in step with it. What
+    was applied is in the log.
+    """
+    return kubectl(["apply", "-f", "-"], timeout=timeout, stdin=manifest)
+
+
+def _parse_pod(result: CommandResult) -> Dict[str, Any]:
     try:
         return json.loads(result.stdout)
     except json.JSONDecodeError as err:

@@ -195,8 +195,8 @@ spec:
       # process still holds the CUDA context sized against that slice.
       limits:
         nvidia.com/gpu: 1
-        nvidia.com/gpumem: 16384
-        nvidia.com/gpucores: 50
+        nvidia.com/gpumem: 8192
+        nvidia.com/gpucores: 30
         cpu: "4"
         memory: 16Gi
       requests:

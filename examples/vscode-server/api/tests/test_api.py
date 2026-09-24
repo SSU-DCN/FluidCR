@@ -1,7 +1,8 @@
-"""The HTTP surface: one POST, one answer."""
+"""The HTTP surface: one POST per flow, one answer each."""
 
 import pytest
-from conftest import ARCHIVE
+import yaml
+from conftest import ARCHIVE, POD_YAML, running_pod, waiting_pod
 from fastapi.testclient import TestClient
 
 from app import main
@@ -9,6 +10,17 @@ from app.main import app
 
 TARGET = "anhvt-cr/vscode-split/trainer"
 URL = f"/api/v1/vscode/checkpoint/{TARGET}"
+RESTORE_URL = f"/api/v1/vscode/restore/{TARGET}"
+
+# What a caller hands back: the answer /checkpoint gave, unpicked.
+CHECKPOINT_ANSWER = {
+    "status": "succeeded",
+    "message": "checkpoint written on node gpu-1",
+    "node": "gpu-1",
+    "checkpoint_path": ARCHIVE,
+    "resume_after_checkpoint": "false",
+    "pod_yaml": POD_YAML,
+}
 
 
 @pytest.fixture(autouse=True)
@@ -29,16 +41,10 @@ def test_a_finished_round_is_answered_as_json(client, cluster):
     response = client.post(URL)
 
     assert response.status_code == 200
-    assert response.json() == {
-        "status": "succeeded",
-        "message": "checkpoint written on node gpu-1",
-        "node": "gpu-1",
-        "checkpoint_path": ARCHIVE,
-        "resume_after_checkpoint": "false",
-    }
+    assert response.json() == CHECKPOINT_ANSWER
 
 
-def test_a_failed_round_is_a_500_with_the_same_five_fields(client, cluster):
+def test_a_failed_round_is_a_500_with_the_same_six_fields(client, cluster):
     cluster.post_response = (500, "checkpointing of trainer failed")
 
     response = client.post(URL)
@@ -50,11 +56,12 @@ def test_a_failed_round_is_a_500_with_the_same_five_fields(client, cluster):
         "node": "gpu-1",
         "checkpoint_path": "",
         "resume_after_checkpoint": "false",
+        "pod_yaml": POD_YAML,
     }
 
 
 def test_the_steps_are_logged_rather_than_answered(client, cluster, capfd):
-    """The answer has five fields; the round itself is read in the pod log."""
+    """The answer has six fields; the round itself is read in the pod log."""
     client.post(URL)
 
     logged = capfd.readouterr().out.splitlines()
@@ -76,6 +83,8 @@ def test_a_timeout_out_of_range_is_refused_before_anything_runs(client, cluster,
 
     assert response.status_code == 422
     assert cluster.execs == []
+    # /checkpoint keeps FastAPI's own answer: only /restore was given one shape.
+    assert isinstance(response.json()["detail"], list)
 
 
 def test_one_round_at_a_time_per_container(client, cluster):
@@ -107,6 +116,7 @@ def test_the_container_is_held_for_the_round_and_freed_after(client, cluster, mo
             "node": "gpu-1",
             "checkpoint_path": "/var/lib/kubelet/checkpoints/x.tar",
             "resume_after_checkpoint": "false",
+            "pod_yaml": POD_YAML,
         }
 
     monkeypatch.setattr(main, "run_checkpoint", watching)
@@ -115,6 +125,190 @@ def test_the_container_is_held_for_the_round_and_freed_after(client, cluster, mo
 
     assert held == [[TARGET]]
     assert main._RUNNING == set()
+
+
+def test_the_checkpoint_answer_is_the_restore_request(client, cluster):
+    """`curl ... > ck.json` then `curl --data-binary @ck.json`, nothing in between."""
+    answer = client.post(URL).json()
+    cluster.found = [None, running_pod()]
+
+    response = client.post(RESTORE_URL, json=answer)
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "succeeded",
+        "message": "trainer restored on node gpu-1",
+        "node": "gpu-1",
+        "pod": "vscode-split",
+        "container": "trainer",
+        "checkpoint_path": ARCHIVE,
+        "resume_after_restore": "false",
+    }
+    applied = yaml.safe_load(cluster.applied[0])
+    assert applied["metadata"]["annotations"]["checkpoint-restore.crio.io/trainer"] == ARCHIVE
+
+
+def test_a_failed_restore_is_a_500_with_the_same_seven_fields(client, cluster):
+    cluster.found = [None, waiting_pod("CreateContainerError", "name is reserved")]
+
+    response = client.post(RESTORE_URL, json=CHECKPOINT_ANSWER, params={"restore_timeout": 1})
+
+    assert response.status_code == 500
+    assert response.json()["status"] == "failed"
+    assert response.json()["checkpoint_path"] == ARCHIVE
+    assert "name is reserved" in response.json()["message"]
+
+
+def test_a_pod_of_that_name_still_there_is_a_409(client, cluster):
+    cluster.found = [running_pod()]
+
+    response = client.post(RESTORE_URL, json=CHECKPOINT_ANSWER)
+
+    assert response.status_code == 409
+    assert response.json() == {
+        "status": "failed",
+        "message": (
+            "pod anhvt-cr/vscode-split already exists (Running); "
+            "delete it first: kubectl delete pod vscode-split -n anhvt-cr"
+        ),
+        "node": "gpu-1",
+        "pod": "vscode-split",
+        "container": "trainer",
+        "checkpoint_path": ARCHIVE,
+        "resume_after_restore": "false",
+    }
+    assert cluster.applied == []
+
+
+def test_the_query_overrides_the_body(client, cluster):
+    """Restoring an older archive without editing the file it was saved to."""
+    older = "/var/lib/kubelet/checkpoints/checkpoint-older.tar"
+
+    body = client.post(
+        RESTORE_URL, json=CHECKPOINT_ANSWER, params={"node": "gpu-3", "checkpoint_path": older}
+    ).json()
+
+    assert body["node"] == "gpu-3"
+    assert body["checkpoint_path"] == older
+    applied = yaml.safe_load(cluster.applied[0])
+    assert applied["spec"]["nodeSelector"]["kubernetes.io/hostname"] == "gpu-3"
+    assert applied["metadata"]["annotations"]["checkpoint-restore.crio.io/trainer"] == older
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"node": "gpu-1", "checkpoint_path": ARCHIVE},
+        {"pod_yaml": "", "node": "gpu-1", "checkpoint_path": ARCHIVE},
+    ],
+)
+def test_a_body_without_a_manifest_is_refused(client, cluster, body):
+    """Refused by pydantic, before the route runs -- and still the seven fields."""
+    response = client.post(RESTORE_URL, json=body)
+
+    assert response.status_code == 422
+    assert response.json()["status"] == "failed"
+    assert response.json()["message"].startswith("pod_yaml: ")
+    # The path is parsed whatever the body says, so these two are never empty.
+    assert response.json()["pod"] == "vscode-split"
+    assert response.json()["container"] == "trainer"
+    assert cluster.applied == []
+
+
+def test_a_body_that_is_not_json_says_so_in_the_message(client, cluster):
+    """An unresolved `{{ck}}` in Postman: pydantic's list said nothing to read."""
+    response = client.post(
+        RESTORE_URL,
+        content="{{ck}}",
+        headers={"Content-Type": "application/json"},
+        params={"node": "gpu-3"},
+    )
+
+    assert response.status_code == 422
+    body = response.json()
+    assert body["status"] == "failed"
+    assert body["message"].startswith("JSON decode error: ")
+    assert "double quotes" in body["message"]
+    # The query was readable even though the body was not.
+    assert body["node"] == "gpu-3"
+    assert body["pod"] == "vscode-split"
+    assert body["checkpoint_path"] == ""
+    assert cluster.applied == []
+
+
+def test_every_answer_from_restore_has_the_same_seven_fields(client, cluster):
+    """One parser reads all of them: succeeded, failed, refused, unreadable."""
+    answers = []
+
+    answers.append(client.post(RESTORE_URL, json=CHECKPOINT_ANSWER))          # 200
+    cluster.found = [None, waiting_pod("CrashLoopBackOff")]
+    answers.append(client.post(RESTORE_URL, json=CHECKPOINT_ANSWER, params={"restore_timeout": 1}))
+    cluster.found = [running_pod()]
+    answers.append(client.post(RESTORE_URL, json=CHECKPOINT_ANSWER))          # 409
+    answers.append(client.post(RESTORE_URL, json={"pod_yaml": POD_YAML}))     # 422
+    answers.append(client.post(RESTORE_URL, content="nonsense"))              # 422
+
+    assert [answer.status_code for answer in answers] == [200, 500, 409, 422, 422]
+    for answer in answers:
+        fields = answer.json()
+        assert set(fields) == {
+            "status",
+            "message",
+            "node",
+            "pod",
+            "container",
+            "checkpoint_path",
+            "resume_after_restore",
+        }, fields
+        assert all(isinstance(value, str) for value in fields.values()), fields
+        assert fields["message"]
+
+
+@pytest.mark.parametrize(
+    "missing, node",
+    [("node", ""), ("checkpoint_path", "gpu-1")],
+)
+def test_a_request_that_names_neither_node_nor_archive_is_refused(client, cluster, missing, node):
+    """A checkpoint that failed answers an empty one of these; the query fills it in."""
+    body = dict(CHECKPOINT_ANSWER, **{missing: ""})
+
+    response = client.post(RESTORE_URL, json=body)
+
+    assert response.status_code == 422
+    assert response.json()["message"] == (
+        f"{missing} is required: give it in the body or as a query parameter"
+    )
+    # node is read first, so it is already known when checkpoint_path is missing.
+    assert response.json()["node"] == node
+    assert response.json()["checkpoint_path"] == ""
+    assert cluster.applied == []
+
+
+def test_a_restore_is_refused_while_the_container_is_being_checkpointed(client, cluster):
+    """Both flows drive the same pod, so they share one claim."""
+    assert main._claim(TARGET)
+    try:
+        response = client.post(RESTORE_URL, json=CHECKPOINT_ANSWER)
+        assert response.status_code == 409
+        assert response.json() == {
+            "status": "failed",
+            "message": f"a round of {TARGET} is already running",
+            "node": "gpu-1",
+            "pod": "vscode-split",
+            "container": "trainer",
+            "checkpoint_path": ARCHIVE,
+            "resume_after_restore": "false",
+        }
+    finally:
+        main._release(TARGET)
+
+
+def test_the_restore_steps_are_logged(client, cluster, capfd):
+    client.post(RESTORE_URL, json=CHECKPOINT_ANSWER)
+
+    logged = capfd.readouterr().out.splitlines()
+    assert f"[{TARGET}] the name anhvt-cr/vscode-split is free" in logged
+    assert f"[{TARGET}] succeeded: trainer restored on node gpu-1" in logged
 
 
 def test_healthz_reports_what_a_deploy_gets_wrong(client):

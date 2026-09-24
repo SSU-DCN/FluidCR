@@ -4,7 +4,7 @@ metadata:
   name: vscode-split
   namespace: anhvt-cr
   annotations:
-    checkpoint-restore.crio.io/trainer: /var/lib/kubelet/checkpoints/checkpoint-vscode-split_anhvt-cr-trainer-2026-09-23T10:04:14+09:00.tar
+    checkpoint-restore.crio.io/trainer: /var/lib/kubelet/checkpoints/checkpoint-vscode-split_anhvt-cr-trainer-2026-09-25T00:10:09+09:00.tar
     cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
   labels:
     app: vscode-split

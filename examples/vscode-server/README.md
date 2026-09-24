@@ -497,7 +497,7 @@ Một lựa chọn khác, không cần RBAC: cho PID 1 của `trainer` chạy m�
 
 | Nút | Làm gì | Đường đi |
 | --- | --- | --- |
-| Start training | Mở prompt trong terminal `FluidCR`. `python <file>.py` chạy detached qua launcher; lệnh khác chạy như shell thường trong `trainer` | phiên shell |
+| CNLab bash | Đưa terminal `CNLab bash` ra trước và focus vào prompt. `python <file>.py` gõ ở đây chạy detached qua launcher; lệnh khác chạy như shell thường trong `trainer` | phiên shell |
 | View logs | Stream `tail -n 200 -F /home/jovyan/logs/train.log` từ `trainer` | `kubectl exec` riêng |
 | Checkpoint training | Hỏi xác nhận, pause job, đợi job dừng hẳn, rồi gọi kubelet dump container `trainer` | `kubectl exec` + POST kubelet |
 | Resume training | Gỡ lock để job chạy tiếp | phiên shell |
@@ -514,10 +514,10 @@ riêng cho từng lệnh, thứ phiên shell không có. View logs thì không c
 `tail -F` không bao giờ kết thúc nên sẽ chiếm phiên vĩnh viễn, và nó ghi ra một
 terminal khác.
 
-Lệnh được gõ tại prompt trong terminal `FluidCR`, không phải trong hộp nhập:
+Lệnh được gõ tại prompt trong terminal `CNLab bash`, không phải trong hộp nhập:
 
 ```
-fluidcr> python train.py
+jovyan@vscode-split:~/work$ python train.py
 ```
 
 Hai cách còn lại đều tệ hơn. `showInputBox` của VS Code luôn mở giữa trên cùng
@@ -527,9 +527,46 @@ Một ô `<input>` tự dựng trong thanh title panel thì đặt được đú
 bằng cả panel và đúng cỡ chữ terminal.
 
 Giá phải trả là một line editor nhỏ trong `Pseudoterminal`: `handleInput` nhận
-ký tự thô nên phải tự xử lý echo, Backspace (`\b \b`), Ctrl+C và mũi tên lên
-để gọi lại lệnh trước. Lệnh trước lưu trong `globalState` của extension nên sống
-qua mỗi lần reload cửa sổ.
+ký tự thô nên phải tự xử lý echo, Backspace (`\b \b`), Ctrl+C, con trỏ chạy
+trong dòng, Home/End/Delete, nhảy theo từ, và lịch sử lệnh. Lịch sử là danh sách dòng đã gõ ở prompt, lưu
+trong `globalState` của extension nên sống qua mỗi lần reload cửa sổ, giới hạn
+200 dòng vì đây là store đọc/ghi nguyên khối chứ không phải file. Lặp lại đúng
+dòng vừa gõ thì không ghi thêm, như `ignoredups` của bash.
+
+Đi trong lịch sử giữ lại dòng đang gõ dở: mũi tên lên cất nó sang một bên, mũi
+tên xuống quá mục mới nhất trả lại đúng dòng đó, giống readline. Prompt không
+điền sẵn lệnh cũ — mở ra là dòng trắng, và lệnh cũ nằm ở mũi tên lên.
+
+Phím nào làm gì thì tra bảng `bind -p` của readline: một prompt nhận là hành
+xử như shell thì đo bằng đúng bảng đó, và lấy luôn chuỗi escape từ đó là cách
+để Home vẫn là Home trên terminal gửi `\e[1~`. Bảng `KEYS` trong extension là
+tập con của nó — trái/phải, lên/xuống, Home, End, Delete, Ctrl+←/→ — mỗi phím
+kèm mọi dạng terminal có thể gửi: CSI thường, SS3 khi application cursor mode
+còn bật, và dạng có tham số modifier. Xếp dài trước ngắn để một chuỗi ngắn
+không cướp mất chuỗi dài bắt đầu bằng nó. Chuỗi không có trong bảng bị bỏ cả
+cụm chứ không in ra màn hình.
+
+Nhảy theo từ cắt ở dấu cách, tức `shell-backward-word` chứ không phải
+`backward-word` (readline mặc định cắt ở ranh giới chữ-số): ở prompt shell thứ
+đáng dừng là đường dẫn và cờ, dừng giữa `--batch-size` hay `/home/jovyan`
+không giúp được ai. Ctrl+D chỉ giữ nửa `delete-char`; nửa kia là kết thúc shell
+khi dòng trống, mà ở đây không có shell nào để kết thúc.
+
+Con trỏ có vị trí riêng trong buffer, và mỗi lần gõ là vẽ lại toàn bộ khối
+prompt chứ không vá tại chỗ. Lý do là dòng dài hơn bề rộng terminal sẽ xuống
+hàng: một ký tự chèn ở giữa đẩy phần còn lại qua ranh giới hàng, tính xem ô nào
+đổi là viết lại lần thứ hai chính cái terminal, mà ở đây không có gì để tiết
+kiệm — đây là emitter cục bộ chứ không phải đường truyền đi đâu xa.
+
+Vẽ lại đúng thì cần ba thứ. Xoá phải xoá cả khối: `\x1b[nA` lên lại hàng đầu
+rồi `\x1b[0J` xoá tới cuối màn hình, vì `\x1b[2K` chỉ xoá được một hàng và dòng
+đã cuộn sẽ để lại rác. Phải nhớ con trỏ đang ở hàng thứ mấy trong khối
+(`promptRow`) để biết lên bao nhiêu hàng. Và vị trí con trỏ sau khi vẽ không
+phải `end / width`: viết vào ô cuối của một hàng thì terminal giữ con trỏ ở mép
+phải chứ chưa xuống hàng, chỉ xuống khi có ký tự tiếp theo.
+
+Tab chỉ hoàn thiện khi con trỏ đang ở cuối dòng: nó làm việc trên từ cuối cùng,
+nên ở giữa dòng nó sẽ không làm cái mà người gõ tưởng.
 
 Gọi từ Command Palette cũng mở đúng prompt đó. Truyền sẵn lệnh (từ palette hoặc
 body của bridge) thì chạy thẳng, bỏ qua prompt.
@@ -648,11 +685,11 @@ kết thúc `.py`. Cần cả hai vế: chỉ xét tên interpreter thì `python
 `python -c ...` cũng bị đẩy vào launcher.
 
 Mọi dòng còn lại chạy như shell thường trong `trainer`, in kết quả ngay tại
-terminal `FluidCR`, không đụng tới launcher và không xoá log.
+terminal `CNLab bash`, không đụng tới launcher và không xoá log.
 
 ```
-fluidcr> python train.py     → bọc launcher, chạy nền, xem bằng View logs
-fluidcr> ll / pwd / nvidia-smi → chạy ngay tại chỗ, có màu, có mã thoát
+~/work$ python train.py     → bọc launcher, chạy nền, xem bằng View logs
+~/work$ ll / pwd / nvidia-smi → chạy ngay tại chỗ, có màu, có tty
 ```
 
 `torchrun`, `deepspeed`, `accelerate`, `bash *.sh` cũng train nhưng không khớp
@@ -693,14 +730,32 @@ Bốn chi tiết làm cho nó chạy được:
 - **`set +o emacs; set +o vi`.** Readline hiểu byte đánh dấu (SOH) là phím
   Ctrl+A của chính nó và băm nát dòng lệnh, lại còn bọc mỗi lệnh trong escape
   bracketed-paste.
-- **Dấu hiệu kết thúc lệnh.** `PS1` được đặt thành `$'\001$?\001'`, nên hết mỗi
-  lệnh là luồng output mang theo mã thoát của nó; extension cắt dấu đó ra, in
-  `[exit N]` nếu khác 0, rồi vẽ lại prompt. Viết bằng ANSI-C quoting để không
-  byte điều khiển nào đi vào input.
+- **Dấu hiệu kết thúc lệnh.** `PS1` được đặt thành
+  `$'\001'$?$'\002'\u$'\002'\w$'\001'`, nên hết mỗi
+  lệnh là luồng output mang theo mã thoát của nó, kèm user và thư mục mà lệnh sau
+  sẽ chạy trong đó; extension cắt dấu đó ra rồi vẽ lại prompt với đường dẫn mới.
+  Mã thoát khác 0 không in ra, như shell không in: lệnh hỏng đã tự nói bằng lời
+  của nó rồi, thêm một dòng dưới mỗi lần hỏng chỉ là nhiễu đè lên đúng cái thông
+  báo cần đọc. Dấu hiệu vẫn mang mã đó vì các lệnh chạy ngầm cần đọc. SOH mở/đóng, STX ngăn giữa các trường. Các byte
+  điều khiển viết bằng ANSI-C quoting để không byte nào đi vào input; riêng `\u`
+  và `\w` phải nằm ngoài `$'...'` vì ANSI-C quoting sẽ nuốt dấu `\` của `\u`
+  thành escape unicode.
+
+- **Echo bật đúng lúc lệnh chạy.** Trong lúc dòng lệnh được ghi vào phiên thì
+  echo phải tắt, vì line editor phía editor đã vẽ dòng đó rồi, để container dội
+  lại là nhân đôi. Nhưng lúc lệnh chạy thì phải bật, nếu không `python`, `read`
+  hay `less` khi gõ `/` đều thành gõ mù. `PS0` (nở ra sau khi đọc xong lệnh,
+  trước khi chạy) bật echo, `PROMPT_COMMAND` (sau khi lệnh xong) tắt lại — đúng
+  hai mép cần. Không thể đặt hai việc này ngay trên dòng lệnh: tiền tố thì chạy
+  trước lệnh nhưng không phục hồi được gì sau đó, còn hậu tố thì vẫn nằm trong
+  buffer của tty lúc lệnh bắt đầu đọc, nên `python` sẽ ăn luôn nó làm dòng
+  đầu tiên. `PROMPT_COMMAND` phải bưng `$?` qua tay, vì `PS1` đọc nó ngay sau đó
+  và đó mới là mã thoát terminal in ra.
 
 Lệnh của người dùng đi như một argv riêng, chạy bằng `eval "$1"`, nên không phải
-lo tầng quoting nào; `stty -echo` gửi lại trước mỗi lệnh phòng khi một chương
-trình toàn màn hình bật echo trở lại.
+lo tầng quoting nào. Riêng lệnh chạy ngầm (Tab, các nút) vẫn gửi kèm `stty -echo`
+để hủy `PS0` cho riêng lần đó: thứ người dùng gõ trong lúc chúng bay không
+thuộc về output bị bắt lại.
 
 Giá phải trả: một `bash` gắn pty sống trong `trainer` cho tới khi đóng terminal
 `FluidCR`. Đã kiểm: checkpoint và restore vẫn chạy bình thường khi nó đang mở.
@@ -713,12 +768,12 @@ log chảy ra, mà luồng log thì nên chỉ có log.
 
 | Terminal | Nội dung |
 | --- | --- |
-| `FluidCR` | Prompt nhập lệnh, lệnh đầy đủ đã bọc, output của lệnh shell, PID bị bắn tín hiệu, lý do từ chối chạy |
-| `FluidCR logs` | chỉ nội dung log |
+| `CNLab bash` | Prompt nhập lệnh, lệnh đầy đủ đã bọc, output của lệnh shell, PID bị bắn tín hiệu, lý do từ chối chạy |
+| `CNLab logs` | chỉ nội dung log |
 
 Prompt hành xử như shell ở bốn chỗ hay bị hụt: Tab hoàn thiện đường dẫn, Enter
 trên dòng trống cho dòng mới chứ không huỷ, `clear` xoá màn hình kèm scrollback,
-mũi tên lên gọi lại lệnh trước. Ctrl+C mới là huỷ.
+mũi tên lên/xuống đi trong lịch sử. Ctrl+C mới là huỷ.
 
 Tab hoàn thiện theo quy ước quen thuộc: khớp đúng một thì điền nốt (thư mục thêm
 `/`, file thêm dấu cách), khớp nhiều thì điền phần chung, không dài thêm được
@@ -753,8 +808,17 @@ thì panel quay lại prompt ngay lập tức — log mở ra mà không ai nhì
 `preserveFocus` chỉ còn đúng cho `report()`, thứ ghi trạng thái trong lúc người
 dùng đang gõ dở và không nên giật con trỏ đi.
 
-Chuỗi prompt là `fluidcr>` in đậm màu cyan qua bảng màu ANSI, nên nó đi theo
-theme terminal của người dùng chứ không bị đóng cứng một mã màu.
+Chuỗi prompt dựng theo prompt bash trong `trainer`:
+`jovyan@vscode-split:~/work$`. User và thư mục lấy từ chính phiên shell
+qua dấu hiệu `PS1` ở trên, nên `cd` làm prompt đi theo mà không tốn thêm một
+lệnh nào. Hostname thì không: nó lấy từ `/etc/hostname` phía editor chứ không
+phải `\h` của phiên, vì container restore vẫn giữ UTS hostname của pod lúc
+checkpoint. Màu lấy qua bảng màu ANSI chứ không đóng cứng mã màu, nên nó đi theo
+theme terminal của người dùng.
+
+Tiền tố kiểu `(base)` cố ý không có. Phiên chạy `--norc` nên hook của conda
+không chạy và không env nào được activate trong đó; muốn in `(base)` thì phải
+suy từ `PATH`, và prompt sẽ đi nói một thứ mà shell không hề có.
 
 **`tail` phía trong `trainer` không tự chết.** Đóng terminal log chỉ giết
 `kubectl` phía editor; exec session không có controlling terminal nên không ai
@@ -765,7 +829,8 @@ vẫn đang giữ controlling terminal của phiên exec đã đóng từ lâu. 
 View logs từng để lại thêm một tiến trình.
 
 Đó cũng là lý do luồng log **không** được cho một phiên shell riêng. Nghe thì
-tiện — Ctrl+C rồi `grep` ngay trong container — nhưng prompt `fluidcr>` đã là
+tiện — Ctrl+C rồi `grep` ngay trong container — nhưng prompt của terminal
+`FluidCR` đã là
 một shell trong đúng container đó rồi, còn cái giá là thêm một tiến trình sống
 lâu cũng mồ côi y hệt, tức phải dọn hai thứ thay vì một.
 

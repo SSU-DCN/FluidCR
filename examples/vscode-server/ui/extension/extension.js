@@ -14,11 +14,11 @@
  * shell: a shell would echo the command line and print a prompt, and the log
  * stream is meant to contain nothing but the log.
  *
- *   FluidCR       start/stop, so the two halves of one job read in sequence,
+ *   CNLab bash    start/stop, so the two halves of one job read in sequence,
  *                 and the prompt the training command is typed at
- *   FluidCR logs  the tail stream
+ *   CNLab logs    the tail stream
  *
- * The command is typed at a prompt in the FluidCR terminal rather than in an
+ * The command is typed at a prompt in the CNLab bash terminal rather than in an
  * input box: showInputBox always opens at the top of the window, far from where
  * the user is looking, and a DOM input in the panel title bar is too small to
  * read a command line in. The prompt costs a small line editor, below.
@@ -49,16 +49,82 @@ const LAUNCHER_PATTERN = '[b]in/fluidcr-launcher';
 const CTRL_C = '';
 const BACKSPACE = '';
 const ESC = '';
-const ARROW_UP = '[A';
+const CTRL_A = '';
+const CTRL_D = '';
+const CTRL_E = '';
+
+/*
+ * The escape sequences the prompt answers to.
+ *
+ * Both the sequences and the names are readline's, out of its own binding
+ * table (`bind -p` in bash): a prompt that claims to behave like a shell is
+ * measured against that table, and taking the sequences from the same place
+ * is how Home stays Home on a terminal that sends `[1~` for it.
+ *
+ * Each key has more than one form. A terminal sends CSI normally and SS3 in
+ * application cursor mode, which nothing here turns on but a full-screen
+ * program that ran in this terminal may have left on; Ctrl and Alt versions
+ * of the same key carry a modifier parameter. Longest first, so a sequence
+ * that starts with a shorter one cannot be decided by the shorter one.
+ */
+const KEYS = [
+	['[1;5D', 'word-left'],   // Ctrl+Left
+	['[1;5C', 'word-right'],
+	['[1;3D', 'word-left'],   // Alt+Left, which some terminals send instead
+	['[1;3C', 'word-right'],
+	['[3~', 'delete'],
+	['[1~', 'home'],
+	['[4~', 'end'],
+	['[H', 'home'],
+	['[F', 'end'],
+	['OH', 'home'],
+	['OF', 'end'],
+	['[A', 'history-back'],
+	['[B', 'history-forward'],
+	['[D', 'left'],
+	['[C', 'right'],
+	['OA', 'history-back'],
+	['OB', 'history-forward'],
+	['OD', 'left'],
+	['OC', 'right'],
+	['b', 'word-left'],       // Alt+b / Alt+f, readline's own word keys
+	['f', 'word-right']
+];
 const TAB = '\t';
 // Clear the screen, drop the scrollback, home the cursor.
 const CLEAR_SCREEN = '[2J[3J[H';
-const CLEAR_LINE = '[2K';
+// Clear from the cursor to the end of the screen. A line longer than the
+// terminal is wide occupies several rows, and clearing one of them leaves the
+// rest on screen.
+const CLEAR_BELOW = '[0J';
+// A terminal that has never been laid out reports no size. 80 is what a
+// terminal is until it says otherwise.
+const DEFAULT_COLUMNS = 80;
 
-// Bold cyan through the ANSI palette rather than a fixed colour, so it follows
-// whatever terminal theme the user is on.
-const PROMPT = '[1;36mfluidcr>[0m ';
-const LAST_COMMAND_KEY = 'fluidcr.lastCommand';
+/*
+ * The prompt is the line bash itself would print in the trainer container:
+ * `(base) jovyan@vscode-split:~/work$`. The directory is the part that earns
+ * it -- `cd` moves the session, and a fixed prompt gives no clue where the
+ * next command will run.
+ *
+ * The user and the directory come from the session (see startShell), so they
+ * follow a `cd` for free. The host does not: it is the pod name read here
+ * rather than the session's own \h, because a restored container keeps the
+ * UTS hostname of the pod it was checkpointed in (see podName).
+ *
+ * The colours are bash's own, through the ANSI palette rather than fixed
+ * colours, so they follow whatever terminal theme the user is on.
+ */
+const PROMPT_USER_COLOUR = '[1;32m';
+const PROMPT_PATH_COLOUR = '[1;34m';
+const PROMPT_RESET = '[0m';
+/*
+ * Command history, kept in globalState so it survives a window reload the way
+ * a shell's history survives a new terminal. The limit is there because this
+ * is a settings store and not a file: it is read and written whole.
+ */
+const HISTORY_KEY = 'fluidcr.history';
+const HISTORY_LIMIT = 200;
 
 const OUTPUT = vscode.window.createOutputChannel('FluidCR');
 
@@ -68,14 +134,24 @@ function config() {
 	return vscode.workspace.getConfiguration('fluidcr');
 }
 
-function lastCommand() {
-	return (extensionContext && extensionContext.globalState.get(LAST_COMMAND_KEY)) || '';
+/** Everything typed at the prompt before now, oldest first. */
+function history() {
+	const stored = extensionContext && extensionContext.globalState.get(HISTORY_KEY);
+	return Array.isArray(stored) ? stored : [];
 }
 
 function rememberCommand(command) {
-	if (extensionContext) {
-		extensionContext.globalState.update(LAST_COMMAND_KEY, command);
+	if (!extensionContext || !command) {
+		return;
 	}
+	const entries = history();
+	// Repeating the last command does not grow the history, which is bash's
+	// own ignoredups: walking back through ten identical lines helps nobody.
+	if (entries[entries.length - 1] === command) {
+		return;
+	}
+	entries.push(command);
+	extensionContext.globalState.update(HISTORY_KEY, entries.slice(-HISTORY_LIMIT));
 }
 
 function namespace() {
@@ -133,6 +209,59 @@ function execArgs(rest) {
 	return ['exec', '-n', namespace(), podName(), '-c', config().get('container'), '--'].concat(rest);
 }
 
+/* -- prompt ------------------------------------------------------------- */
+
+// What the session last reported: {user, cwd}, or null until the shell in
+// the trainer container has printed a prompt.
+let shellPrompt = null;
+
+/** `$HOME/work` written `~/work`, the way bash's \w writes it. */
+function tildify(dir, home) {
+	if (home && (dir === home || dir.startsWith(`${home}/`))) {
+		return `~${dir.slice(home.length)}`;
+	}
+	return dir;
+}
+
+function promptUser() {
+	try {
+		return os.userInfo().username;
+	} catch (err) {
+		// A UID with no passwd entry behind it, which bash prints as a number.
+		return String(process.getuid ? process.getuid() : '?');
+	}
+}
+
+function promptText() {
+	// Before the first prompt there is nothing to report yet. The editor
+	// container is the same image as the trainer, with the same user and the
+	// same home, so its own idea of both holds until the session corrects it --
+	// which it does as soon as the shell opens.
+	const state = shellPrompt || {
+		user: promptUser(),
+		cwd: tildify(config().get('workdir'), os.homedir())
+	};
+	// `(base)` and the like are deliberately not here. The session runs with
+	// --norc, so conda's hook never runs and nothing is ever activated in it;
+	// a prefix would have to be inferred from PATH, and it would then keep
+	// claiming an environment the shell does not have.
+	return `${PROMPT_USER_COLOUR}${state.user}@${podName()}${PROMPT_RESET}`
+		+ `:${PROMPT_PATH_COLOUR}${state.cwd}${PROMPT_RESET}$ `;
+}
+
+/**
+ * Remember what the session reported, and repaint a prompt already on screen:
+ * a `cd` that moves the session has to move the line waiting underneath it.
+ */
+function noteShellPrompt(user, cwd) {
+	const current = shellPrompt;
+	if (current && current.user === user && current.cwd === cwd) {
+		return;
+	}
+	shellPrompt = { user, cwd };
+	control().repaintPrompt();
+}
+
 /* -- terminals ---------------------------------------------------------- */
 
 /**
@@ -148,6 +277,10 @@ function createWritableTerminal(name) {
 	let forward = false;
 	let dimensions = null;
 	let prompting = null;
+	// Which row of the painted prompt the cursor is on, counted from the row the
+	// prompt starts on. Everything that erases the prompt starts by going back
+	// up this many rows.
+	let promptRow = 0;
 
 	function emit(text) {
 		if (opened) {
@@ -158,54 +291,236 @@ function createWritableTerminal(name) {
 	}
 
 	/**
-	 * Output always lands above the prompt: the prompt line is wiped first and
+	 * Output always lands above the prompt: the prompt is wiped first and
 	 * repainted afterwards, so a half-typed command survives a job's messages.
 	 */
 	function write(text) {
 		if (prompting) {
-			emit(`\r${CLEAR_LINE}`);
+			erasePrompt();
 		}
 		emit(text.replace(/\r?\n/g, '\r\n'));
 		if (prompting) {
-			redraw();
+			paint();
 		}
 	}
 
-	function eraseOne() {
-		// Back up, overwrite with a space, back up again: the portable way to
-		// rub out a character on a terminal.
-		emit('\b \b');
+	/** How wide the terminal is, in cells. */
+	function columns() {
+		return (dimensions && dimensions.columns) || DEFAULT_COLUMNS;
 	}
 
-	/** Repaint the whole input line, for edits that are not one character. */
-	function redraw() {
-		emit(`\r${CLEAR_LINE}${PROMPT}${prompting.buffer}`);
+	/** What a string takes up on screen: colour escapes occupy no cells. */
+	function cells(text) {
+		return text.replace(/\x1b\[[0-9;]*m/g, '').length;
+	}
+
+	/** Wipe the painted prompt, however many rows it turned out to need. */
+	function erasePrompt() {
+		if (promptRow > 0) {
+			emit(`\x1b[${promptRow}A`);
+		}
+		emit(`\r${CLEAR_BELOW}`);
+		promptRow = 0;
+	}
+
+	/**
+	 * Paint the prompt and the line being typed, and leave the cursor where the
+	 * buffer says it is.
+	 *
+	 * Everything is repainted for every keystroke rather than patched in place.
+	 * A line wider than the terminal wraps onto further rows, and an edit in
+	 * the middle of one shifts every character after it across a row boundary;
+	 * working out which cells changed would be a second implementation of the
+	 * terminal, and there is nothing to spend it on -- this is a local emitter,
+	 * not a link to somewhere.
+	 */
+	function paint() {
+		const state = prompting;
+		erasePrompt();
+
+		const prompt = promptText();
+		emit(prompt + state.buffer);
+
+		const width = columns();
+		const end = cells(prompt) + state.buffer.length;
+		const target = cells(prompt) + state.cursor;
+		// Writing the last cell of a row does not move the cursor onto the next
+		// one: a terminal leaves it on the right-hand edge and wraps only when
+		// something else is written. So the row the cursor is on after painting
+		// is not simply `end / width`.
+		const endRow = end > 0 && end % width === 0 ? end / width - 1 : Math.floor(end / width);
+
+		if (target === end) {
+			promptRow = endRow;
+			return;
+		}
+		const targetRow = Math.floor(target / width);
+		if (endRow > targetRow) {
+			emit(`\x1b[${endRow - targetRow}A`);
+		}
+		// \r first: it both goes to column 0 and clears the pending wrap.
+		emit('\r');
+		if (target % width > 0) {
+			emit(`\x1b[${target % width}C`);
+		}
+		promptRow = targetRow;
+	}
+
+	/** Leave the line behind, with the cursor past its end. */
+	function endLine() {
+		prompting.cursor = prompting.buffer.length;
+		paint();
+		promptRow = 0;
+	}
+
+	/** Type `text` in at the cursor. */
+	function insert(text) {
+		const state = prompting;
+		state.buffer = state.buffer.slice(0, state.cursor) + text + state.buffer.slice(state.cursor);
+		state.cursor += text.length;
+		paint();
+	}
+
+	/** Rub out the character before the cursor. */
+	function backspace() {
+		const state = prompting;
+		if (state.cursor === 0) {
+			return;
+		}
+		state.buffer = state.buffer.slice(0, state.cursor - 1) + state.buffer.slice(state.cursor);
+		state.cursor--;
+		paint();
+	}
+
+	/** Put the cursor at `at`, clamped to the line. */
+	function setCursor(at) {
+		const state = prompting;
+		const next = Math.max(0, Math.min(state.buffer.length, at));
+		if (next === state.cursor) {
+			return;
+		}
+		state.cursor = next;
+		paint();
+	}
+
+	/**
+	 * Where a word jump from the cursor lands. `step` is -1 left, +1 right.
+	 *
+	 * Words are split on spaces rather than on readline's alphanumerics, which
+	 * is `shell-backward-word` rather than `backward-word`: at a shell prompt
+	 * the interesting stops are paths and flags, and stopping inside
+	 * `--batch-size` or `/home/jovyan` helps nobody.
+	 */
+	function wordStop(step) {
+		const { buffer } = prompting;
+		let at = prompting.cursor;
+		if (step < 0) {
+			while (at > 0 && buffer[at - 1] === ' ') { at--; }
+			while (at > 0 && buffer[at - 1] !== ' ') { at--; }
+		} else {
+			while (at < buffer.length && buffer[at] === ' ') { at++; }
+			while (at < buffer.length && buffer[at] !== ' ') { at++; }
+		}
+		return at;
+	}
+
+	/** Rub out the character the cursor sits on. */
+	function deleteChar() {
+		const state = prompting;
+		if (state.cursor === state.buffer.length) {
+			return;
+		}
+		state.buffer = state.buffer.slice(0, state.cursor) + state.buffer.slice(state.cursor + 1);
+		paint();
+	}
+
+	/** Run one of the actions named in KEYS. */
+	function runKey(action) {
+		const state = prompting;
+		switch (action) {
+			case 'left': setCursor(state.cursor - 1); break;
+			case 'right': setCursor(state.cursor + 1); break;
+			case 'word-left': setCursor(wordStop(-1)); break;
+			case 'word-right': setCursor(wordStop(1)); break;
+			case 'home': setCursor(0); break;
+			case 'end': setCursor(state.buffer.length); break;
+			case 'delete': deleteChar(); break;
+			case 'history-back': recallHistory(-1); break;
+			case 'history-forward': recallHistory(1); break;
+		}
+	}
+
+	/**
+	 * Put a prompt state back to an empty line at the end of the history.
+	 *
+	 * The history is read once per line, so an index into it stays valid for as
+	 * long as the line it belongs to is being typed. `historyIndex` equal to
+	 * the length is the line itself rather than an entry, which is why Enter
+	 * has to seed it again: the line just typed is a new entry, and the next
+	 * line starts below all of them.
+	 */
+	function seedPrompt(state) {
+		const entries = history();
+		state.buffer = '';
+		state.cursor = 0;
+		state.history = entries;
+		state.historyIndex = entries.length;
+		state.draft = '';
+		return state;
 	}
 
 	function submitLine() {
-		const line = prompting.buffer.trim();
-		prompting.buffer = '';
+		const state = prompting;
+		const line = state.buffer.trim();
+		endLine();
 		emit('\r\n');
+
+		// History is what was typed here, `clear` and commands that fail
+		// included -- the same lines a shell keeps.
+		rememberCommand(line);
 
 		// An empty line gives another prompt and `clear` wipes the screen, both
 		// the way a shell behaves. This prompt is where the user does their
 		// typing, so it should not surprise them.
-		if (line === '') {
-			emit(PROMPT);
-			return;
-		}
-		if (line === 'clear') {
-			emit(CLEAR_SCREEN + PROMPT);
+		if (line === '' || line === 'clear') {
+			seedPrompt(state);
+			if (line === 'clear') {
+				emit(CLEAR_SCREEN);
+			}
+			paint();
 			return;
 		}
 
-		const state = prompting;
 		prompting = null;
 		state.onSubmit(line);
 	}
 
+	/**
+	 * Walk the history. `step` is -1 for Up and +1 for Down.
+	 *
+	 * The line being typed is put aside on the way out and handed back on the
+	 * way in past the newest entry, which is what readline does: Up then Down
+	 * leaves a half-written command where it was.
+	 */
+	function recallHistory(step) {
+		const state = prompting;
+		const entries = state.history;
+		const next = state.historyIndex + step;
+		if (next < 0 || next > entries.length) {
+			return;
+		}
+		if (state.historyIndex === entries.length) {
+			state.draft = state.buffer;
+		}
+		state.historyIndex = next;
+		state.buffer = next === entries.length ? state.draft : entries[next];
+		state.cursor = state.buffer.length;
+		paint();
+	}
+
 	function cancel() {
 		const state = prompting;
+		endLine();
 		prompting = null;
 		emit('^C\r\n');
 		state.onSubmit('');
@@ -217,6 +532,11 @@ function createWritableTerminal(name) {
 	async function completeBuffer() {
 		const state = prompting;
 		if (!state.complete || state.completing) {
+			return;
+		}
+		// Completion works on the last word of the line, so it only means what
+		// it looks like it means while the cursor is at the end of it.
+		if (state.cursor !== state.buffer.length) {
 			return;
 		}
 
@@ -234,11 +554,13 @@ function createWritableTerminal(name) {
 
 		if (result.buffer && result.buffer !== state.buffer) {
 			state.buffer = result.buffer;
-			redraw();
+			state.cursor = state.buffer.length;
+			paint();
 		}
 		if (result.listing && result.listing.length) {
+			endLine();
 			emit(`\r\n${result.listing.join('  ')}\r\n`);
-			redraw();
+			paint();
 		}
 	}
 
@@ -259,27 +581,36 @@ function createWritableTerminal(name) {
 				return;
 			}
 			if (ch === BACKSPACE || ch === '\b') {
-				if (prompting.buffer) {
-					prompting.buffer = prompting.buffer.slice(0, -1);
-					eraseOne();
-				}
+				backspace();
+				continue;
+			}
+			if (ch === CTRL_A) {
+				runKey('home');
+				continue;
+			}
+			if (ch === CTRL_E) {
+				runKey('end');
+				continue;
+			}
+			if (ch === CTRL_D) {
+				// readline's delete-char, minus the half of it that does not
+				// apply: Ctrl+D on an empty line ends a shell, and there is no
+				// shell here to end.
+				runKey('delete');
 				continue;
 			}
 			if (ch === ESC) {
-				// Up recalls the previous command; any other escape sequence is
-				// dropped whole rather than echoed as garbage.
-				if (data.slice(i, i + ARROW_UP.length) === ARROW_UP) {
-					const previous = lastCommand();
-					if (previous) {
-						prompting.buffer = previous;
-						redraw();
-					}
+				// A key from the table, or an escape sequence this prompt has
+				// no answer for -- dropped whole rather than echoed as garbage.
+				const seq = data.slice(i);
+				const key = KEYS.find((entry) => seq.startsWith(entry[0]));
+				if (key) {
+					runKey(key[1]);
 				}
 				return;
 			}
 			if (ch >= ' ') {
-				prompting.buffer += ch;
-				emit(ch);
+				insert(ch);
 			}
 		}
 	}
@@ -300,7 +631,13 @@ function createWritableTerminal(name) {
 			}
 		},
 		setDimensions(size) {
+			const before = dimensions;
 			dimensions = size;
+			// A new width wraps the line in a different place, and what is on
+			// screen was painted for the old one.
+			if (prompting && size && (!before || before.columns !== size.columns)) {
+				paint();
+			}
 		},
 		handleInput(data) {
 			if (prompting) {
@@ -342,18 +679,21 @@ function createWritableTerminal(name) {
 		isPrompting() {
 			return prompting !== null;
 		},
+		/** Redraw the prompt line, for a prompt whose text has changed. */
+		repaintPrompt() {
+			if (prompting) {
+				paint();
+			}
+		},
 		/**
 		 * Read one line. `onSubmit` gets '' if the user cancelled. `complete`
 		 * is called on Tab with the current buffer and may return
 		 * `{buffer, listing}`.
 		 */
-		prompt({ hint, prefill, complete, onSubmit }) {
-			write((hint ? `\n${hint}\n` : '') + PROMPT);
-			prompting = { buffer: '', complete, onSubmit };
-			if (prefill) {
-				prompting.buffer = prefill;
-				emit(prefill);
-			}
+		prompt({ complete, onSubmit }) {
+			promptRow = 0;
+			prompting = seedPrompt({ complete, onSubmit });
+			paint();
 		}
 	};
 }
@@ -365,7 +705,7 @@ let logsProc = null;
 
 function control() {
 	if (!controlTerm) {
-		controlTerm = createWritableTerminal('FluidCR');
+		controlTerm = createWritableTerminal('CNLab bash');
 	}
 	return controlTerm;
 }
@@ -783,11 +1123,17 @@ const TRAINING_LIKE = /^\s*(torchrun|deepspeed|accelerate)\b|\.sh\b/;
 const TRAINING_LIKE_WARNING = '[fluidcr] Running as a plain shell command: no checkpoint, and the '
 	+ 'job dies when this command ends.';
 
-// The session's shell wears this as its prompt, so every command ends by
-// announcing its own exit status in the output stream. SOH, because no ordinary
-// program emits it.
+/*
+ * The session's shell wears this as its prompt, so every command ends by
+ * announcing its own exit status in the output stream, followed by the user
+ * and the directory the next command will run in. SOH to open and close it and
+ * STX between the fields, because no ordinary program emits either.
+ */
 const MARK = '';
-const MARK_PATTERN = /(\d+)/;
+const FIELD = '';
+const MARK_PATTERN = new RegExp(
+	`${MARK}(\\d+)${FIELD}([^${MARK}${FIELD}]*)${FIELD}([^${MARK}]*)${MARK}`
+);
 
 /*
  * Aliases are lifted out of the rc files rather than sourced.
@@ -798,6 +1144,25 @@ const MARK_PATTERN = /(\d+)/;
  */
 const ALIAS_SETUP = 'shopt -s expand_aliases; '
 	+ `eval "$(sed -n 's/^[[:space:]]*\\(alias [^=]*=.*\\)$/\\1/p' ~/.bashrc ~/.bash_aliases 2>/dev/null)"; `;
+
+/*
+ * Echo on the far end is off while a command line is written into the session:
+ * the prompt here has already drawn what the user typed, and the container
+ * repeating it would double every line. It has to be back on while the command
+ * runs, or an interactive program -- `python`, `read`, a search in `less` --
+ * gets typed at blind.
+ *
+ * `PS0` is expanded after a command is read and before it runs, `PROMPT_COMMAND`
+ * after it finishes, which is exactly those two edges. Neither can be part of
+ * the command line: a prefix runs before the command but cannot restore
+ * anything after it, and a suffix would still be sitting in the tty buffer when
+ * the command starts reading, so `python` would eat it as its first line.
+ */
+const ECHO_ON = `PS0='$(stty echo 2>/dev/null)'; `;
+// `$?` belongs to the command, not to stty, so PROMPT_COMMAND carries it across
+// by hand -- PS1 reads it one step later and it is the exit status the terminal
+// prints.
+const ECHO_OFF = `PROMPT_COMMAND='__fluidcr_status=$?; stty -echo 2>/dev/null; (exit $__fluidcr_status)'; `;
 
 function shellQuote(word) {
 	return `'${word.replace(/'/g, `'\\''`)}'`;
@@ -812,13 +1177,13 @@ function finishShellCommand(session, code) {
 		return;
 	}
 	session.awaiting = null;
-	// A captured command was never meant to be seen, so neither is its status.
-	if (session.capture === null) {
-		if (code === null) {
-			control().write('\n[shell session ended]\n');
-		} else if (code) {
-			control().write(`\n[exit ${code}]\n`);
-		}
+	// A non-zero status is not announced, the way a shell does not announce it:
+	// a command that fails has already said so in its own words, and a line
+	// under every failure is noise on top of the message that matters. The
+	// session ending is a different thing -- nothing else reports it, and a
+	// terminal that has quietly stopped taking commands is worse than a line.
+	if (session.capture === null && code === null) {
+		control().write('\n[shell session ended]\n');
 	}
 	resolve(code);
 }
@@ -882,9 +1247,13 @@ function startShell() {
 			out += session.pending.slice(0, match.index);
 			session.pending = session.pending.slice(match.index + match[0].length);
 
+			// Every marker says where the next command will run, the setup line's
+			// own one included, so the first prompt is already right.
+			noteShellPrompt(match[2], match[3]);
+
 			if (session.ready) {
 				// Flushed before the command is closed out, so that its output
-				// cannot land after the `[exit N]` line or the next prompt.
+				// cannot land after the next prompt.
 				if (out) {
 					show(out);
 					out = '';
@@ -921,16 +1290,28 @@ function startShell() {
 		if (shell === session) {
 			shell = null;
 		}
+		// The next session starts in the workdir again, so the prompt goes back
+		// to saying so rather than keeping a directory nothing is standing in.
+		shellPrompt = null;
 		finishShellCommand(session, null);
 	});
 
 	// Readline goes first: it would otherwise take the marker byte as its own
 	// beginning-of-line key and wrap every command in bracketed-paste escapes.
-	// The marker itself is written with ANSI-C quoting, so no control byte is
-	// ever sent as input. PS2 is silenced so an unbalanced quote leaves no
-	// stray '>' in the stream.
+	// The marker bytes themselves are written with ANSI-C quoting, so no control
+	// byte is ever sent as input. PS2 is silenced so an unbalanced quote leaves
+	// no stray '>' in the stream.
+	//
+	// PS1 is assembled through `_m` and `_s` rather than written as one
+	// $'...' string: \u and \w have to reach bash as a backslash and a letter
+	// for it to expand them at prompt time, and ANSI-C quoting would eat the
+	// backslash of \u as the start of a unicode escape. `$?` is escaped for the
+	// same reason in reverse -- it belongs to the prompt, not to this line.
 	session.proc.stdin.write(
-		`set +o emacs; set +o vi; stty -echo; PS1=$'\\001$?\\001'; PS2=''; `
+		`set +o emacs; set +o vi; stty -echo; PS2=''; `
+		+ `_m=$'\\001'; _s=$'\\002'; `
+		+ `PS1="$_m\\$?$_s\\u$_s\\w$_m"; unset _m _s; `
+		+ ECHO_ON + ECHO_OFF
 		+ `${ALIAS_SETUP}cd ${config().get('workdir')}\n`
 	);
 
@@ -977,13 +1358,12 @@ function runShell(command) {
 		OUTPUT.appendLine(`> ${command}`);
 		session.awaiting = resolve;
 
-		// A prefix, so a command ending in `&` still parses. -echo because the
-		// prompt has already shown what was typed, and re-asserted every time
-		// because a full-screen program may have turned it back on; the size
-		// rides along so a resized terminal reaches the far end.
+		// A prefix, so a command ending in `&` still parses: the size rides along
+		// so a resized terminal reaches the far end. Echo is not set here -- it
+		// belongs to the command, and a prefix cannot put it back afterwards.
 		const size = control().size();
-		const dimensions = size ? ` rows ${size.rows} cols ${size.columns}` : '';
-		session.proc.stdin.write(`stty -echo${dimensions} 2>/dev/null; ${command}\n`);
+		const resize = size ? `stty rows ${size.rows} cols ${size.columns} 2>/dev/null; ` : '';
+		session.proc.stdin.write(`${resize}${command}\n`);
 	});
 }
 
@@ -1026,6 +1406,8 @@ function runShellQuiet(command) {
 			// A pty ends every line with CR LF; the callers all read lines.
 			resolve({ code, output: captured.replace(/\r/g, '') });
 		};
+		// -echo undoes PS0 for this one command: nothing the user types while a
+		// quiet command is in flight belongs in its captured output.
 		session.proc.stdin.write(`stty -echo 2>/dev/null; ${command}\n`);
 	});
 }
@@ -1054,8 +1436,6 @@ async function runInSession(command) {
 /* -- commands ----------------------------------------------------------- */
 
 async function runStart(command) {
-	rememberCommand(command);
-
 	const script = buildStartScript(command);
 	report(`$ ${script}`);
 
@@ -1074,10 +1454,6 @@ async function runStart(command) {
 	report(`started "${command}" -- output goes to ${config().get('logFile')}`);
 }
 
-const HINT = 'Command to run in the trainer container. `python <file>.py` runs under '
-	+ 'fluidcr-launcher, in the background; anything else runs here like a normal shell. '
-	+ 'Tab completes paths, Up recalls, clear wipes the screen, Ctrl+C cancels.';
-
 /**
  * Keep a prompt live in the control terminal.
  *
@@ -1085,15 +1461,13 @@ const HINT = 'Command to run in the trainer container. `python <file>.py` runs u
  * window: Enter always gives a new line, `clear` and Tab always work, and a
  * command can be typed straight in without going through the button.
  */
-function armPrompt(options) {
+function armPrompt() {
 	const term = control();
 	if (term.isPrompting()) {
 		return term;
 	}
 
 	term.prompt({
-		hint: (options && options.hint) ? HINT : null,
-		prefill: (options && options.prefill) ? lastCommand() : '',
 		complete: completePath,
 		onSubmit: runPromptLine
 	});
@@ -1147,7 +1521,7 @@ async function startTraining(command) {
 		return;
 	}
 
-	const term = armPrompt({ hint: true, prefill: true });
+	const term = armPrompt();
 	// Focus, not just reveal: the user is about to type into it.
 	term.terminal.show();
 }
@@ -1173,6 +1547,16 @@ function killStrayTails() {
 		OUTPUT.appendLine(`could not clean up old log tails: ${err.message}`);
 	});
 }
+
+/*
+ * `tail -F` waits for a file that is not there yet, but reports that wait as a
+ * failure to open it. Nothing is broken when the log is missing -- no job has
+ * written one -- and the path is an implementation detail of where the launcher
+ * puts output, so the line is replaced. Every other line tail or kubectl writes
+ * goes through as it came.
+ */
+const TAIL_MISSING = /^tail: cannot open .* for reading: No such file or directory$/gm;
+const NO_LOG_YET = '[no log yet -- start a training job and its output appears here]';
 
 // Cleared once the stream is running. Starting one takes a round trip to the
 // cluster, and until it finishes `logsTerm` is still null, so a second click
@@ -1223,7 +1607,7 @@ async function openLogs() {
 
 	// Nothing awaits between here and the show() below, so the panel goes
 	// straight from the old log to the new one.
-	const term = createWritableTerminal('FluidCR logs');
+	const term = createWritableTerminal('CNLab logs');
 	logsTerm = term;
 
 	// -F rather than -f so the tail reattaches if the log is rotated, and so it
@@ -1236,7 +1620,7 @@ async function openLogs() {
 	term.attach(proc);
 
 	proc.stdout.on('data', (chunk) => term.write(chunk.toString()));
-	proc.stderr.on('data', (chunk) => term.write(chunk.toString()));
+	proc.stderr.on('data', (chunk) => term.write(chunk.toString().replace(TAIL_MISSING, NO_LOG_YET)));
 	proc.on('error', (err) => term.write(`\n[kubectl failed: ${err.message}]\n`));
 	proc.on('exit', (code, signal) => {
 		if (logsProc === proc) {
@@ -1456,6 +1840,21 @@ function focusPrompt() {
 	armPrompt().terminal.show();
 }
 
+/*
+ * Ctrl+` bound to this instead of workbench.action.terminal.toggleTerminal,
+ * which reveals whichever terminal was last active -- usually code-server's own
+ * `bash`, because that one is a shell session and survives a reload while this
+ * Pseudoterminal does not.
+ *
+ * Only the half of the toggle that opens is replaced. The keybinding carries
+ * `when: !terminalFocus`, so with the cursor already in a terminal the
+ * workbench's own binding still runs and hides the panel, and the extension
+ * never has to guess whether the panel is showing -- there is no API to ask.
+ */
+function focusTerminal() {
+	focusPrompt();
+}
+
 /* -- bridge ------------------------------------------------------------- */
 
 const ROUTES = {
@@ -1529,6 +1928,7 @@ function activate(context) {
 	context.subscriptions.push(
 		OUTPUT,
 		vscode.commands.registerCommand('fluidcr.startTraining', startTraining),
+		vscode.commands.registerCommand('fluidcr.focusTerminal', focusTerminal),
 		vscode.commands.registerCommand('fluidcr.viewLogs', viewLogs),
 		vscode.commands.registerCommand('fluidcr.checkpointTraining', checkpointTraining),
 		vscode.commands.registerCommand('fluidcr.resumeTraining', resumeTraining),
@@ -1545,6 +1945,28 @@ function activate(context) {
 		})
 	);
 	startBridge(context);
+
+	// A Pseudoterminal cannot be restored the way a shell terminal is, so after a
+	// reload this terminal exists again only because something asks for it.
+	// Opening it here makes it the terminal the window comes up on. It costs
+	// nothing in the trainer container -- the session behind it is opened by the
+	// first command that runs (ensureShell), not by the prompt.
+	//
+	// Opening it here runs too late to matter for one thing: the terminal view
+	// has already decided the panel is empty and hidden it, so the window shows
+	// a short hide-then-show flicker. activationEvents is `*`, the earliest an
+	// extension can ask for, and on code-server 4.136.2 that still loses to the
+	// terminal view's own startup -- the extension host comes up after the
+	// workbench has restored its layout. `*` stays because a shorter gap is a
+	// shorter flicker, not because it wins.
+	//
+	// The flicker goes away only by having the workbench open this terminal
+	// rather than racing it: contribute a terminal profile and make it
+	// terminal.integrated.defaultProfile.linux, so startup creates `CNLab bash`
+	// itself and never reaches the branch that hides the panel. That means
+	// moving terminal creation into a TerminalProfileProvider, which is why it
+	// is not done here.
+	focusPrompt();
 }
 
 function deactivate() { }

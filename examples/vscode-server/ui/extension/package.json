@@ -11,13 +11,18 @@
   },
   "main": "./extension.js",
   "activationEvents": [
-    "onStartupFinished"
+    "*"
   ],
   "contributes": {
     "commands": [
       {
         "command": "fluidcr.startTraining",
         "title": "Start training",
+        "category": "FluidCR"
+      },
+      {
+        "command": "fluidcr.focusTerminal",
+        "title": "Focus the CNLab bash terminal",
         "category": "FluidCR"
       },
       {
@@ -41,6 +46,17 @@
         "category": "FluidCR"
       }
     ],
+    "keybindings": [
+      {
+        "command": "fluidcr.focusTerminal",
+        "key": "ctrl+`",
+        "mac": "ctrl+`",
+        "when": "!terminalFocus"
+      }
+    ],
+    "configurationDefaults": {
+      "terminal.integrated.hideOnStartup": "whenEmpty"
+    },
     "configuration": {
       "title": "FluidCR",
       "properties": {

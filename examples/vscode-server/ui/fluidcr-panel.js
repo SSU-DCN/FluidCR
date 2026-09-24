@@ -30,9 +30,9 @@
 		{
 			id: 'start',
 			route: '/start',
-			icon: 'codicon-play',
-			label: 'Start training',
-			title: 'Type the training command at the prompt in the FluidCR terminal'
+			icon: 'codicon-terminal',
+			label: 'CNLab bash',
+			title: 'Open the CNLab bash terminal and focus its prompt'
 		},
 		{
 			id: 'logs',

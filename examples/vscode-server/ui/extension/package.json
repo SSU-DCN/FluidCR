@@ -11,7 +11,7 @@
   },
   "main": "./extension.js",
   "activationEvents": [
-    "*"
+    "onStartupFinished"
   ],
   "contributes": {
     "commands": [
@@ -54,9 +54,6 @@
         "when": "!terminalFocus"
       }
     ],
-    "configurationDefaults": {
-      "terminal.integrated.hideOnStartup": "whenEmpty"
-    },
     "configuration": {
       "title": "FluidCR",
       "properties": {

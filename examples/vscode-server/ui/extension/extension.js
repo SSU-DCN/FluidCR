@@ -119,12 +119,16 @@ const PROMPT_USER_COLOUR = '[1;32m';
 const PROMPT_PATH_COLOUR = '[1;34m';
 const PROMPT_RESET = '[0m';
 /*
- * Command history, kept in globalState so it survives a window reload the way
- * a shell's history survives a new terminal. The limit is there because this
- * is a settings store and not a file: it is read and written whole.
+ * Command history, kept in memory for the lifetime of the extension host: a
+ * new editor session starts with an empty history rather than recalling what
+ * was typed days ago in another pod. globalState was the obvious store but it
+ * is browser-side under code-server's web workbench, so it outlived the pod.
+ * The limit keeps a long-lived session from growing without bound.
  */
-const HISTORY_KEY = 'fluidcr.history';
 const HISTORY_LIMIT = 200;
+const historyEntries = [];
+// Only to drop what earlier versions left behind; nothing writes it any more.
+const STALE_HISTORY_KEY = 'fluidcr.history';
 
 const OUTPUT = vscode.window.createOutputChannel('FluidCR');
 
@@ -134,24 +138,28 @@ function config() {
 	return vscode.workspace.getConfiguration('fluidcr');
 }
 
-/** Everything typed at the prompt before now, oldest first. */
+/**
+ * Everything typed at the prompt before now, oldest first. A copy, so that a
+ * prompt holding on to it keeps walking the list it was given even when a
+ * command is remembered in the meantime.
+ */
 function history() {
-	const stored = extensionContext && extensionContext.globalState.get(HISTORY_KEY);
-	return Array.isArray(stored) ? stored : [];
+	return historyEntries.slice();
 }
 
 function rememberCommand(command) {
-	if (!extensionContext || !command) {
+	if (!command) {
 		return;
 	}
-	const entries = history();
 	// Repeating the last command does not grow the history, which is bash's
 	// own ignoredups: walking back through ten identical lines helps nobody.
-	if (entries[entries.length - 1] === command) {
+	if (historyEntries[historyEntries.length - 1] === command) {
 		return;
 	}
-	entries.push(command);
-	extensionContext.globalState.update(HISTORY_KEY, entries.slice(-HISTORY_LIMIT));
+	historyEntries.push(command);
+	if (historyEntries.length > HISTORY_LIMIT) {
+		historyEntries.splice(0, historyEntries.length - HISTORY_LIMIT);
+	}
 }
 
 function namespace() {
@@ -664,6 +672,7 @@ function createWritableTerminal(name) {
 	};
 
 	const terminal = vscode.window.createTerminal({ name, pty });
+	ownTerminals.add(terminal);
 
 	return {
 		terminal,
@@ -700,6 +709,10 @@ function createWritableTerminal(name) {
 
 let controlTerm = null;
 let logsTerm = null;
+// Every terminal createWritableTerminal has made and that is still open. The
+// startup sweep tells the workbench's own terminals from ours by asking this
+// rather than by reading a name, which the user is free to change.
+const ownTerminals = new Set();
 // The `tail` behind logsTerm while it runs, null once it has ended.
 let logsProc = null;
 
@@ -1006,7 +1019,7 @@ async function dumpContainer() {
 	const path = `/checkpoint/${namespace()}/${podName()}/${config().get('container')}`
 		+ `?timeout=${seconds}`;
 
-	report(`$ POST https://${target.host}:${target.port}${path}`);
+	OUTPUT.appendLine(`$ POST https://${target.host}:${target.port}${path}`);
 	const response = await postCheckpoint(target, path, token, seconds);
 
 	if (response.status !== 200) {
@@ -1437,8 +1450,6 @@ async function runInSession(command) {
 
 async function runStart(command) {
 	const script = buildStartScript(command);
-	report(`$ ${script}`);
-
 	try {
 		// Wrapped in a subshell: the script ends in `&`, and a job backgrounded
 		// by the session's own shell would have it announce `[1] <pid>` now and
@@ -1446,12 +1457,12 @@ async function runStart(command) {
 		// has no job control, so neither line is ever printed.
 		await runInSession(`( ${script} )`);
 	} catch (err) {
-		report(`start failed: ${err.message}`);
+		report(`Start failed: ${err.message}`);
 		vscode.window.showErrorMessage(`FluidCR: start failed: ${err.message}`);
 		return;
 	}
 
-	report(`started "${command}" -- output goes to ${config().get('logFile')}`);
+	report(`Started "${command}" -> Click the VIEW LOGS button to monitor the training progress.`);
 }
 
 /**
@@ -1496,7 +1507,7 @@ async function runPromptLine(line) {
 	try {
 		running = await launcherPids(runInSession);
 	} catch (err) {
-		report(`cannot reach the trainer container: ${err.message}`);
+		report(`Cannot reach the trainer container: ${err.message}`);
 		armPrompt();
 		return;
 	}
@@ -1504,7 +1515,7 @@ async function runPromptLine(line) {
 	if (running.length > 0) {
 		// Refusing is deliberate: a second launcher would fight the first for
 		// the GPU and interleave its output into the same log file.
-		report(`refusing to start: a training job is already running (PID ${running.join(', ')})`);
+		report(`Refusing to start: a training job is already running (PID ${running.join(', ')}).`);
 		armPrompt();
 		return;
 	}
@@ -1549,14 +1560,31 @@ function killStrayTails() {
 }
 
 /*
- * `tail -F` waits for a file that is not there yet, but reports that wait as a
- * failure to open it. Nothing is broken when the log is missing -- no job has
- * written one -- and the path is an implementation detail of where the launcher
- * puts output, so the line is replaced. Every other line tail or kubectl writes
- * goes through as it came.
+ * `tail -F` narrates the file it follows, and none of that narration is the
+ * job's output.
+ *
+ * It cannot open a file that is not there yet and reports the wait as a failure
+ * to open it. Nothing is broken when the log is missing -- no job has written
+ * one -- and the path is an implementation detail of where the launcher puts
+ * output, so that line becomes a placeholder.
+ *
+ * It also announces the file appearing or being replaced. buildStartScript()
+ * does `rm -f` on the log before every run, so both mean the same thing: a new
+ * job has started and whatever is on screen came out of a file that no longer
+ * exists. The announcement is dropped and the terminal erased, leaving the new
+ * job's own first line at the top. Resume is not this case -- it keeps writing
+ * through the launcher's existing fd, tail says nothing, and the log carries on.
+ *
+ * Between the `rm` and the first write tail may also report the file as
+ * inaccessible. That is the same event seen a moment earlier, so it is dropped
+ * too and the erase waits for the announcement that follows it.
+ *
+ * Every other line tail or kubectl writes goes through as it came.
  */
 const TAIL_MISSING = /^tail: cannot open .* for reading: No such file or directory$/gm;
-const NO_LOG_YET = '[no log yet -- start a training job and its output appears here]';
+const TAIL_RESTARTED = /^tail: .* (?:has appeared|has been replaced);.*\r?\n?/gm;
+const TAIL_GONE = /^tail: .* has become inaccessible: .*\r?\n?/gm;
+const NO_LOG_YET = 'No logs available -> Start a training job and its output appears here.';
 
 // Cleared once the stream is running. Starting one takes a round trip to the
 // cluster, and until it finishes `logsTerm` is still null, so a second click
@@ -1619,8 +1647,32 @@ async function openLogs() {
 	logsProc = proc;
 	term.attach(proc);
 
-	proc.stdout.on('data', (chunk) => term.write(chunk.toString()));
-	proc.stderr.on('data', (chunk) => term.write(chunk.toString().replace(TAIL_MISSING, NO_LOG_YET)));
+	// Set when tail reports a new file, spent on the first thing written after
+	// it. What is on screen belongs to the file that was replaced -- the
+	// previous run's log, or the placeholder that stood in for no log at all --
+	// and is cleared, but not a moment before there is something to put in its
+	// place. Clearing on the announcement itself leaves the terminal blank for
+	// however long the new job takes to reach its first line of output, which
+	// is not short: the worker imports torch before it prints anything.
+	let clearPending = false;
+
+	const write = (text) => {
+		term.write(clearPending ? CLEAR_SCREEN + text : text);
+		clearPending = false;
+	};
+
+	proc.stdout.on('data', (chunk) => write(chunk.toString()));
+	proc.stderr.on('data', (chunk) => {
+		const text = chunk.toString();
+		const rest = text.replace(TAIL_RESTARTED, '');
+		if (rest !== text) {
+			clearPending = true;
+		}
+		const shown = rest.replace(TAIL_GONE, '').replace(TAIL_MISSING, NO_LOG_YET);
+		if (shown) {
+			write(shown);
+		}
+	});
 	proc.on('error', (err) => term.write(`\n[kubectl failed: ${err.message}]\n`));
 	proc.on('exit', (code, signal) => {
 		if (logsProc === proc) {
@@ -1636,18 +1688,20 @@ async function openLogs() {
 }
 
 async function stopTraining() {
+	report('\n$ STOP TRAINING');
+
 	let pids;
 	try {
 		pids = await launcherPids(runInSession);
 	} catch (err) {
-		report(`\ncannot reach the trainer container: ${err.message}`);
+		report(`Cannot reach the trainer container: ${err.message}`);
 		vscode.window.showErrorMessage(`FluidCR: ${err.message}`);
 		focusPrompt();
 		return;
 	}
 
 	if (pids.length === 0) {
-		report('\nno training job is running');
+		report('No training job is running.');
 		focusPrompt();
 		return;
 	}
@@ -1665,6 +1719,7 @@ async function stopTraining() {
 			'Stop training'
 		);
 		if (answer !== 'Stop training') {
+			report('Cancelled.');
 			focusPrompt();
 			return;
 		}
@@ -1674,18 +1729,16 @@ async function stopTraining() {
 	// keep holding the GPU while the UI claims training is stopped. The minus
 	// sign targets the process group, so workers go down with the launcher.
 	const script = pids.map((pid) => `kill -TERM -${pid}`).join('; ');
-	report(`\n$ ${script}`);
-
 	try {
 		await runInSession(script);
 	} catch (err) {
-		report(`stop failed: ${err.message}`);
+		report(`Stop failed: ${err.message}`);
 		vscode.window.showErrorMessage(`FluidCR: stop failed: ${err.message}`);
 		focusPrompt();
 		return;
 	}
 
-	report(`sent SIGTERM to process group${pids.length > 1 ? 's' : ''} ${pids.join(', ')}`);
+	report(`Sent SIGTERM to process group${pids.length > 1 ? 's' : ''} ${pids.join(', ')}.`);
 	focusPrompt();
 }
 
@@ -1719,18 +1772,20 @@ async function checkpointTraining() {
 }
 
 async function runCheckpoint() {
+	report('\n$ CHECKPOINT TRAINING');
+
 	let pids;
 	try {
 		pids = await launcherPids();
 	} catch (err) {
-		report(`\ncannot reach the trainer container: ${err.message}`);
+		report(`Cannot reach the trainer container: ${err.message}`);
 		vscode.window.showErrorMessage(`FluidCR: ${err.message}`);
 		focusPrompt();
 		return;
 	}
 
 	if (pids.length === 0) {
-		report('\nno training job is running');
+		report('No training job is running.');
 		focusPrompt();
 		return;
 	}
@@ -1741,39 +1796,39 @@ async function runCheckpoint() {
 		'Checkpoint training'
 	);
 	if (answer !== 'Checkpoint training') {
+		report('Cancelled.');
 		focusPrompt();
 		return;
 	}
 
-	report(`\n$ ${PAUSE_COMMAND}`);
 	try {
 		await pauseRanks();
 	} catch (err) {
 		// Nothing has been dumped yet, but a rank may well be sitting on its
 		// lock, so the way back is the same as after a failed dump.
-		report(`pause failed: ${err.message}`);
-		report('use Resume training before starting another round');
+		report(`Pause failed: ${err.message}`);
+		report('Use Resume training before starting another round.');
 		vscode.window.showErrorMessage(`FluidCR: pause failed: ${err.message}`);
 		focusPrompt();
 		return;
 	}
-	report('job paused, GPU released');
+	report('Job paused, GPU released.');
 
 	let archives;
 	try {
 		archives = await dumpContainer();
 	} catch (err) {
-		report(`checkpoint failed: ${err.message}`);
-		report('the job is still paused -- use Resume training to let it continue');
+		report(`Checkpoint failed: ${err.message}`);
+		report('The job is still paused -- use Resume training to let it continue.');
 		vscode.window.showErrorMessage(`FluidCR: checkpoint failed: ${err.message}`);
 		focusPrompt();
 		return;
 	}
 
 	report(archives.length
-		? `checkpoint written on the node: ${archives.join(', ')}`
-		: 'checkpoint done');
-	report('the job stays paused until Resume training');
+		? `Checkpoint written on the node: ${archives.join(', ')}.`
+		: 'Checkpoint done.');
+	report('The job stays paused until Resume training.');
 	vscode.window.showInformationMessage(
 		'FluidCR: checkpoint done. The job stays paused until Resume training.'
 	);
@@ -1804,34 +1859,35 @@ const PENDING_LOCKS = 'for f in "${FLUIDCR_CHECKPOINT_DIR:-/checkpoint}"/*/lock 
  * container is left alone.
  */
 async function resumeTraining() {
+	report('\n$ RESUME TRAINING');
+
 	let locks;
 	try {
 		locks = await runInSession(PENDING_LOCKS);
 	} catch (err) {
-		report(`\nresume failed: ${err.message}`);
+		report(`Resume failed: ${err.message}`);
 		vscode.window.showErrorMessage(`FluidCR: resume failed: ${err.message}`);
 		focusPrompt();
 		return;
 	}
 
 	if (!locks.trim()) {
-		report('\nnothing to resume: no job is paused');
+		report('Nothing to resume: no job is paused.');
 		focusPrompt();
 		return;
 	}
 	OUTPUT.appendLine(`pending locks:\n${locks.trimEnd()}`);
 
-	report(`\n$ ${RESUME_COMMAND}`);
 	try {
 		await runInSession(RESUME_COMMAND);
 	} catch (err) {
-		report(`resume failed: ${err.message}`);
+		report(`Resume failed: ${err.message}`);
 		vscode.window.showErrorMessage(`FluidCR: resume failed: ${err.message}`);
 		focusPrompt();
 		return;
 	}
 
-	report('training resumed, lock released');
+	report('Training resumed, lock released.');
 	focusPrompt();
 }
 
@@ -1922,8 +1978,71 @@ function startBridge(context) {
 	context.subscriptions.push({ dispose: () => server.close() });
 }
 
+// How long the startup sweep keeps watching for the workbench's own terminal.
+// Long enough for a slow remote to get there, short enough that it is over
+// before the user has the window in front of them.
+const STARTUP_SWEEP_MS = 10000;
+
+/**
+ * Close the terminals the workbench opens for itself at startup and leave the
+ * window with only the ones this extension owns.
+ *
+ * Reading vscode.window.terminals once is not enough. The workbench's `bash`
+ * comes from TerminalView._initializeTerminal, and the createTerminal() it
+ * calls awaits the terminal profile service, which on a remote such as
+ * code-server is a round trip to the remote agent. Activation lands inside that
+ * gap often enough that the tab shows up on some reloads and not others -- and
+ * when it does show up, it is created after this runs. So the sweep clears what
+ * is already there and then watches for a moment.
+ *
+ * What makes a terminal ours is that createWritableTerminal made it, not what
+ * it is called, so `CNLab bash` and `CNLab logs` stay whatever the user renames
+ * them to. The cost is the other side of the same test: a terminal the user
+ * opens with `+` in the first seconds is not ours either, and would be closed
+ * along with `bash`. The watch therefore stops at the first terminal it closes,
+ * and gives up after STARTUP_SWEEP_MS, so that window stays as small as the
+ * race allows.
+ */
+function sweepStartupTerminals(context) {
+	let stopped = false;
+	let timer = null;
+	let watch = null;
+
+	const stop = () => {
+		if (stopped) {
+			return;
+		}
+		stopped = true;
+		clearTimeout(timer);
+		watch.dispose();
+	};
+
+	vscode.window.terminals.forEach((terminal) => {
+		if (!ownTerminals.has(terminal)) {
+			terminal.dispose();
+		}
+	});
+
+	watch = vscode.window.onDidOpenTerminal((terminal) => {
+		if (ownTerminals.has(terminal)) {
+			return;
+		}
+		terminal.dispose();
+		stop();
+	});
+	timer = setTimeout(stop, STARTUP_SWEEP_MS);
+	context.subscriptions.push({ dispose: stop });
+}
+
 function activate(context) {
 	extensionContext = context;
+
+	// Versions before the in-memory history put it in globalState, which under
+	// the web workbench lives in the browser and so outlived the pod. Clear it
+	// once so the old entries stop sitting in storage.
+	if (context.globalState.get(STALE_HISTORY_KEY) !== undefined) {
+		context.globalState.update(STALE_HISTORY_KEY, undefined);
+	}
 
 	context.subscriptions.push(
 		OUTPUT,
@@ -1934,6 +2053,7 @@ function activate(context) {
 		vscode.commands.registerCommand('fluidcr.resumeTraining', resumeTraining),
 		vscode.commands.registerCommand('fluidcr.stopTraining', stopTraining),
 		vscode.window.onDidCloseTerminal((terminal) => {
+			ownTerminals.delete(terminal);
 			if (controlTerm && terminal === controlTerm.terminal) {
 				controlTerm = null;
 			}
@@ -1952,21 +2072,26 @@ function activate(context) {
 	// nothing in the trainer container -- the session behind it is opened by the
 	// first command that runs (ensureShell), not by the prompt.
 	//
-	// Opening it here runs too late to matter for one thing: the terminal view
-	// has already decided the panel is empty and hidden it, so the window shows
-	// a short hide-then-show flicker. activationEvents is `*`, the earliest an
-	// extension can ask for, and on code-server 4.136.2 that still loses to the
-	// terminal view's own startup -- the extension host comes up after the
-	// workbench has restored its layout. `*` stays because a shorter gap is a
-	// shorter flicker, not because it wins.
+	// This always runs after the terminal view has started, which is why
+	// terminal.integrated.hideOnStartup is left at its default `never`. Setting
+	// it to `whenEmpty` suppressed the plain `bash` tab, but it also hid the
+	// panel on every reload, and the panel reappearing when this line ran read
+	// as a flicker. `never` never calls hidePanel(): the workbench either
+	// restores a shell session or creates one, the panel stays put, and only the
+	// active tab changes when this line runs.
 	//
-	// The flicker goes away only by having the workbench open this terminal
-	// rather than racing it: contribute a terminal profile and make it
+	// That `bash` has done its job once `CNLab bash` is open, so the sweep below
+	// closes it. It runs after focusPrompt(), not before: disposing the last
+	// terminal empties the terminal view, and an empty view hides the panel --
+	// the flicker all over again.
+	//
+	// Having the workbench open this terminal itself would remove even the tab
+	// that appears and goes: contribute a terminal profile and make it
 	// terminal.integrated.defaultProfile.linux, so startup creates `CNLab bash`
-	// itself and never reaches the branch that hides the panel. That means
-	// moving terminal creation into a TerminalProfileProvider, which is why it
-	// is not done here.
+	// rather than `bash`. That means moving terminal creation into a
+	// TerminalProfileProvider, which is why it is not done here.
 	focusPrompt();
+	sweepStartupTerminals(context);
 }
 
 function deactivate() { }

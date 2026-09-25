@@ -21,23 +21,25 @@ spec:
         app: fluidcr-api
     spec:
       serviceAccountName: fluidcr-api
-      # storage-gpu-0's CRI-O is not configured for the plain-HTTP registry at
-      # 192.168.40.246:30080, so a pod scheduled there never pulls this image.
-      affinity:
-        nodeAffinity:
-          requiredDuringSchedulingIgnoredDuringExecution:
-            nodeSelectorTerms:
-            - matchExpressions:
-              - key: kubernetes.io/hostname
-                operator: In
-                values: ["gpu-1", "gpu-3"]
+      # Left unpinned: the image comes from Docker Hub, which every node can
+      # pull. Uncomment to pin again when the image is served from the
+      # plain-HTTP registry at 192.168.40.246:30080 instead, which
+      # storage-gpu-0's CRI-O is not configured for.
+      # affinity:
+      #   nodeAffinity:
+      #     requiredDuringSchedulingIgnoredDuringExecution:
+      #       nodeSelectorTerms:
+      #       - matchExpressions:
+      #         - key: kubernetes.io/hostname
+      #           operator: In
+      #           values: ["gpu-1", "gpu-3"]
       securityContext:
         runAsUser: 1000
         runAsGroup: 1000
         runAsNonRoot: true
       containers:
       - name: api
-        image: 192.168.40.246:30080/anhvt/fluidcr-api:0.1.0
+        image: docker.io/anhvtssu/fluidcr-api:0.1.0
         imagePullPolicy: Always
         ports:
         - containerPort: 8080

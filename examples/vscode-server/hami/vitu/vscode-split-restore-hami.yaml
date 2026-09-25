@@ -183,16 +183,6 @@ spec:
       value: AVX512F AVX512CD AVX512_SKX
     ###
     resources:
-      # Same request as ./vscode-split-hami.yaml, in the HAMi device-plugin
-      # form: the hami-dra webhook rewrites these three keys on admission into
-      # a generated ResourceClaim `anhvt-cr-vscode-split-trainer`, so
-      # `kubectl get pod vscode-split -o yaml` shows `resources.claims` instead
-      # of the limits written here.
-      #
-      # Slice of one physical GPU: 30% of the SMs and 8Gi of the 32Gi
-      # framebuffer, so nvidia-smi in this container reports 8192MiB. Keep this
-      # identical to the pod that produced the checkpoint — the restored
-      # process still holds the CUDA context sized against that slice.
       limits:
         nvidia.com/gpu: 1
         nvidia.com/gpumem: 8192

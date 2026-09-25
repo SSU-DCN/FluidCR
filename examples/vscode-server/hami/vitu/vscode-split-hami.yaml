@@ -47,9 +47,6 @@ spec:
     - mountPath: /opt/remote-dev
       name: remote-dev
 
-  # The FluidCR panel buttons drive the trainer container through
-  # `kubectl exec`, and the editor image ships no kubectl. It lands next to
-  # code-server on the hostPath, so it is downloaded once per node.
   - name: provision-kubectl
     image: 192.168.40.246:30080/anhvt/curl:8.11.1
     imagePullPolicy: IfNotPresent
@@ -111,10 +108,6 @@ spec:
     - mountPath: /home/jovyan/work
       name: workspace
 
-  # The container that gets checkpointed. PID 1 idles so the container
-  # outlives any individual training run; jobs are started detached
-  # (setsid nohup) and reparent to it, which keeps them inside the dumped tree
-  # while keeping them off any pty.
   - name: trainer
     image: 192.168.40.246:30080/anhvt/kernel-huggingface-gpu:3.2.3-cu128
     imagePullPolicy: IfNotPresent
@@ -181,17 +174,6 @@ spec:
       value: AVX512F AVX512CD AVX512_SKX
     ###
     resources:
-      # Device request in the HAMi device-plugin form, as in ./example.yaml,
-      # instead of the ResourceClaimTemplate used by ../vscode-split-hami.yaml.
-      # The hami-dra webhook replaces these three keys on admission with a
-      # generated ResourceClaim named
-      # `anhvt-cr-vscode-split-trainer` (namespace-pod-container), carrying
-      # `capacity.requests {cores: 30, memory: 8Gi}` against device class
-      # hami-core-gpu.project-hami.io. `kubectl get pod vscode-split -o yaml`
-      # therefore shows `resources.claims`, not the limits written here.
-      #
-      # Slice of one physical GPU: 30% of the SMs and 8Gi of the 32Gi
-      # framebuffer, so nvidia-smi in this container reports 8192MiB.
       limits:
         nvidia.com/gpu: 1
         nvidia.com/gpumem: 8192

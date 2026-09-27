@@ -430,6 +430,11 @@ def _start_watchdog_thread() -> None:
             f"Checkpoint watchdog fired after {_SIGUSR1_WATCHDOG_TIMEOUT}s -- "
             "forcing exit."
         )
+        # Kill only; the graceful DataLoader shutdown may be what is hung.
+        try:
+            _terminate_children(timeout=2.0, graceful=False)
+        except Exception:
+            pass
         os._exit(EXIT_CODE)
 
     threading.Thread(target=_watchdog, daemon=True).start()
@@ -482,6 +487,163 @@ def distributed_checkpoint_enabled() -> bool:
     )
 
 
+# ---------------------------------------------------------------------------
+# Child-process teardown before ``os._exit``
+# ---------------------------------------------------------------------------
+#
+# ``os._exit`` skips interpreter shutdown, so the ``atexit`` handler that
+# normally stops PyTorch's DataLoader workers never runs.  Those workers are
+# daemonic processes forked *after* CUDA initialisation, so each one keeps a
+# copy of the parent's NVIDIA device mappings.  When the Worker exits they are
+# reparented to the Launcher, and the container the system layer is then asked
+# to snapshot is not the plain CPU container the architecture assumes: CRIU
+# walks the orphan's maps, finds the driver range, and fails the whole dump
+#
+#     Error (criu/proc_parse.c:116): handle_device_vma plugin failed
+#     Error (criu/cr-dump.c:2128): Dumping FAILED.
+#
+# measured on 2026-09-21 with ``--num-workers 4`` and reproduced three times.
+# The same workload with ``--num-workers 0`` dumps in one attempt, which is
+# what isolates the children as the cause.
+#
+# Terminating them here is therefore not a tidy-up: it is what makes the
+# design's founding assumption -- kill the Worker and the graphics context
+# goes with it -- hold for any input pipeline that has workers of its own.
+# It is also cheap, because the checkpoint is already on disk by this point,
+# so nothing of value can be lost by killing a child that only reads data.
+
+_CHILD_TERM_TIMEOUT: float = float(
+    os.environ.get("FLUIDCR_CHILD_TERM_TIMEOUT", "10")
+)
+
+
+def _child_pids() -> "list[int]":
+    """Return the live child process identifiers of this process.
+
+    Read from ``/proc`` rather than from ``multiprocessing`` so that children
+    the multiprocessing module does not track are found too: its own resource
+    tracker, and anything the training script started with ``subprocess``.
+    Both can hold device mappings if they were created after CUDA came up.
+    """
+    me = os.getpid()
+    pids = []
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return pids
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/stat", "rb") as fh:
+                fields = fh.read().rsplit(b")", 1)[1].split()
+            # After the comm field: state, ppid, ...
+            if int(fields[1]) == me:
+                pids.append(int(entry))
+        except (OSError, IndexError, ValueError):
+            continue
+    return pids
+
+
+def _reap() -> None:
+    """Reap whatever has already exited, so no zombie enters the snapshot."""
+    while True:
+        try:
+            if os.waitpid(-1, os.WNOHANG)[0] == 0:
+                return
+        except ChildProcessError:
+            return
+        except OSError:
+            return
+
+
+def _terminate_children(timeout: float = None, graceful: bool = True) -> None:
+    """Stop every child process before the Worker calls ``os._exit``.
+
+    ``graceful`` first asks PyTorch to shut its DataLoader iterators down
+    through its own API, which also releases the shared-memory segments the
+    workers allocated; the process scan then catches anything that ignored it
+    or was never tracked.  The watchdog path passes ``graceful=False``,
+    because it only runs when something is already hung and must not risk
+    blocking on the very cleanup it exists to bypass.
+    """
+    if timeout is None:
+        timeout = _CHILD_TERM_TIMEOUT
+
+    if graceful:
+        try:
+            _shutdown_dataloader_iterators()
+        except Exception as exc:  # never let cleanup block the checkpoint exit
+            warn(f"DataLoader shutdown raised {exc!r}; killing children instead.")
+
+    pids = _child_pids()
+    if not pids:
+        _reap()
+        return
+
+    log(f"Terminating {len(pids)} child process(es) before exit: {pids}")
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        _reap()
+        pids = _child_pids()
+        if not pids:
+            return
+        time.sleep(0.05)
+
+    warn(f"Child process(es) {pids} ignored SIGTERM; sending SIGKILL.")
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    deadline = time.time() + 2.0
+    while time.time() < deadline:
+        _reap()
+        if not _child_pids():
+            return
+        time.sleep(0.05)
+    warn(f"Child process(es) {_child_pids()} survived SIGKILL.")
+
+
+def _shutdown_dataloader_iterators() -> None:
+    """Ask every live PyTorch DataLoader iterator to stop its workers.
+
+    ``_MultiProcessingDataLoaderIter._shutdown_workers`` is the same call
+    PyTorch's own ``__del__`` makes; running it explicitly releases the
+    prefetch queues, the pin-memory thread and the ``/dev/shm`` segments that
+    a bare ``SIGKILL`` would strand.  Torch may not be imported at all (the
+    payload supports other backends), in which case there is nothing to do.
+    """
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None:
+        return
+    try:
+        from torch.utils.data.dataloader import _BaseDataLoaderIter
+    except Exception:
+        return
+    import gc
+
+    for obj in gc.get_objects():
+        try:
+            if not isinstance(obj, _BaseDataLoaderIter):
+                continue
+        except Exception:
+            continue
+        shutdown = getattr(obj, "_shutdown_workers", None)
+        if shutdown is None:
+            continue
+        try:
+            shutdown()
+        except Exception:
+            pass
+
+
 def perform_checkpoint_and_exit(backend: Any = None) -> None:
     """Save the checkpoint, best-effort release the GPU, then ``os._exit``.
 
@@ -511,6 +673,11 @@ def perform_checkpoint_and_exit(backend: Any = None) -> None:
     t.join(timeout=_GPU_RELEASE_TIMEOUT)
     if t.is_alive():
         warn("GPU release timed out; proceeding with exit.")
+
+    # The checkpoint is on disk and the graphics context is released; what is
+    # left is the DataLoader's own worker processes, which ``os._exit`` would
+    # otherwise orphan into the container the system layer snapshots.
+    _terminate_children()
 
     log("Exiting for migration.")
 

@@ -42,11 +42,13 @@ container it belongs to:
     kubectl logs deploy/fluidcr-api -n anhvt-cr
 """
 
+import hmac
+import os
 import sys
 import threading
 from typing import Annotated, Any, Dict, Optional, Sequence, Set
 
-from fastapi import Body, FastAPI, HTTPException, Path, Query, Request
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Path, Query, Request
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
@@ -77,6 +79,19 @@ TRUTHY = {"1", "true", "t", "yes", "y", "on"}
 # checkpointed is a race over the same pod.
 _LOCK = threading.Lock()
 _RUNNING: Set[str] = set()
+
+# A shared secret the caller sends as `Authorization: Bearer <token>`. Left
+# unset, both routes stay open, as the manual curl round trip expects; set it
+# whenever the API is reachable by anything other than its operator.
+AUTH_TOKEN = os.environ.get("FLUIDCR_API_AUTH_TOKEN", "")
+
+
+def _authorized(authorization: Annotated[str, Header()] = "") -> None:
+    if not AUTH_TOKEN:
+        return
+    scheme, _, token = authorization.partition(" ")
+    if scheme.lower() != "bearer" or not hmac.compare_digest(token.strip(), AUTH_TOKEN):
+        raise HTTPException(status_code=401, detail="missing or wrong bearer token")
 
 
 class CheckpointResult(BaseModel):
@@ -132,6 +147,7 @@ class RestoreResult(BaseModel):
 @app.post(
     "/api/v1/vscode/checkpoint/{namespace}/{pod}/{container}",
     response_model=CheckpointResult,
+    dependencies=[Depends(_authorized)],
     responses={500: {"model": CheckpointResult, "description": "The round failed."}},
 )
 def checkpoint_container(
@@ -169,6 +185,7 @@ def checkpoint_container(
 @app.post(
     RESTORE_PATH + "/{namespace}/{pod}/{container}",
     response_model=RestoreResult,
+    dependencies=[Depends(_authorized)],
     responses={
         409: {
             "model": RestoreResult,

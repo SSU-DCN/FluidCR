@@ -1,0 +1,17 @@
+# kubectl apply -k deploy/archive-stager
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: fluidcr-system
+
+resources:
+  - daemonset.yaml
+
+# Generated from the script itself, as deploy/archive-janitor does, so the
+# manifest and archive_stager.py (covered by tests/test_archive_stager.py) cannot drift.
+configMapGenerator:
+  - name: fluidcr-archive-stager
+    files:
+      - archive_stager.py
+
+generatorOptions:
+  disableNameSuffixHash: true

@@ -337,3 +337,34 @@ def test_a_missing_token_file_says_where_it_looked(monkeypatch, tmp_path):
 
     with pytest.raises(RuntimeError, match="cannot read the service account token"):
         kube.service_account_token()
+
+
+def test_no_token_configured_leaves_the_routes_open(client, cluster, monkeypatch):
+    monkeypatch.setattr(main, "AUTH_TOKEN", "")
+
+    assert client.post(URL).status_code == 200
+
+
+@pytest.mark.parametrize("header", [None, "Bearer wrong", "Basic s3cret", "s3cret"])
+def test_a_configured_token_refuses_every_other_caller(client, cluster, monkeypatch, header):
+    monkeypatch.setattr(main, "AUTH_TOKEN", "s3cret")
+    headers = {"Authorization": header} if header else {}
+
+    for url in (URL, RESTORE_URL):
+        response = client.post(url, headers=headers, json=CHECKPOINT_ANSWER)
+        assert response.status_code == 401
+    assert cluster.commands == []
+
+
+def test_a_configured_token_admits_its_bearer(client, cluster, monkeypatch):
+    monkeypatch.setattr(main, "AUTH_TOKEN", "s3cret")
+
+    response = client.post(URL, headers={"Authorization": "Bearer s3cret"})
+
+    assert response.status_code == 200
+
+
+def test_healthz_needs_no_token(client, monkeypatch):
+    monkeypatch.setattr(main, "AUTH_TOKEN", "s3cret")
+
+    assert client.get("/healthz").status_code == 200

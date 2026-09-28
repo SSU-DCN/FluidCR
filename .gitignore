@@ -3,6 +3,7 @@ dist
 *.egg-info/
 .pytest_cache/
 *.pid
+.claude/
 
 # live pod snapshots containing real CODER_AGENT_TOKEN values
 examples/coder/pod-godebug.yaml

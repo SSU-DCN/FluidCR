@@ -6,8 +6,10 @@ the ``fluidcr-launcher`` console script entrypoint.
 """
 
 import os
+import signal
 import subprocess
 import sys
+import threading
 import time
 from typing import Dict, List, Optional
 
@@ -37,6 +39,18 @@ _PAYLOAD_DIR: str = os.path.dirname(os.path.abspath(__file__))
 
 # Global debug flag controlled by the ``--debug`` CLI option.
 DEBUG: bool = False
+
+# Exit status when the Launcher is stopped by SIGTERM or SIGINT, following the
+# shell convention of 128 plus the signal number.
+TERMINATED_EXIT_CODE: int = 143
+
+# Set by the termination handler; checked by the wait loop and after each
+# Worker exit so the Launcher stops instead of spawning another Worker.
+_terminate = threading.Event()
+_terminate_signal: int = 0
+
+# The running Worker, if any, so the termination handler can forward to it.
+_worker: Optional[subprocess.Popen] = None
 
 
 # ---------------------------------------------------------------------------
@@ -87,10 +101,48 @@ def _create_lock() -> None:
             fh.write(str(os.getpid()))
 
 
-def _wait_for_lock_removal() -> None:
-    """Block until the external controller removes the lock file."""
+def _handle_termination(signum: int, _frame) -> None:
+    """Stop the Launcher on SIGTERM or SIGINT.
+
+    In a container the Launcher is usually process 1 of its PID namespace, and
+    the kernel discards signals for which process 1 has no handler instead of
+    applying the default action. Without this handler a pod delete therefore
+    waits out the whole termination grace period before SIGKILL arrives.
+
+    A running Worker receives the same signal, so a shutdown reaches the
+    training script as it would without the Launcher in between. A parked
+    Launcher (Worker gone, lock file present) exits right away. Only a flag is
+    set here; the wait loop and the main loop act on it, and CRIU restores
+    signal dispositions, so a restored Launcher keeps the handler.
+    """
+    global _terminate_signal
+    _terminate_signal = signum
+    _terminate.set()
+    worker = _worker
+    if worker is not None and worker.poll() is None:
+        try:
+            worker.send_signal(signum)
+        except ProcessLookupError:
+            pass
+
+
+def _install_termination_handlers() -> None:
+    """Register the SIGTERM and SIGINT handler (main thread only)."""
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, _handle_termination)
+
+
+def _wait_for_lock_removal() -> bool:
+    """Block until the controller removes the lock file.
+
+    Returns ``False`` if a termination signal arrived first. ``Event.wait``
+    rather than ``time.sleep`` so the signal ends the wait immediately instead
+    of after the poll interval.
+    """
     while os.path.exists(LOCK_PATH):
-        time.sleep(POLL_INTERVAL)
+        if _terminate.wait(POLL_INTERVAL):
+            return False
+    return not _terminate.is_set()
 
 
 def _slurp_checkpoint() -> Optional[bytes]:
@@ -121,12 +173,15 @@ def _flush_checkpoint(buf: bytes) -> None:
 def _spawn_worker(command: List[str], env: Dict[str, str]) -> int:
     """Spawn the user command and return its exit code."""
     _log(f"[Launcher] Spawning: {' '.join(command)}")
+    global _worker
     launcher_pid = os.getpid()
     proc = subprocess.Popen(command, env=env)
+    _worker = proc
     register_worker_pid(launcher_pid, proc.pid)
     try:
         proc.wait()
     finally:
+        _worker = None
         unregister_worker_pid(launcher_pid)
     return proc.returncode
 
@@ -144,6 +199,7 @@ def main(command: List[str]) -> int:
     # one Launcher is active. If the port is already in use we assume another
     # instance has started it.
     ensure_api_server_started()
+    _install_termination_handlers()
 
     env = _build_env()
     iteration = 0
@@ -161,6 +217,10 @@ def main(command: List[str]) -> int:
         rc = _spawn_worker(command, env)
         _log(f"[Launcher] Worker exited with code {rc}")
 
+        if _terminate.is_set():
+            _log(f"[Launcher] Stopped by signal {_terminate_signal} while the Worker ran.")
+            return TERMINATED_EXIT_CODE
+
         if rc == 0:
             _log("[Launcher] Training complete.")
             return 0
@@ -173,7 +233,9 @@ def main(command: List[str]) -> int:
             _create_lock()
             _log(f"[Launcher] Lock at {LOCK_PATH}. Waiting for controller...")
 
-            _wait_for_lock_removal()
+            if not _wait_for_lock_removal():
+                _log(f"[Launcher] Stopped by signal {_terminate_signal} while parked.")
+                return TERMINATED_EXIT_CODE
             _log("[Launcher] Snapshot complete. Resuming...")
             continue
 

@@ -13,7 +13,12 @@ import threading
 import time
 from typing import Dict, List, Optional
 
-from fluidcr.ctrl import ensure_api_server_started, register_worker_pid, unregister_worker_pid
+from fluidcr.ctrl import (
+    ensure_api_server_started,
+    lock_file_name,
+    register_worker_pid,
+    unregister_worker_pid,
+)
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -31,8 +36,14 @@ if _EXPLICIT_PATH:
 else:
     CHECKPOINT_PATH = os.path.join(_BASE_DIR, str(os.getpid()), "latest.pt")
 
-# Lock file always lives next to the checkpoint.
-LOCK_PATH: str = os.path.join(os.path.dirname(CHECKPOINT_PATH), "lock")
+# Lock file always lives next to the checkpoint, named per pod so that
+# several pods can share one checkpoint directory (see ``lock_file_name``).
+LOCK_PATH: str = os.path.join(os.path.dirname(CHECKPOINT_PATH), lock_file_name())
+
+# When the checkpoint directory outlives the pod (a hostPath or a persistent
+# volume claim) the file itself is the transport and the in-memory copy that
+# rides through a CRIU dump is never read. Set to ``1`` to skip buffering.
+PERSISTENT_CHECKPOINT: bool = os.environ.get("FLUIDCR_PERSISTENT_CHECKPOINT", "") == "1"
 
 # Directory that contains sitecustomize.py (this script lives beside it).
 _PAYLOAD_DIR: str = os.path.dirname(os.path.abspath(__file__))
@@ -145,6 +156,32 @@ def _wait_for_lock_removal() -> bool:
     return not _terminate.is_set()
 
 
+def _clear_stale_lock() -> None:
+    """Remove a lock file left behind by a previous Launcher instance.
+
+    A lock is only meaningful while the Launcher that wrote it is blocked in
+    ``_wait_for_lock_removal``. When the checkpoint directory outlives the
+    container (a hostPath or persistent volume instead of an emptyDir), a
+    fresh Launcher can find a lock written by a pod that no longer exists.
+    Left in place, the next ``fluidcr-ctrl checkpoint`` would see the lock
+    immediately and report ``checkpoint-ready`` before the Worker has saved
+    anything, so an external controller could tear the pod down mid-save.
+
+    The lock name carries this pod's hostname, so the file found here can
+    only have been written by an earlier pod of the same name, which cannot
+    still exist; locks of other pods sharing the directory are never touched.
+
+    Only a fresh start reaches this code: a Launcher restored by CRIU resumes
+    inside ``_wait_for_lock_removal`` and never re-enters ``main``.
+    """
+    if os.path.exists(LOCK_PATH):
+        _log(f"[Launcher] Removing stale lock at {LOCK_PATH}.")
+        try:
+            os.remove(LOCK_PATH)
+        except FileNotFoundError:
+            pass
+
+
 def _slurp_checkpoint() -> Optional[bytes]:
     """Read the checkpoint into heap memory (survives CRIU)."""
     if not os.path.isfile(CHECKPOINT_PATH):
@@ -201,6 +238,10 @@ def main(command: List[str]) -> int:
     ensure_api_server_started()
     _install_termination_handlers()
 
+    # A checkpoint directory on persistent storage can carry a lock from a
+    # previous pod; it must not be mistaken for this Launcher's own.
+    _clear_stale_lock()
+
     env = _build_env()
     iteration = 0
     checkpoint_buffer: Optional[bytes] = None
@@ -228,7 +269,10 @@ def main(command: List[str]) -> int:
         if rc == SNAPSHOT_EXIT_CODE:
             _log("[Launcher] Worker ready for snapshot.")
 
-            checkpoint_buffer = _slurp_checkpoint()
+            if PERSISTENT_CHECKPOINT:
+                _log("[Launcher] Persistent checkpoint storage; not buffering.")
+            else:
+                checkpoint_buffer = _slurp_checkpoint()
 
             _create_lock()
             _log(f"[Launcher] Lock at {LOCK_PATH}. Waiting for controller...")

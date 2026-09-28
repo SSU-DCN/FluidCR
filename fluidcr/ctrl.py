@@ -6,7 +6,7 @@ This module provides:
 - ``fluidcr-ctrl`` CLI with:
   - ``checkpoint`` subcommand to send SIGUSR1 to target PIDs or all
     GPU-using worker PIDs registered by running Launcher instances.
-  - ``resume`` subcommand to remove lock files under ``/checkpoint/<PPID>/lock``
+  - ``resume`` subcommand to remove lock files under ``/checkpoint/<PPID>/lock*``
     for specific PPIDs or for all pending checkpoints.
 - A lightweight HTTP server that exposes the same actions for external
   controllers to call via REST. The server is intended to run *inside* the
@@ -18,6 +18,7 @@ This module provides:
 
 import argparse
 import glob
+import socket
 import json
 import os
 import signal
@@ -221,18 +222,35 @@ def _wait_for_parent_locks(parent_pids: List[int]) -> Dict[int, str]:
     return statuses
 
 
+def lock_file_name() -> str:
+    """Return the name of the Launcher's lock file.
+
+    The lock lives next to the checkpoint. On storage private to one pod (an
+    ``emptyDir``) any fixed name works, but on storage shared by several pods
+    a fixed name lets one Launcher find, and remove, another Launcher's lock.
+    The name therefore carries the pod's hostname, which Kubernetes keeps
+    unique within a namespace, so a Launcher only ever touches its own lock
+    and a stale lock can only come from an earlier pod of the same name.
+    ``FLUIDCR_LOCK_NAME`` overrides it.
+    """
+    name = os.environ.get("FLUIDCR_LOCK_NAME", "")
+    if name:
+        return name
+    return f"lock.{socket.gethostname()}"
+
+
 def _lock_path_for_ppid(ppid: int) -> str:
     """Return the lock file path for a given parent PID.
 
     Mirrors the Launcher's logic in [launcher.py]: when ``FLUIDCR_CHECKPOINT_PATH``
     is set explicitly (e.g. for distributed training where each rank uses a
     different path on shared storage), the lock lives next to the checkpoint
-    file, NOT at ``/checkpoint/<launcher_pid>/lock``.
+    file, NOT at ``/checkpoint/<launcher_pid>/<lock>``.
     """
     explicit_path = os.environ.get("FLUIDCR_CHECKPOINT_PATH", "")
     if explicit_path:
-        return os.path.join(os.path.dirname(explicit_path), "lock")
-    return os.path.join(_BASE_DIR, str(ppid), "lock")
+        return os.path.join(os.path.dirname(explicit_path), lock_file_name())
+    return os.path.join(_BASE_DIR, str(ppid), lock_file_name())
 
 
 def checkpoint_pids(
@@ -319,10 +337,11 @@ def pending_lock_paths() -> List[str]:
     """Return absolute path of every checkpoint lock file currently present.
 
     Works regardless of how the lock directory is named: a PID
-    (``/checkpoint/1234/lock``) in single-pod mode, or a rank label
-    (``/checkpoint/rank0/lock``) in distributed mode.
+    (``/checkpoint/1234/lock.<host>``) in single-pod mode, or a rank label
+    (``/checkpoint/rank0/lock.<host>``) in distributed mode. Matches the
+    legacy plain ``lock`` as well as the pod-scoped ``lock.<hostname>``.
     """
-    pattern = os.path.join(_BASE_DIR, "*", "lock")
+    pattern = os.path.join(_BASE_DIR, "*", "lock*")
     return sorted(glob.glob(pattern))
 
 
@@ -352,7 +371,7 @@ def resume_ppids(ppids: List[int]) -> Dict[int, str]:
     """
     results: Dict[int, str] = {}
     for ppid in ppids:
-        lock_path = os.path.join(_BASE_DIR, str(ppid), "lock")
+        lock_path = os.path.join(_BASE_DIR, str(ppid), lock_file_name())
         if not os.path.exists(lock_path):
             results[ppid] = "no-lock"
             continue
@@ -615,7 +634,7 @@ def main_cli(argv: Optional[List[str]] = None) -> int:
         if args.all:
             results = resume_all_pending()
             if not results:
-                print(f"No pending checkpoint locks under {_BASE_DIR}/*/lock.")
+                print(f"No pending checkpoint locks under {_BASE_DIR}/*/lock*.")
                 return 0
             for path, status in results.items():
                 print(f"{path}: {status}")

@@ -27,6 +27,8 @@ spec:
       claims:
         - name: shared-ts-gpu
     env:
+      - name: PATH
+        value: "/home/ray/anaconda3/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/nvidia/bin"
       - name: OMP_NUM_THREADS
         value: "1"
       ###

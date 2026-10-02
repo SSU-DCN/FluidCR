@@ -2,3 +2,7 @@ __pycache__/
 dist
 *.egg-info/
 .pytest_cache/
+
+# work-in-progress from anhvt-op branch, not part of notebook branch
+examples/coder/
+examples/vscode-server/

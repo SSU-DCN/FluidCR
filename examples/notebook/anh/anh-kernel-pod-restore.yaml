@@ -1,0 +1,71 @@
+# Restore of the standalone notebook-mode pod (examples/notebook/anh/anh-kernel-pod.yaml).
+#
+# Source checkpoint, taken with:
+#   kubectl -n fluidcr-notebook exec fluidcr-notebook-demo -- fluidcr-ctrl checkpoint --all
+#   ./examples/notebook/checkpoint-pod-notebook.sh
+#   -> /var/lib/kubelet/checkpoints/checkpoint-fluidcr-notebook-demo_fluidcr-notebook-notebook-2026-09-28T23:53:06+09:00.tar
+#
+# Rules this manifest follows:
+#   - the annotation key must end with the CONTAINER name of the checkpoint
+#     ("notebook"), and the container below must keep that same name;
+#   - the tar lives in the kubelet checkpoint dir of the node that took it, so
+#     the pod is pinned to that node with a nodeSelector;
+#   - the pod keeps fluidcr.dcnlab.com/inject so the webhook reproduces the
+#     /opt/fluidcr payload mount and the /checkpoint volume. Without them CRIU
+#     fails with "Missing bind mounts during restore from path: /opt/fluidcr"
+#     -> "criu failed: type RESTORE errno 0". Notebook mode does not rewrap the
+#     entrypoint, so re-injection is harmless on restore.
+#
+# The source pod does not have to be deleted first: the names, container IDs and
+# network namespaces are distinct, and containerPort is not a hostPort. Delete it
+# only to free its GPU, or once /checkpoint is backed by a PVC shared with this
+# pod, where both kernels would write the same latest.pt.
+#
+# Usage:
+#   kubectl apply -f examples/notebook/anh/anh-kernel-pod-restore.yaml
+#   kubectl exec -n fluidcr-notebook fluidcr-notebook-restored -- fluidcr-ctrl resume --all
+#   # http://<node-ip>:30888/lab?token=fluidcr keeps working: the Service in
+#   # anh-kernel-service.yaml selects this pod by the same label as the source.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: fluidcr-notebook-restored
+  namespace: fluidcr-notebook
+  labels:
+    # Same label as the source pod, so anh-kernel-service.yaml follows the
+    # migration without being re-applied.
+    app: fluidcr-notebook
+  annotations:
+    checkpoint-restore.crio.io/notebook: "/var/lib/kubelet/checkpoints/checkpoint-fluidcr-notebook-demo_fluidcr-notebook-notebook-2026-10-01T13:56:21+09:00.tar"
+    fluidcr.dcnlab.com/inject: "true"
+    fluidcr.dcnlab.com/mode: "notebook"
+    fluidcr.dcnlab.com/checkpoint-claim: "fluidcr-notebook-checkpoint"
+spec:
+  # The checkpoint tar is node-local. Change this to the node that produced it.
+  #
+  # nodeSelector, not nodeName: the HAMi webhook turns nvidia.com/gpu into a DRA
+  # ResourceClaim, and only kube-scheduler allocates it and adds the pod to the
+  # claim's status.reservedFor. A pod carrying spec.nodeName skips scheduling, so
+  # the claim stays pending and kubelet rejects the pod with
+  # "is not allowed to use ResourceClaim".
+  nodeSelector:
+    kubernetes.io/hostname: gpu-1
+  restartPolicy: Never
+  containers:
+    - name: notebook
+      # Must match the checkpointed container: CRI-O restores the rootfs diff
+      # from the tar on top of this image.
+      image: 192.168.40.246:30080/anhvt/kernel-huggingface-gpu:3.2.3-cu128
+      imagePullPolicy: IfNotPresent
+      # No command: the process tree comes back from the CRIU image, the
+      # entrypoint is never re-executed.
+      # Informational only -- the entrypoint is not re-executed, so the restored
+      # jupyter listens on whatever the checkpoint captured, which is 8888.
+      ports:
+        - containerPort: 8888
+          name: http
+      resources:
+        limits:
+          nvidia.com/gpu: 1
+        requests:
+          nvidia.com/gpu: 1

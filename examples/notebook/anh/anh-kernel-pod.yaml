@@ -1,0 +1,85 @@
+# Standalone notebook-mode pod, for verifying FluidCR without Enterprise Gateway.
+#
+# Runs a plain Jupyter kernel container. The webhook injects the payload and
+# /checkpoint but leaves the entrypoint alone, so the kernel stays CPU-only and
+# migratable; GPU work runs in the worker that %%fluidcr starts.
+#
+# The namespace lives in examples/notebook/anh/anh-namespace.yaml.
+#
+# Usage:
+#   kubectl apply -f examples/notebook/anh/anh-namespace.yaml
+#   kubectl apply -f examples/notebook/anh/anh-kernel-service.yaml
+#   kubectl apply -f examples/notebook/anh/anh-kernel-pod.yaml
+#   # open http://<node-ip>:30888/lab?token=fluidcr -- the Service selects this
+#   # pod and the restored one by label, so the URL survives the migration and
+#   # no port-forward is needed. Then, in the first cell:
+#   #   %load_ext fluidcr.notebook
+#   #   %fluidcr status
+#
+# Trigger a migration once a training cell is running:
+#   kubectl exec -n fluidcr-notebook fluidcr-notebook-demo -- fluidcr-ctrl checkpoint --all
+#   # snapshot/restore the container via CRI-O + CRIU, then:
+#   kubectl exec -n fluidcr-notebook fluidcr-notebook-demo -- fluidcr-ctrl resume --all
+#
+# Or drive the whole flow with the operator:
+#   apiVersion: fluidcr.dcnlab.com/v1alpha1, kind: FluidCRMigration
+# The operator needs no notebook-specific configuration: it discovers pods by the
+# fluidcr.dcnlab.com/injected annotation and calls the in-pod /checkpoint API,
+# which signals the registered GPU worker.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: fluidcr-notebook-demo
+  namespace: fluidcr-notebook
+  labels:
+    # Selected by anh-kernel-service.yaml. The restore pod carries the same
+    # label, so the NodePort URL does not change across a migration.
+    app: fluidcr-notebook
+  annotations:
+    fluidcr.dcnlab.com/inject: "true"
+    fluidcr.dcnlab.com/mode: "notebook"
+    fluidcr.dcnlab.com/checkpoint-claim: "fluidcr-notebook-checkpoint"
+spec:
+  # The kubelet checkpoint tar is written to the node that runs this pod, and the
+  # restore pod has to be pinned to that same node, so pin this one explicitly.
+  # nodeSelector, not nodeName: a pod carrying spec.nodeName skips kube-scheduler
+  # and its DRA ResourceClaim is then never allocated.
+  nodeSelector:
+    kubernetes.io/hostname: gpu-1
+  restartPolicy: Never
+  containers:
+    - name: notebook
+      # Any image with jupyter and torch. The payload is injected, so FluidCR
+      # does not need to be baked in.
+      image: 192.168.40.246:30080/anhvt/kernel-huggingface-gpu:3.2.3-cu128
+      command:
+        - jupyter
+        - lab
+        - --ip=0.0.0.0
+        - --port=8888
+        - --no-browser
+        - --ServerApp.token=fluidcr
+        # Keep the notebook trust store out of the filesystem.
+        #
+        # nbformat signs every notebook it loads or saves into an sqlite file
+        # (~/.local/share/jupyter/nbsignatures.db). CRIU captures and restores the
+        # POSIX locks that connection holds, so a checkpoint taken while sqlite
+        # held its RESERVED byte comes back with a lock no one can clear: the
+        # restored server then fails every notebook load with
+        # "sqlite3.OperationalError: attempt to write a readonly database"
+        # ("File Load Error ... Unhandled error" in JupyterLab), and any other
+        # process gets "database is locked".
+        #
+        # ":memory:" is nbformat's supported way to disable that sqlite file.
+        # Notebooks come back untrusted, which only affects rendering of stored
+        # HTML/JS output.
+        # Quoted: a bare scalar ending in ":" would parse as a YAML mapping key.
+        - "--NotebookNotary.db_file=:memory:"
+      ports:
+        - containerPort: 8888
+          name: http
+      resources:
+        limits:
+          nvidia.com/gpu: 1
+        requests:
+          nvidia.com/gpu: 1

@@ -1,0 +1,28 @@
+# Shared checkpoint storage for the notebook migration test.
+#
+# Required for the CRIU path, not optional. Without this PVC the webhook mounts
+# an emptyDir at /checkpoint (see ensureCheckpointVolume in
+# webhook/internal/inject/mutate.go). An emptyDir belongs to a pod UID, so the
+# restored pod gets a fresh empty one and the worker state written before the
+# dump (/checkpoint/notebook/latest.pt) is gone. The kernel comes back from the
+# CRIU image but `fluidcr-ctrl resume` has nothing to rebuild the GPU state from.
+#
+# nfs-csi, not the cluster default: the default storage class is backed by a
+# provisioner on gpu-3, and ReadWriteMany is what lets the source and restored
+# pod mount the same volume at once (and a future cross-node restore work at
+# all).
+#
+# Usage:
+#   kubectl apply -f examples/notebook/anh/anh-checkpoint-pvc.yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: fluidcr-notebook-checkpoint
+  namespace: fluidcr-notebook
+spec:
+  storageClassName: nfs-csi
+  accessModes:
+    - ReadWriteMany
+  resources:
+    requests:
+      storage: 5Gi

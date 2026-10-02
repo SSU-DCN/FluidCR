@@ -1,0 +1,37 @@
+# Stable entry point for the notebook pod, so the migration needs no
+# kubectl port-forward.
+#
+# port-forward is a kubectl client feature: nothing in a Pod spec can request
+# it, and the tunnel dies with the pod it was opened against. Step 6 of the
+# runbook deletes the source pod, so a forwarded session has to be re-opened by
+# hand every cycle. A Service selects by label instead, so it follows the pod
+# across the migration without being touched.
+#
+# Both anh-kernel-pod.yaml and anh-kernel-pod-restore.yaml carry
+# app: fluidcr-notebook. They are never Ready at the same time -- the runbook
+# deletes the source pod before creating the restored one -- so the Service has
+# exactly one endpoint throughout. Running both at once would load-balance the
+# browser between two kernels.
+#
+# Usage:
+#   kubectl apply -f examples/notebook/anh/anh-kernel-service.yaml
+#   # then open http://<node-ip>:30888/lab?token=fluidcr
+apiVersion: v1
+kind: Service
+metadata:
+  name: fluidcr-notebook
+  namespace: fluidcr-notebook
+spec:
+  type: NodePort
+  selector:
+    app: fluidcr-notebook
+  ports:
+    - name: http
+      port: 8888
+      # The port jupyter actually listens on in both pods. The restore manifest
+      # declares its containerPort for documentation only; targetPort is what
+      # kube-proxy uses.
+      targetPort: 8888
+      # Fixed rather than allocated, so the URL can be written down. Change it
+      # if 30888 is taken on the cluster.
+      nodePort: 30888

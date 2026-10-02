@@ -1,0 +1,12 @@
+# Namespace for the standalone notebook-mode examples.
+#
+# Apply this before the kernel or restore pod:
+#   kubectl apply -f examples/notebook/anh-namespace.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: fluidcr-notebook
+  labels:
+    # Not strictly needed -- the example pods opt in by annotation -- but it
+    # lets other pods in this namespace be injected without per-pod annotations.
+    fluidcr.dcnlab.com/injection: enabled

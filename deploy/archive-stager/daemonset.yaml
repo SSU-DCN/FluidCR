@@ -29,9 +29,21 @@ spec:
         app: fluidcr-archive-stager
     spec:
       # Every node that can run a checkpointed pod needs one; archives are
-      # written on whichever node that is.
+      # written on whichever node that is. Tolerating every taint keeps it on
+      # tainted GPU nodes; the affinity keeps it off control-plane nodes,
+      # which run no workloads and usually lack the shared checkpoint mount
+      # (the pod would sit Pending there on the hostPath type check).
       tolerations:
         - operator: Exists
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: node-role.kubernetes.io/control-plane
+                    operator: DoesNotExist
+                  - key: node-role.kubernetes.io/master
+                    operator: DoesNotExist
       containers:
         - name: stager
           image: python:3.12-alpine

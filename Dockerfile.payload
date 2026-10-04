@@ -2,6 +2,7 @@
 # for the injected init container. Contains no PyTorch -- torch lives in the
 # user's training image. The injected init container only runs:
 #   cp -a /opt/fluidcr/. /fluidcr/
+# It also carries the VS Code UI under /opt/fluidcr/vscode-ui (see below).
 #
 # Build stage installs FluidCR into a relocatable prefix at /opt/fluidcr,
 # rewrites the console-script shebangs to be portable, and precompiles the
@@ -18,3 +19,8 @@ RUN python -m pip install --no-cache-dir --target=/opt/fluidcr /src \
 
 FROM busybox:1.36
 COPY --from=build /opt/fluidcr /opt/fluidcr
+# The VS Code panel buttons and the extension behind them
+# (examples/vscode-server/ui), for platforms that install them into a
+# code-server tree from this image rather than from a repository checkout.
+# Install with: sh /opt/fluidcr/vscode-ui/install.sh <code-server prefix>
+COPY examples/vscode-server/ui /opt/fluidcr/vscode-ui

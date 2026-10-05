@@ -16,7 +16,7 @@ spec:
             # framebuffer. Raise or lower these to test different splits.
             capacity:
               requests:
-                cores: "30"
+                cores: "40"
                 memory: 16Gi
             selectors:
               - cel:

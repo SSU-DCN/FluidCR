@@ -36,35 +36,44 @@ HTML="$TARGET_DIR/workbench.html"
 cp "$SRC_DIR/fluidcr-panel.js" "$TARGET_DIR/fluidcr-panel.js"
 echo "install: panel script -> $TARGET_DIR/fluidcr-panel.js"
 
-if grep -q 'fluidcr-panel.js' "$HTML"; then
-  echo "install: loader already present in $HTML"
-  exit 0
+# Keep one pristine copy, and always patch from it: re-running replaces a
+# loader written by an older version of this script instead of stacking a
+# second one on top.
+if [ -f "$HTML.orig" ]; then
+  cp "$HTML.orig" "$HTML"
+else
+  cp "$HTML" "$HTML.orig"
 fi
 
-# Keep one pristine copy so the patch can be reverted without reinstalling.
-[ -f "$HTML.orig" ] || cp "$HTML" "$HTML.orig"
+# Static assets are served with max-age=31536000, so the version query string
+# (the panel script's own mtime) is what makes a reinstalled fluidcr-panel.js
+# load on a plain refresh.
+VERSION="$(date -r "$TARGET_DIR/fluidcr-panel.js" +%s 2>/dev/null || date +%s)"
 
-python3 - "$HTML" <<'PYEOF'
+python3 - "$HTML" "$VERSION" <<'PYEOF'
+import re
 import sys
 
-path = sys.argv[1]
+path, version = sys.argv[1], sys.argv[2]
 with open(path, encoding='utf-8') as fh:
     html = fh.read()
 
-# The nonce placeholder is substituted per request by the VS Code web server,
-# which is what satisfies the script-src CSP directive. Static assets are
-# served with max-age=31536000, so the cache-busting query string is what makes
-# an edited fluidcr-panel.js actually reload on a plain refresh.
-loader = """	<!-- FluidCR panel buttons -->
-	<script nonce="{{WORKBENCH_SCRIPT_NONCE}}">
-		(function () {
-			var base = document.getElementById('vscode-workbench-web-base-url').getAttribute('data-settings');
-			var el = document.createElement('script');
-			el.src = new URL(base + '/out/vs/code/browser/workbench/fluidcr-panel.js?v=' + Date.now(), window.location).toString();
-			document.head.appendChild(el);
-		})();
-	</script>
-</html>"""
+# A plain external script, not an inline one. The page's Content-Security-
+# Policy allows scripts from its own origin ('self') in every code-server
+# version, but allows inline scripts only with a nonce or hash whose form
+# changes between versions: code-server 4.136 substitutes a per-request
+# {{WORKBENCH_SCRIPT_NONCE}}, while 4.131 has a fixed nonce and hashes and
+# leaves that placeholder unexpanded, so an inline loader is blocked there.
+#
+# The script's URL is taken from the tag the page loads its own workbench.js
+# with, so it carries whatever base-URL placeholder this version's server
+# expands (and works under a reverse-proxy path prefix the same way).
+match = re.search(r'<script[^>]*\ssrc="([^"]*/)workbench\.js"', html)
+if not match:
+    raise SystemExit('install: no workbench.js <script> tag found in %s' % path)
+
+loader = '\t<!-- FluidCR panel buttons -->\n\t<script src="%sfluidcr-panel.js?v=%s"></script>\n</html>' % (
+    match.group(1), version)
 
 if '</html>' not in html:
     raise SystemExit('install: no </html> in %s' % path)

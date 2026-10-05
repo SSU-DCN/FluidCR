@@ -20,7 +20,7 @@ spec:
       - name: webhook
         image: docker.io/lehuannhatrang/fluidcr-webhook:v0.2
         args:
-        - --payload-image=docker.io/lehuannhatrang/fluidcr-payload:v0.2
+        - --payload-image=docker.io/anhvtssu/fluidcr-payload:v0.3.5
         - --port=9443
         - --cert-dir=/tmp/k8s-webhook-server/serving-certs
         ports:

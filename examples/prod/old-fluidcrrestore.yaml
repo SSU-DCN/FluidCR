@@ -1,0 +1,79 @@
+apiVersion: fluidcr.dcnlab.com/v1alpha1
+kind: FluidCRRestore
+metadata:
+  name: restore-train-pip
+  namespace: fluidcr-demo
+spec:
+  archive:
+    path: /var/lib/kubelet/checkpoints/checkpoint-fluidcr-train-pip_fluidcr-demo-trainer-2026-08-20T13:31:58+09:00.tar
+    # container: trainer   # auto-resolved while the template has one container,
+    #                      # or read from the fluidcr.dcnlab.com/container annotation
+
+  # The pod to create. Defaults to this resource's own name.
+  podName: fluidcr-restore-demo
+  template:
+    metadata:
+      labels:
+        app: fluidcr-train-pip
+    spec:
+      runtimeClassName: nvidia-cdi
+      restartPolicy: Never
+      # This is the point of restoring somewhere else: the same process comes
+      # back holding a different claim.
+      resourceClaims:
+        - name: shared-ts-gpu
+          resourceClaimName: shared-time-slicing-gpu-restore
+      containers:
+        - name: trainer
+          image: anhvtssu/raytrain_base:v8
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              echo "--> Installing dependencies..."
+              python -m pip install --upgrade pip;
+              pip install /checkpoint/dist/fluidcr-*.whl transformers==4.18.0;
+
+              echo "--> Starting FluidCR Launcher (PyPI)..."
+              exec fluidcr-launcher --debug python -u /workspace/train.py
+          resources:
+            claims:
+              - name: shared-ts-gpu
+          env:
+            - name: OMP_NUM_THREADS
+              value: "1"
+            ###
+            # - name: GLIBC_TUNABLES
+            #   value: "glibc.cpu.hwcaps=-AVX512F,-AVX512BW,-AVX512CD,-AVX512DQ,-AVX512VL,-AVX512_VBMI,-AVX512_VBMI2,-AVX512_VNNI,-AVX512_BITALG,-AVX512_VPOPCNTDQ,-AVX512_IFMA,-AVX512_BF16,-AVX512_FP16"
+            # - name: ATEN_CPU_CAPABILITY
+            #   value: "avx2"
+            # - name: MKL_ENABLE_INSTRUCTIONS
+            #   value: "AVX2"
+            # - name: OPENBLAS_CORETYPE
+            #   value: "Haswell"
+            # - name: NPY_DISABLE_CPU_FEATURES
+            #   value: "AVX512F AVX512CD AVX512_SKX AVX512_CLX AVX512_CNL AVX512_ICL"
+            ###
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+            - name: checkpoint-storage
+              mountPath: /checkpoint
+      volumes:
+        - name: workspace
+          configMap:
+            name: train-script
+        - name: checkpoint-storage
+          persistentVolumeClaim:
+            claimName: fluidcr-checkpoint-shared
+
+  # Everything below is optional and carries the value shown as a CRD default.
+  #
+  # resume: true                 # release the checkpoint lock once the pod is
+  #                              # Ready. false leaves the restored process
+  #                              # parked for inspection; `fluidcr-ctrl resume
+  #                              # --all` from the pod finishes the job
+  # ctrlPort: 8298               # 0/unset reads FLUIDCR_CTRL_PORT from the template
+  # readyTimeoutSeconds: 900     # covers scheduling, image pull and the CRIU
+  #                              # restore itself
+  # resumeTimeoutSeconds: 300    # bounds the resume call

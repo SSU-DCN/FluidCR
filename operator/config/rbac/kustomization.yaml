@@ -25,4 +25,13 @@ resources:
 - fluidcrmigration_admin_role.yaml
 - fluidcrmigration_editor_role.yaml
 - fluidcrmigration_viewer_role.yaml
+- trainingcheckpoint_admin_role.yaml
+- trainingcheckpoint_editor_role.yaml
+- trainingcheckpoint_viewer_role.yaml
+- trainingrestore_admin_role.yaml
+- trainingrestore_editor_role.yaml
+- trainingrestore_viewer_role.yaml
+- trainingmigration_admin_role.yaml
+- trainingmigration_editor_role.yaml
+- trainingmigration_viewer_role.yaml
 

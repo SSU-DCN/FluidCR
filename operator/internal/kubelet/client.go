@@ -47,7 +47,7 @@ const (
 // Client calls the kubelet checkpoint API.
 type Client struct {
 	httpClient *http.Client
-	token      string
+	tokenPath  string
 	port       int
 }
 
@@ -61,20 +61,48 @@ type checkpointResponse struct {
 // service-account token. The kubelet serving certificate is not part of the
 // cluster trust chain, so TLS verification is skipped (mirrors the reference
 // CheckpointBackup controller).
+//
+// The token is validated here but NOT cached -- see bearerToken.
 func NewClient() (*Client, error) {
-	token, err := os.ReadFile(ServiceAccountTokenPath)
-	if err != nil {
-		return nil, fmt.Errorf("read service account token: %w", err)
-	}
-	return &Client{
+	c := &Client{
 		httpClient: &http.Client{
 			Transport: &http.Transport{
 				TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec // kubelet cert is not in the cluster trust chain
 			},
 		},
-		token: strings.TrimSpace(string(token)),
-		port:  DefaultKubeletPort,
-	}, nil
+		tokenPath: ServiceAccountTokenPath,
+		port:      DefaultKubeletPort,
+	}
+	// Fail at startup rather than at the first checkpoint, when a round is
+	// already half-declared and a 401 costs a rollback.
+	if _, err := c.bearerToken(); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// bearerToken reads the service-account token from disk on every call.
+//
+// Projected service-account tokens are short-lived and rotated in place: the
+// kubelet rewrites the file well before expiry, and the manager is expected to
+// re-read it. A token captured once at startup therefore works only until the
+// first rotation, after which every checkpoint fails with `401 Unauthorized` --
+// and it fails at the worst possible moment, after the ranks have already parked
+// and freed their GPUs. Reading a small local file costs nothing next to a CRIU
+// dump, so there is no reason to cache it.
+//
+// The same property is what makes local development workable: refreshing the
+// file is enough, with no manager restart.
+func (c *Client) bearerToken() (string, error) {
+	raw, err := os.ReadFile(c.tokenPath)
+	if err != nil {
+		return "", fmt.Errorf("read service account token %s: %w", c.tokenPath, err)
+	}
+	token := strings.TrimSpace(string(raw))
+	if token == "" {
+		return "", fmt.Errorf("service account token %s is empty", c.tokenPath)
+	}
+	return token, nil
 }
 
 // Checkpoint invokes POST /checkpoint/{namespace}/{pod}/{container} on the
@@ -90,6 +118,11 @@ func (c *Client) Checkpoint(ctx context.Context, hostIP, namespace, pod, contain
 	}
 	url := fmt.Sprintf("https://%s:%d/checkpoint/%s/%s/%s?timeout=%d", hostIP, c.port, namespace, pod, container, secs)
 
+	token, err := c.bearerToken()
+	if err != nil {
+		return "", err
+	}
+
 	reqCtx, cancel := context.WithTimeout(ctx, timeout+10*time.Second)
 	defer cancel()
 
@@ -97,7 +130,7 @@ func (c *Client) Checkpoint(ctx context.Context, hostIP, namespace, pod, contain
 	if err != nil {
 		return "", fmt.Errorf("build kubelet request: %w", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := c.httpClient.Do(req)

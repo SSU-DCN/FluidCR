@@ -1,0 +1,50 @@
+apiVersion: fluidcr.dcnlab.com/v1alpha1
+kind: FluidCRCheckpoint
+metadata:
+  name: train-whook-free-gpu
+  namespace: fluidcr-demo
+spec:
+  workloadRef:
+    apiVersion: v1
+    kind: Pod
+    name: fluidcr-train-pip-inject-whook
+    namespace: fluidcr-demo
+
+  # Deliberately not setting spec.container. The controller resolves it for you:
+  # spec.container, then the fluidcr.dcnlab.com/container annotation, then the
+  # pod's only container -- and this pod has one, `trainer`. The webhook does not
+  # change that: it adds fluidcr-inject as an INIT container, and only regular
+  # containers are counted.
+  #
+  # Set it when the pod grows a second container (a sidecar, a mesh proxy). Then
+  # neither the override nor the annotation exists, and the round fails with
+  # "has 2 containers and no ... annotation or spec.container override" rather
+  # than guessing which one holds the training process. Which container matters:
+  # it is the one `fluidcr-ctrl` is exec'd in, the one CRIU archives (an archive
+  # is of a container, not a pod), and the name a restore needs for its
+  # checkpoint-restore.crio.io/<container> annotation.
+  #
+  # container: trainer
+
+  # Everything below is optional and carries the value shown as a CRD default, so
+  # `kubectl get fluidcrcheckpoint <name> -o yaml` always shows what is in effect.
+  #
+  # appCheckpointTimeoutSeconds: 300   # bounds the `fluidcr-ctrl checkpoint
+  #                                    # --rank all` exec. The command signals and
+  #                                    # returns, so this is not the checkpoint's
+  #                                    # own budget -- parkTimeoutSeconds is.
+  # parkTimeoutSeconds: 900            # bounds the wait for the rank to save its
+  #                                    # state and release its GPU. Raise it for a
+  #                                    # large model on slow NFS; this is the one
+  #                                    # timeout that scales with model size.
+  # parkLockSlackSeconds: 60           # tolerance on the lock-age check, which is
+  #                                    # what stops a lock left over from an
+  #                                    # earlier round being read as this round's
+  #                                    # park. Absorbs NFS mtime granularity and
+  #                                    # node clock skew, not a slow checkpoint.
+  # kubeletTimeoutSeconds: 600         # bounds the kubelet CRIU dump
+  # teardownTimeoutSeconds: 300        # bounds the wait for the pod object to
+  #                                    # disappear. Expiring means the archive is
+  #                                    # fine but the GPU is still held -- usually
+  #                                    # a pod wedged in Terminating, which needs a
+  #                                    # look at the node rather than a longer wait

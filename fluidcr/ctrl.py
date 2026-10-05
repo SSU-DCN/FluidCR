@@ -78,7 +78,7 @@ def register_worker_pid(launcher_pid: int, worker_pid: int) -> None:
     """Record that *launcher_pid* is currently supervising *worker_pid*.
 
     Called by the Launcher each time it spawns (or respawns) a worker so
-    that ``fluidcr-ctrl checkpoint --all`` can discover active workers without
+    that ``fluidcr-ctrl checkpoint --rank`` can discover active workers without
     relying on external tools like ``nvidia-smi`` or ``lsof``.
     """
     os.makedirs(_WORKER_REGISTRY_DIR, exist_ok=True)
@@ -265,6 +265,14 @@ def checkpoint_pids(
     processes injected by virtual-GPU layers (e.g. HAMi) do not cause the
     wrong lock path to be polled.
     """
+    # ``--pid`` means a full checkpoint of the whole world; write an "all"
+    # manifest so a leftover partial manifest from an aborted round cannot make
+    # this trigger act as a partial migration (spec: --pid degrades to full).
+    from fluidcr.distributed import bump_generation, write_manifest
+
+    bump_generation()
+    write_manifest("all")
+
     results: Dict[int, str] = {}
     for pid in pids:
         try:
@@ -303,33 +311,49 @@ def checkpoint_pids(
     return results
 
 
-def checkpoint_all_gpu() -> Dict[int, str]:
-    """Discover all GPU-using worker PIDs from the registry and checkpoint them.
+def _parse_rank_spec(spec: str):
+    """Parse a --rank spec into the manifest target set.
 
-    Only workers that currently hold an open ``/dev/nvidia*`` file descriptor
-    are signalled.  Workers that are registered but not using a GPU are
-    reported as ``"skipped-no-gpu"`` so the caller can see they were
-    considered but intentionally excluded.
+    ``"all"`` (any case) -> the ``"all"`` sentinel; ``"1,2,3"`` -> ``[1, 2, 3]``.
+    Raises ValueError on an empty spec.
     """
+    s = spec.strip().lower()
+    if s == "all":
+        return "all"
+    ranks = [int(x) for x in spec.split(",") if x.strip() != ""]
+    if not ranks:
+        raise ValueError("empty --rank spec")
+    return ranks
+
+
+def checkpoint_ranks(targets) -> Dict[int, str]:
+    """Declare a coordinated action: write the manifest, then trigger it.
+
+    ``targets`` is the ``"all"`` sentinel or a list of rank ints. Advances the shared
+    generation and writes the manifest first (so every rank observes both), then
+    sends SIGUSR1 to the local GPU worker(s) as the trigger. The signal need only
+    reach one pod -- ``all_reduce`` propagates "pending" to the whole world and the
+    manifest decides roles.
+
+    Order matters: the generation must be on the PVC before any rank can act on the
+    trigger, or a survivor could rebuild its process group on the outgoing
+    generation's rendezvous keys.
+    """
+    from fluidcr.distributed import bump_generation, write_manifest
+
+    bump_generation()
+    write_manifest(targets)
     workers = registered_worker_pids()
-    if not workers:
-        return {}
-
-    gpu_pids: List[int] = []
-    skipped: Dict[int, str] = {}
-    worker_to_launcher: Dict[int, int] = {}
-    for launcher_pid, worker_pid in workers.items():
-        if _pid_uses_gpu(worker_pid):
-            gpu_pids.append(worker_pid)
-            worker_to_launcher[worker_pid] = launcher_pid
-        else:
-            skipped[worker_pid] = "skipped-no-gpu"
-
-    if not gpu_pids:
-        return skipped
-
-    results = checkpoint_pids(gpu_pids, worker_to_launcher=worker_to_launcher)
-    results.update(skipped)
+    results: Dict[int, str] = {}
+    for _launcher_pid, worker_pid in workers.items():
+        if not _pid_uses_gpu(worker_pid):
+            results[worker_pid] = "skipped-no-gpu"
+            continue
+        try:
+            os.kill(worker_pid, signal.SIGUSR1)
+            results[worker_pid] = "checkpoint-signalled"
+        except ProcessLookupError:
+            results[worker_pid] = "gone"
     return results
 
 
@@ -384,25 +408,192 @@ def resume_ppids(ppids: List[int]) -> Dict[int, str]:
 
 
 def resume_all_pending() -> Dict[str, str]:
-    """Remove all pending checkpoint locks under the base directory.
+    """Remove every pending lock, pause-lock, and the migration manifest.
 
-    Works for any lock-dir naming convention.  In distributed mode with
-    shared checkpoint storage, this resumes every rank at once -- each
-    launcher polls its own lock file independently, so one call from
-    any pod is enough to unblock the whole world.
+    Globs under BOTH the ctrl base dir and the shared checkpoint base
+    (``distributed._base_dir()``) so survivor ``pause-lock`` files -- which live
+    next to the per-rank checkpoint path -- are always found even when
+    ``FLUIDCR_CHECKPOINT_DIR`` is unset and the PVC is not rooted at
+    ``/checkpoint``. One call from any pod unblocks the whole world and clears the
+    manifest so a stale target set cannot leak into a later round.
 
-    Returns a mapping of lock file path -> status.
+    Deliberately leaves ``migration-generation`` in place: the counter must stay
+    monotonic for the lifetime of the rank-0 store server. Resetting it would point
+    the next rebuild back at generation 0's rendezvous keys -- which that server
+    still holds -- reintroducing the stale-``ncclUniqueId`` failure this counter
+    exists to prevent.
+
+    Returns a mapping of removed path -> status.
     """
+    from fluidcr.distributed import manifest_path, _base_dir
+
+    bases: List[str] = []
+    for base in (_BASE_DIR, _base_dir()):
+        if base not in bases:
+            bases.append(base)
+
+    paths: List[str] = []
+    for base in bases:
+        for name in ("lock", "pause-lock"):
+            paths.extend(sorted(glob.glob(os.path.join(base, "*", name))))
+    paths.append(manifest_path())
+
     results: Dict[str, str] = {}
-    for lock_path in pending_lock_paths():
+    seen = set()
+    for path in paths:
+        if path in seen:
+            continue
+        seen.add(path)
         try:
-            os.remove(lock_path)
-            results[lock_path] = "lock-removed"
+            os.remove(path)
+            results[path] = "removed"
         except FileNotFoundError:
-            results[lock_path] = "already-removed"
-        except Exception as exc:  # pragma: no cover - defensive
-            results[lock_path] = f"error: {exc}"
+            results[path] = "already-gone"
     return results
+
+
+# ---------------------------------------------------------------------------
+# Status snapshot -- the readiness signal external controllers poll
+# ---------------------------------------------------------------------------
+
+
+def _status_base_dirs() -> List[str]:
+    """Directories that may hold lock / pause-lock files, without duplicates.
+
+    Mirrors :func:`resume_all_pending`: the ctrl base dir and the shared
+    checkpoint base can differ when ``FLUIDCR_CHECKPOINT_DIR`` is unset and the
+    PVC is not rooted at ``/checkpoint``.
+    """
+    from fluidcr.distributed import _base_dir
+
+    bases: List[str] = []
+    for base in (_BASE_DIR, _base_dir()):
+        if base not in bases:
+            bases.append(base)
+    return bases
+
+
+def _pending_paths(name: str) -> List[str]:
+    """Absolute path of every ``<base>/*/<name>`` file currently present."""
+    paths: List[str] = []
+    for base in _status_base_dirs():
+        paths.extend(glob.glob(os.path.join(base, "*", name)))
+    return sorted(set(paths))
+
+
+def _age_seconds(path: str) -> Optional[float]:
+    """Seconds since *path* was last modified, or ``None`` if it does not exist.
+
+    Reported as an age rather than a timestamp on purpose: the controller has to
+    decide whether a lock belongs to the round it just declared, and comparing an
+    in-pod age against its own elapsed time needs no clock agreement between the
+    node and the controller.
+    """
+    try:
+        return max(0.0, time.time() - os.path.getmtime(path))
+    except OSError:
+        return None
+
+
+def _own_lock_dir() -> str:
+    """Directory holding THIS rank's lock / pause-lock, or "" if unknown.
+
+    In distributed mode every rank sets ``FLUIDCR_CHECKPOINT_PATH`` to
+    ``<pvc>/rankN/latest.pt``, so the rank's own lock files sit next to it. In
+    single-pod mode the lock dir is named after the launcher PID and there is no
+    stable per-pod directory, hence the empty string.
+    """
+    explicit = os.environ.get("FLUIDCR_CHECKPOINT_PATH", "")
+    if explicit:
+        return os.path.dirname(explicit)
+    return ""
+
+
+def status_snapshot() -> Dict:
+    """Report what an external controller needs to sequence a migration.
+
+    The two fields that matter for automation are ``own_lock`` and
+    ``gpu_workers_alive``: together they mean "this rank saved its state, freed
+    its VRAM and its worker is gone, so the launcher is parked at the lock".
+    That is the only safe moment to take a CRIU container checkpoint -- dumping
+    earlier captures a process still holding GPU memory.
+
+    ``own_pause_lock`` is the survivor-side equivalent: this rank kept its VRAM
+    and is parked waiting to rebuild its process group.
+
+    ``own_lock_age_seconds`` exists because those two fields alone are not proof.
+    A lock left behind by an earlier, abandoned round satisfies ``own_lock``, and
+    ``gpu_workers_alive`` also reads 0 in the gap between a worker exiting and the
+    next one opening its GPU. Together those two make a stale lock look exactly
+    like a fresh park, so a controller must additionally require the lock to be
+    younger than its own request.
+
+    ``checkpoint_steps`` maps each per-rank directory to the training step its
+    saved ``.pt`` holds, for every rank visible on the shared PVC. Ranks in a
+    data-parallel job move in lockstep, so disagreement there means the world
+    diverged -- something DDP itself never reports.
+
+    Only live registrations appear in ``workers``; :func:`registered_worker_pids`
+    prunes entries whose launcher or worker has exited.
+    """
+    from fluidcr.distributed import (
+        manifest_path,
+        read_checkpoint_meta,
+        read_generation,
+        world_checkpoint_steps,
+    )
+
+    own_dir = _own_lock_dir()
+    workers: List[Dict] = []
+    gpu_workers_alive = 0
+    for launcher_pid, worker_pid in sorted(registered_worker_pids().items()):
+        uses_gpu = _pid_uses_gpu(worker_pid)
+        if uses_gpu:
+            gpu_workers_alive += 1
+        workers.append(
+            {
+                "launcher_pid": launcher_pid,
+                "worker_pid": worker_pid,
+                "uses_gpu": uses_gpu,
+            }
+        )
+
+    manifest: Optional[Dict] = None
+    try:
+        with open(manifest_path()) as fh:
+            manifest = json.load(fh)
+    except (FileNotFoundError, OSError, ValueError):
+        manifest = None
+
+    own_meta: Optional[Dict] = None
+    own_step: Optional[int] = None
+    checkpoint_path = os.environ.get("FLUIDCR_CHECKPOINT_PATH", "")
+    if checkpoint_path:
+        own_meta = read_checkpoint_meta(checkpoint_path)
+        if own_meta is not None:
+            try:
+                own_step = int(own_meta["global_step"])
+            except (KeyError, TypeError, ValueError):
+                own_step = None
+
+    return {
+        "checkpoint_dir": own_dir,
+        "own_lock": bool(own_dir) and os.path.exists(os.path.join(own_dir, "lock")),
+        "own_lock_age_seconds": _age_seconds(os.path.join(own_dir, "lock"))
+        if own_dir
+        else None,
+        "own_pause_lock": bool(own_dir)
+        and os.path.exists(os.path.join(own_dir, "pause-lock")),
+        "gpu_workers_alive": gpu_workers_alive,
+        "workers": workers,
+        "locks": _pending_paths("lock"),
+        "pause_locks": _pending_paths("pause-lock"),
+        "manifest": manifest,
+        "generation": read_generation(),
+        "own_global_step": own_step,
+        "own_checkpoint_saved_at": (own_meta or {}).get("saved_at"),
+        "checkpoint_steps": world_checkpoint_steps(),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -441,6 +632,12 @@ class _CtrlRequestHandler(BaseHTTPRequestHandler):
         else:
             self._send_json(404, {"error": "not-found"})
 
+    def do_GET(self) -> None:  # noqa: N802
+        if self.path == "/status":
+            self._send_json(200, status_snapshot())
+        else:
+            self._send_json(404, {"error": "not-found"})
+
     def log_message(self, format: str, *args) -> None:  # noqa: A003
         # Route access logs through FluidCR logger at DEBUG level.
         msg = format % args
@@ -449,23 +646,27 @@ class _CtrlRequestHandler(BaseHTTPRequestHandler):
     def _handle_checkpoint(self) -> None:
         payload = self._read_json()
         pids = payload.get("pids") or []
-        all_flag = bool(payload.get("all"))
+        ranks = payload.get("ranks")  # "all" | [ints] | None
 
-        if pids and all_flag:
+        if pids and ranks is not None:
             self._send_json(
-                400, {"error": "specify either 'pids' or 'all', not both"}
+                400, {"error": "specify either 'pids' or 'ranks', not both"}
             )
             return
 
-        if all_flag:
-            results = checkpoint_all_gpu()
-        else:
+        if pids:
             try:
                 pid_ints = [int(p) for p in pids]
             except Exception:
                 self._send_json(400, {"error": "invalid 'pids' payload"})
                 return
             results = checkpoint_pids(pid_ints)
+        else:
+            if isinstance(ranks, list) and not ranks:
+                self._send_json(400, {"error": "empty 'ranks' list"})
+                return
+            targets = "all" if ranks in (None, "all") else [int(r) for r in ranks]
+            results = checkpoint_ranks(targets)
 
         self._send_json(200, {"results": results})
 
@@ -552,9 +753,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Target worker PID(s) to signal.",
     )
     p_checkpoint.add_argument(
-        "--all",
-        action="store_true",
-        help="Auto-detect all GPU-using PIDs and signal them.",
+        "--rank",
+        metavar="SPEC",
+        help="Ranks to checkpoint/free: 'all' for a full checkpoint, or a comma "
+        "list like '1,2,3' for partial migration (those ranks free their GPU; "
+        "the rest keep VRAM and continue).",
     )
 
     # resume ------------------------------------------------------------------
@@ -573,6 +776,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "--all",
         action="store_true",
         help="Resume all pending checkpoints under the base directory.",
+    )
+
+    # status ------------------------------------------------------------------
+    subparsers.add_parser(
+        "status",
+        help="Print this pod's control-API status snapshot as JSON (same "
+        "payload as GET /status).",
     )
 
     # api-server --------------------------------------------------------------
@@ -600,13 +810,20 @@ def main_cli(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "checkpoint":
-        if args.pids and args.all:
-            parser.error("checkpoint: specify either --pid or --all, not both")
-        if args.all:
-            results = checkpoint_all_gpu()
+        if args.pids and args.rank:
+            parser.error("checkpoint: specify either --pid or --rank, not both")
+        if args.rank is not None:
+            try:
+                targets = _parse_rank_spec(args.rank)
+            except ValueError as exc:
+                parser.error(f"checkpoint: {exc}")
+            if targets != "all" and 0 in targets:
+                print(
+                    "WARNING: rank 0 hosts the rendezvous store; on resume, resume "
+                    "rank 0 FIRST (or rely on TCPStore connect-retry)."
+                )
+            results = checkpoint_ranks(targets)
             if not results:
-                # Emit diagnostic info so the cause is obvious:
-                # was the registry empty, or did the GPU-FD check fail?
                 workers = registered_worker_pids()
                 print(
                     "No GPU-using workers detected.\n"
@@ -623,7 +840,7 @@ def main_cli(argv: Optional[List[str]] = None) -> int:
         elif args.pids:
             results = checkpoint_pids(args.pids)
         else:
-            parser.error("checkpoint: one of --pid/--all is required")
+            parser.error("checkpoint: one of --pid/--rank is required")
         for pid, status in results.items():
             print(f"PID {pid}: {status}")
         return 0
@@ -644,6 +861,10 @@ def main_cli(argv: Optional[List[str]] = None) -> int:
                 print(f"PPID {ppid}: {status}")
         else:
             parser.error("resume: one of --ppid/--all is required")
+        return 0
+
+    if args.command == "status":
+        print(json.dumps(status_snapshot(), indent=2, sort_keys=True))
         return 0
 
     if args.command == "api-server":

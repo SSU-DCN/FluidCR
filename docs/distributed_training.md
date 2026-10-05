@@ -1,6 +1,12 @@
 # Distributed Training Support in FluidCR
 
-> **Status:** Draft design. Not yet implemented.
+> **Status:** Phase 1 (full-job coordinated checkpoint) is **implemented** for
+> PyTorch DDP and Ray (Strategy C) and unit-tested over gloo. The end-to-end
+> multi-node migration test (Phase 5) and all partial-migration work
+> (Phases 6–8) are **not yet implemented**. See §7 for per-phase status.
+> Note: the implemented Phase 1 uses a **step-boundary all-reduce rendezvous**,
+> not the in-handler `barrier()` + `destroy_process_group()` sketch this
+> document originally proposed — see §3.6 for why and what shipped.
 > **Audience:** FluidCR maintainers, contributors planning the multi-GPU work.
 > **Companion doc:** [FluidCR_Architecture.md](FluidCR_Architecture.md) (single-worker baseline).
 
@@ -185,6 +191,46 @@ PyTorch 2.0+). The survivor handler should prefer `destroy()` for normal
 migration and fall back to `abort()` with a timeout when health checks
 indicate a peer is dead.
 
+### 3.6 Implemented full-job path: step-boundary rendezvous (no in-handler teardown)
+
+The discussion above (and the original Phase 1 sketch in §7) assumed the
+SIGUSR1 handler would `barrier()` then `destroy_process_group()` before saving.
+**Implementation found this unsafe, and the shipped Phase 1 does not do it.**
+
+A Python signal handler runs asynchronously at an arbitrary bytecode boundary,
+independently on each rank. A `dist.barrier()` injected there gets matched on
+the wire against whatever collective the *other* rank has in flight — typically
+the in-flight DDP gradient all-reduce — producing `message truncated: receiving
+N bytes instead of M` and a corrupted communicator. NCCL is lockstep; you
+cannot inject a collective from an async handler.
+
+The shipped design splits the work in two:
+
+1. **Handler — record only.** In distributed mode (`FLUIDCR_DISTRIBUTED=1`)
+   `_sigusr1_handler` calls `request_checkpoint()`, which sets the
+   `_checkpoint_requested` `threading.Event`, and returns. It touches no
+   NCCL/CUDA state, does not save, and does not exit.
+2. **Optimizer-step boundary — coordinate, then save.** FluidCR already patches
+   `optimizer.step()`. After each step (a quiescent point: the backward
+   all-reduce is done and no training collective is in flight) every rank runs
+   `_coordinate_checkpoint_request()`, a single `all_reduce(MAX)` of its local
+   flag. If *any* rank was asked to checkpoint, every rank reads `True`, and all
+   of them `perform_checkpoint_and_exit()` together — coordinated and
+   all-or-nothing.
+
+For **full-job** migration this needs **no `destroy_process_group()`**: every
+rank is exiting, so there is no survivor whose communicator must be torn down,
+and no further collective follows the save. The `destroy_process_group()` /
+`abort()` machinery in §3.1–§3.5 remains the basis of the **survivor pause**
+path (Phase 6), where the communicator genuinely must be rebuilt while the
+process keeps running.
+
+Code references:
+`request_checkpoint` / `checkpoint_requested` / `distributed_checkpoint_enabled`
+in [fluidcr/__init__.py](../fluidcr/__init__.py);
+`_coordinate_checkpoint_request` / `_maybe_coordinated_checkpoint` in
+[fluidcr/backends/pytorch.py](../fluidcr/backends/pytorch.py).
+
 ---
 
 ## 4. Scenarios
@@ -196,8 +242,12 @@ maintenance window.
 
 ```
 t=0:  Coordinator broadcasts CHECKPOINT_ALL via /checkpoint REST to all pods.
-t=1:  Every rank receives SIGUSR1.
-t=2:  Every rank runs barrier(), destroy_process_group(), save_checkpoint(), exit(99).
+t=1:  Every rank's SIGUSR1 handler sets the _checkpoint_requested flag and
+      returns -- it does NOT touch NCCL/CUDA (see §3.6).
+t=2:  At the next optimizer.step() boundary every rank all-reduce(MAX)es the
+      flag; all agree, then each save_checkpoint() and exit(99). No
+      barrier()/destroy_process_group() -- every rank is leaving, so there is
+      no survivor to deadlock.
 t=3:  CRI-O / CRIU snapshots each pod in parallel.
 t=4:  Pods restored on new nodes (possibly different GPU SKU).
 t=5:  sitecustomize.py auto-loads checkpoint on each rank.
@@ -391,7 +441,7 @@ The runtime hooks inside the worker container are identical to Path A.
 
 | Concern                | Existing file                                 | Change needed |
 | ---------------------- | --------------------------------------------- | ------------- |
-| Worker hook (SIGUSR1)  | [fluidcr/__init__.py](../fluidcr/__init__.py) `_sigusr1_handler` | Add NCCL drain + destroy before save |
+| Worker hook (SIGUSR1)  | [fluidcr/__init__.py](../fluidcr/__init__.py) `_sigusr1_handler` | **Done (Phase 1):** set `_checkpoint_requested` flag only; coordinate + save at the optimizer-step boundary (§3.6). No in-handler drain/destroy. |
 | Worker hook (SIGUSR2)  | [fluidcr/__init__.py](../fluidcr/__init__.py) (new) | New handler for survivor pause path |
 | Re-entry on resume     | [fluidcr/backends/pytorch.py](../fluidcr/backends/pytorch.py) | Insert pause check in patched `optimizer.step()` |
 | Checkpoint path        | [launcher.py:77](../launcher.py)              | Add `<RANK>` segment, support shared volume |
@@ -448,12 +498,21 @@ The runtime hooks inside the worker container are identical to Path A.
                   +------------+
 ```
 
+> **Phase 1 (implemented) takes the simpler full-job target path.** SIGUSR1
+> only sets `_checkpoint_requested`; the `DRAINING (barrier)` and
+> `destroy_process_group()` states above are skipped, because in a full-job
+> migration every rank exits — there is no survivor to keep a communicator
+> alive for. Ranks instead rendezvous via an `all_reduce(MAX)` of the flag at
+> the next `optimizer.step()` (§3.6), then go straight to `SAVING -> EXIT 99`.
+> The `destroy` / `PARKED` survivor branch is the Phase 6 design and is not yet
+> built.
+
 ### 6.2 Signals
 
 | Signal    | Sent to     | Meaning                                          |
 | --------- | ----------- | ------------------------------------------------ |
-| `SIGUSR1` | Target rank | Save checkpoint, destroy PG, exit 99 (existing path) |
-| `SIGUSR2` | Survivor    | Drain, destroy PG, park (no save, no exit)       |
+| `SIGUSR1` | Target rank | **Implemented (§3.6):** set the `_checkpoint_requested` flag; the next optimizer-step boundary coordinates the save + exit 99. No teardown in the handler. |
+| `SIGUSR2` | Survivor    | Drain, destroy PG, park (no save, no exit) — **not yet implemented (Phase 6)** |
 
 Survivors hold a `pause-lock` file (mirroring the existing checkpoint lock
 convention from [launcher.py:106](../launcher.py)) so the coordinator knows
@@ -552,17 +611,31 @@ migration on top.
 - Confirm CRI-O / CRIU fork tolerates concurrent snapshots of multiple
   pods on the same node (1 pod per GPU is the common DRA layout).
 
-### Phase 1 — Full-job coordinated checkpoint (1 week)
+### Phase 1 — Full-job coordinated checkpoint (DONE)
 
-- In [fluidcr/__init__.py](../fluidcr/__init__.py) `_sigusr1_handler`, *before*
-  `save_checkpoint`:
-  - If `torch.distributed.is_initialized()`: `dist.barrier()` then
-    `dist.destroy_process_group()`.
-  - Wrap in try/except: on NCCL error, fall back to `pg._abort()` with a
-    short timeout, then continue saving (best-effort).
-- Add an env-driven `FLUIDCR_DISTRIBUTED=1` opt-in so single-GPU jobs remain
-  unaffected.
-- Tests: 2 ranks × 1 node, kill+restore loop, verify loss curve continuity.
+**Implemented differently from the original sketch.** Calling `dist.barrier()`
+/ `dist.destroy_process_group()` from inside `_sigusr1_handler` was tried first
+and corrupted the NCCL communicator (the async-injected barrier raced the
+in-flight DDP gradient all-reduce → "message truncated"). The shipped design
+moves all NCCL work out of the handler — see §3.6 for the rationale.
+
+What was built:
+
+- [fluidcr/__init__.py](../fluidcr/__init__.py) `_sigusr1_handler`: in
+  distributed mode (`FLUIDCR_DISTRIBUTED=1`) it only calls `request_checkpoint()`
+  (sets the `_checkpoint_requested` Event) and returns. It does not barrier,
+  destroy, save, or exit. `perform_checkpoint_and_exit()` does the eventual
+  save + GPU release + `os._exit(99)`.
+- [fluidcr/backends/pytorch.py](../fluidcr/backends/pytorch.py): the patched
+  `optimizer.step()` calls `_maybe_coordinated_checkpoint()`, which every step
+  `all_reduce(MAX)`es the flag via `_coordinate_checkpoint_request()`; when ranks
+  agree, all save and exit together.
+- `FLUIDCR_DISTRIBUTED=1` opt-in keeps single-GPU jobs on the original
+  save-and-exit-in-handler path.
+- Tests: [tests/test_coordinated_checkpoint.py](../tests/test_coordinated_checkpoint.py)
+  (2 ranks over gloo/CPU — flag propagation + the step-wrapper integration).
+  The multi-node kill+restore loop with loss-curve continuity is Phase 5
+  (still pending).
 
 ### Phase 2 — Per-rank checkpoint layout (3–4 days)
 

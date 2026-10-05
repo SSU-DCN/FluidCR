@@ -1,0 +1,9 @@
+apiVersion: kubeflow.org/v1
+kind: Profile
+metadata:
+  name: anhvt-dcn-ssu-ac-kr
+spec:
+  owner:
+    kind: User
+    name: anhvt@dcn.ssu.ac.kr
+  resourceQuotaSpec: {}

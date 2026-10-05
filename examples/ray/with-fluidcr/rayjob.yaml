@@ -51,7 +51,7 @@ spec:
       # ====================== RANK 0 (MASTER) ==============================
       - groupName: rank-0
         replicas: 1
-        minReplicas: 1
+        minReplicas: 0
         maxReplicas: 1
         rayStartParams:
           num-gpus: "1"
@@ -110,7 +110,7 @@ spec:
                   - name: RANK
                     value: "0"
                   - name: WORLD_SIZE
-                    value: "2"
+                    value: "3"
                   - name: LOCAL_RANK
                     value: "0"
                   - name: MASTER_ADDR
@@ -144,6 +144,19 @@ spec:
                   - name: fluidcr-ctrl
                     containerPort: 8298
 
+                livenessProbe:
+                  tcpSocket:
+                    port: 8298
+                  initialDelaySeconds: 60
+                  periodSeconds: 10
+                  failureThreshold: 360
+                readinessProbe:
+                  tcpSocket:
+                    port: 8298
+                  initialDelaySeconds: 30
+                  periodSeconds: 10
+                  failureThreshold: 5
+
                 volumeMounts:
                   - name: workspace
                     mountPath: /workspace
@@ -161,13 +174,13 @@ spec:
                   claimName: fluidcr-checkpoint-shared
               - name: fluidcr-dist
                 hostPath:
-                  path: /home/ubuntu/projects/HeGM/dist
+                  path: /home/ubuntu/anhvt/code/FluidCR/dist
                   type: Directory
 
       # ====================== RANK 1 ======================================
       - groupName: rank-1
         replicas: 1
-        minReplicas: 1
+        minReplicas: 0
         maxReplicas: 1
         rayStartParams:
           num-gpus: "1"
@@ -222,7 +235,7 @@ spec:
                   - name: RANK
                     value: "1"
                   - name: WORLD_SIZE
-                    value: "2"
+                    value: "3"
                   - name: LOCAL_RANK
                     value: "0"
                   - name: MASTER_ADDR
@@ -253,6 +266,19 @@ spec:
                   - name: fluidcr-ctrl
                     containerPort: 8298
 
+                livenessProbe:
+                  tcpSocket:
+                    port: 8298
+                  initialDelaySeconds: 60
+                  periodSeconds: 10
+                  failureThreshold: 360
+                readinessProbe:
+                  tcpSocket:
+                    port: 8298
+                  initialDelaySeconds: 30
+                  periodSeconds: 10
+                  failureThreshold: 5
+
                 volumeMounts:
                   - name: workspace
                     mountPath: /workspace
@@ -270,5 +296,127 @@ spec:
                   claimName: fluidcr-checkpoint-shared
               - name: fluidcr-dist
                 hostPath:
-                  path: /home/ubuntu/projects/HeGM/dist
+                  path: /home/ubuntu/anhvt/code/FluidCR/dist
+                  type: Directory
+
+      # ====================== RANK 1 ======================================
+      - groupName: rank-2
+        replicas: 1
+        minReplicas: 0
+        maxReplicas: 1
+        rayStartParams:
+          num-gpus: "1"
+
+        template:
+          metadata:
+            labels:
+              app: fluidcr-ddp
+              fluidcr-rank: "2"
+          spec:
+            runtimeClassName: nvidia-cdi
+            resourceClaims:
+              - name: gpu
+                resourceClaimTemplateName: fluidcr-ddp-gpu-template
+
+            containers:
+              - name: trainer
+                image: 192.168.40.246:30080/anhvt/raytrain_base:v8
+                imagePullPolicy: IfNotPresent
+
+                command: ["/bin/bash", "-c"]
+                args:
+                  - |
+                    set -e
+
+                    echo "--> Installing FluidCR from local wheel + transformers..."
+                    pip install /dist/fluidcr-*.whl 'transformers>=4.40.0'
+
+                    mkdir -p "$(dirname "$FLUIDCR_CHECKPOINT_PATH")"
+
+                    # Wait until rank-0's headless Service resolves -- means
+                    # the rank-0 pod is up and ready for NCCL rendezvous.
+                    echo "[Rank $RANK] waiting for MASTER_ADDR=$MASTER_ADDR ..."
+                    until getent hosts "$MASTER_ADDR" >/dev/null; do sleep 2; done
+                    echo "[Rank $RANK] MASTER_ADDR resolved."
+
+                    echo "--> Rank $RANK launching fluidcr-launcher"
+                    exec fluidcr-launcher --debug python -u /workspace/train_ddp.py
+
+                # See comment on rank-0 above: env vars MUST live here (not in
+                # `export` inside the bash script) so that fluidcr-ctrl run via
+                # `kubectl exec` sees the same FLUIDCR_CHECKPOINT_PATH and finds
+                # the correct lock file.
+                env:
+                  - name: OMP_NUM_THREADS
+                    value: "1"
+                  - name: NCCL_DEBUG
+                    value: "INFO"
+                  - name: NCCL_SOCKET_IFNAME
+                    value: "eth0"
+                  # DDP rendezvous
+                  - name: RANK
+                    value: "2"
+                  - name: WORLD_SIZE
+                    value: "3"
+                  - name: LOCAL_RANK
+                    value: "0"
+                  - name: MASTER_ADDR
+                    value: "fluidcr-master-svc.fluidcr-demo.svc.cluster.local"
+                  - name: MASTER_PORT
+                    value: "29500"
+                  # FluidCR distributed mode
+                  - name: FLUIDCR_DISTRIBUTED
+                    value: "1"
+                  - name: FLUIDCR_CHECKPOINT_PATH
+                    value: "/checkpoint/rank2/latest.pt"
+                  - name: FLUIDCR_REGISTRY_DIR
+                    value: "/tmp/fluidcr-workers"
+
+                resources:
+                  requests:
+                    cpu: "4"
+                    memory: "16Gi"
+                  limits:
+                    cpu: "4"
+                    memory: "16Gi"
+                  claims:
+                    - name: gpu
+
+                ports:
+                  - name: rendezvous
+                    containerPort: 29500
+                  - name: fluidcr-ctrl
+                    containerPort: 8298
+
+                livenessProbe:
+                  tcpSocket:
+                    port: 8298
+                  initialDelaySeconds: 60
+                  periodSeconds: 10
+                  failureThreshold: 360
+                readinessProbe:
+                  tcpSocket:
+                    port: 8298
+                  initialDelaySeconds: 30
+                  periodSeconds: 10
+                  failureThreshold: 5
+
+                volumeMounts:
+                  - name: workspace
+                    mountPath: /workspace
+                  - name: checkpoint
+                    mountPath: /checkpoint
+                  - name: fluidcr-dist
+                    mountPath: /dist
+
+            volumes:
+              - name: workspace
+                configMap:
+                  name: fluidcr-ddp-train-script
+              - name: checkpoint
+                persistentVolumeClaim:
+                  claimName: fluidcr-checkpoint-shared
+              - name: fluidcr-dist
+                hostPath:
+                  path: /home/ubuntu/anhvt/code/FluidCR/dist
                   type: Directory

@@ -1,0 +1,190 @@
+# Restore of the rank-1 DDP worker that was checkpointed while it was still
+# part of the fluidcr-ddp-ray RayCluster (see rayjob.yaml). Once the RayJob
+# completed, KubeRay stopped syncing rayjob.yaml edits down to the live
+# RayCluster, so restoring rank-1 back into the group can't be done by editing
+# rayjob.yaml. This Pod is hand-created (not by KubeRay), but carries the same
+# labels + ownerReferences KubeRay itself stamps on a rank-1 worker, so the
+# RayCluster's own reconciler recognizes it as that group's live replica
+# instead of treating it as an unrelated/anonymous pod.
+#
+# Contrast with restore-rank1-pod.yaml (the standalone version): that one is a
+# bare Pod invisible to the RayCluster controller -- KubeRay will still see
+# rank-1's desired replica as unmet and create a second, competing pod for it.
+#
+# Apply sequence (avoids KubeRay racing to create a competing replacement):
+#   1. kubectl patch raycluster fluidcr-ddp-ray-4x979 -n fluidcr-demo --type=json \
+#        -p='[{"op":"replace","path":"/spec/workerGroupSpecs/1/replicas","value":0}]'
+#   2. kubectl delete pod -n fluidcr-demo -l ray.io/group=rank-1   # if one is still running
+#   3. kubectl apply -f this-file
+#   4. kubectl patch raycluster fluidcr-ddp-ray-4x979 -n fluidcr-demo --type=json \
+#        -p='[{"op":"replace","path":"/spec/workerGroupSpecs/1/replicas","value":1}]'
+#
+# `metadata.ownerReferences[0].uid` below is the live RayCluster's UID at the
+# time this was written -- it changes every time the RayJob is resubmitted
+# (new "-4x979"-style suffix, new UID). Refresh it before applying:
+#   kubectl get raycluster fluidcr-ddp-ray-4x979 -n fluidcr-demo -o jsonpath='{.metadata.uid}'
+apiVersion: v1
+kind: Pod
+metadata:
+  name: fluidcr-ddp-ray-rank1-restore
+  namespace: fluidcr-demo
+  labels:
+    app: fluidcr-ddp
+    fluidcr-rank: "1"
+    # The rest of these are exactly what KubeRay stamps on a real rank-1
+    # worker pod -- the RayCluster controller lists group members by these
+    # labels, so matching them (not the pod name) is what makes this pod
+    # count toward rank-1's desired replica instead of being invisible to it.
+    app.kubernetes.io/created-by: kuberay-operator
+    app.kubernetes.io/name: kuberay
+    ray.io/cluster: fluidcr-ddp-ray-85l9z # kubectl get raycluster -n fluidcr-demo
+    ray.io/group: rank-1
+    ray.io/identifier: fluidcr-ddp-ray-85l9z-worker # <tên raycluster>-worker
+    ray.io/is-ray-node: "yes"
+    ray.io/node-type: worker
+    ray.io/worker-group-replica-index: "0"
+  ownerReferences:
+    # Ties this pod's lifecycle to the RayCluster (matches what KubeRay sets
+    # on pods it creates itself) -- see the UID note above.
+    - apiVersion: ray.io/v1
+      kind: RayCluster
+      name: fluidcr-ddp-ray-85l9z
+      uid: b7390a1c-2428-461b-aad8-572250208986 # kubectl get raycluster fluidcr-ddp-ray-85l9z -n fluidcr-demo -o jsonpath='{.metadata.uid}'
+      controller: true
+      blockOwnerDeletion: true
+  annotations:
+    # NOTE: this rayjob.yaml's worker pods install fluidcr via
+    # `pip install /dist/fluidcr-*.whl` straight into the container rootfs --
+    # they are NOT webhook-injected (verified: the live pods have no
+    # fluidcr.dcnlab.com/inject annotation and no /opt/fluidcr mount). So,
+    # unlike examples/prod/restore-pod.yaml, `fluidcr.dcnlab.com/inject` must
+    # stay OFF here -- turning it on would add a mount that was never part of
+    # the checkpointed container.
+    checkpoint-restore.crio.io/trainer: "/var/lib/kubelet/checkpoints/checkpoint-fluidcr-ddp-ray-85l9z-rank-1-worker-fxrtk_fluidcr-demo-trainer-2026-08-03T11:41:23+09:00.tar"
+spec:
+  # The CRIU archive only exists in gpu-1's local kubelet checkpoints dir --
+  # this is a multi-node cluster, so the restore pod must be pinned there
+  # (rank-0/rank-2's V100 ResourceClaims also resolved to node gpu-1).
+  # NOTE: must be nodeSelector, not spec.nodeName -- nodeName bypasses the
+  # scheduler entirely, and DRA allocates ResourceClaimTemplate-derived claims
+  # in the scheduler's Reserve/PreBind phase. A pod with nodeName set never
+  # goes through scheduling, so its claim is created but never allocated and
+  # kubelet hangs forever on "ResourceClaim not created yet".
+  nodeSelector:
+    kubernetes.io/hostname: gpu-1
+  runtimeClassName: nvidia-cdi
+  restartPolicy: Never
+  resourceClaims:
+    - name: gpu
+      resourceClaimTemplateName: fluidcr-ddp-gpu-template
+
+  containers:
+    - name: trainer
+      image: 192.168.40.246:30080/anhvt/raytrain_base:v8
+      imagePullPolicy: IfNotPresent
+
+      # Args are NOT re-executed on restore -- CRIU resumes the process from
+      # its memory image. Kept identical to rank-1's spec in rayjob.yaml so the
+      # container CRIU restores into matches what was checkpointed.
+      command: ["/bin/bash", "-c"]
+      args:
+        - |
+          set -e
+
+          echo "--> Installing FluidCR from local wheel + transformers..."
+          pip install /dist/fluidcr-*.whl 'transformers>=4.40.0'
+
+          mkdir -p "$(dirname "$FLUIDCR_CHECKPOINT_PATH")"
+
+          echo "[Rank $RANK] waiting for MASTER_ADDR=$MASTER_ADDR ..."
+          until getent hosts "$MASTER_ADDR" >/dev/null; do sleep 2; done
+          echo "[Rank $RANK] MASTER_ADDR resolved."
+
+          echo "--> Rank $RANK launching fluidcr-launcher"
+          exec fluidcr-launcher --debug python -u /workspace/train_ddp.py
+
+      # Must match rank-1's original env exactly: fluidcr-ctrl (run later via
+      # `kubectl exec`) reads FLUIDCR_CHECKPOINT_PATH to find the lock file.
+      env:
+        - name: OMP_NUM_THREADS
+          value: "1"
+        - name: NCCL_DEBUG
+          value: "INFO"
+        - name: NCCL_SOCKET_IFNAME
+          value: "eth0"
+        - name: RANK
+          value: "1"
+        - name: WORLD_SIZE
+          value: "3"
+        - name: LOCAL_RANK
+          value: "0"
+        - name: MASTER_ADDR
+          value: "fluidcr-master-svc.fluidcr-demo.svc.cluster.local"
+        - name: MASTER_PORT
+          value: "29500"
+        - name: FLUIDCR_DISTRIBUTED
+          value: "1"
+        - name: FLUIDCR_CHECKPOINT_PATH
+          value: "/checkpoint/rank1/latest.pt"
+        - name: FLUIDCR_REGISTRY_DIR
+          value: "/tmp/fluidcr-workers"
+
+      resources:
+        requests:
+          cpu: "4"
+          memory: "16Gi"
+        limits:
+          cpu: "4"
+          memory: "16Gi"
+        claims:
+          - name: gpu
+
+      ports:
+        - name: rendezvous
+          containerPort: 29500
+        - name: fluidcr-ctrl
+          containerPort: 8298
+
+      livenessProbe:
+        tcpSocket:
+          port: 8298
+        initialDelaySeconds: 60
+        periodSeconds: 10
+        failureThreshold: 360
+      readinessProbe:
+        tcpSocket:
+          port: 8298
+        initialDelaySeconds: 30
+        periodSeconds: 10
+        failureThreshold: 5
+
+      volumeMounts:
+        - name: workspace
+          mountPath: /workspace
+        - name: checkpoint
+          mountPath: /checkpoint
+        - name: fluidcr-dist
+          mountPath: /dist
+        - name: shared-mem
+          mountPath: /dev/shm
+
+  volumes:
+    - name: workspace
+      configMap:
+        name: fluidcr-ddp-train-script
+    - name: checkpoint
+      persistentVolumeClaim:
+        claimName: fluidcr-checkpoint-shared
+    - name: fluidcr-dist
+      hostPath:
+        path: /home/ubuntu/anhvt/code/FluidCR/dist
+        type: Directory
+    # KubeRay auto-injects this emptyDir at /dev/shm on every worker pod
+    # (sized to the container memory limit). The checkpointed container had
+    # it too, so it must be reproduced here or CRIU restore fails with
+    # "Missing bind mounts during restore ... /dev/shm" -- the same failure
+    # class as the /opt/fluidcr case in examples/prod/restore-pod.yaml.
+    - name: shared-mem
+      emptyDir:
+        medium: Memory
+        sizeLimit: 16Gi

@@ -34,11 +34,11 @@ func podWith(containers []corev1.Container, annotations map[string]string) *core
 
 func TestResolveContainerName(t *testing.T) {
 	tests := []struct {
-		name       string
-		pod        *corev1.Pod
-		override   string
-		want       string
-		wantErr    bool
+		name     string
+		pod      *corev1.Pod
+		override string
+		want     string
+		wantErr  bool
 	}{
 		{
 			name: "single container",
@@ -52,10 +52,10 @@ func TestResolveContainerName(t *testing.T) {
 			want:     "b",
 		},
 		{
-			name:    "override not found",
-			pod:     podWith([]corev1.Container{{Name: "a"}}, nil),
+			name:     "override not found",
+			pod:      podWith([]corev1.Container{{Name: "a"}}, nil),
 			override: "missing",
-			wantErr: true,
+			wantErr:  true,
 		},
 		{
 			name: "annotation selects container",
@@ -105,11 +105,36 @@ func TestResolveCtrlPort(t *testing.T) {
 	}
 }
 
-func TestIsInjected(t *testing.T) {
-	if !isInjected(podWith(nil, map[string]string{AnnotationInjected: "true"})) {
-		t.Error("expected injected pod to be detected")
+func TestPodEligibility(t *testing.T) {
+	running := func() *corev1.Pod {
+		p := podWith([]corev1.Container{{Name: "trainer"}}, nil)
+		p.Status.Phase = corev1.PodRunning
+		return p
 	}
-	if isInjected(podWith(nil, nil)) {
-		t.Error("expected non-injected pod to be rejected")
+
+	if !isRunningPod(running()) {
+		t.Error("a Running pod with no webhook marker is still a checkpoint target")
+	}
+	if isInjectedPod(running()) {
+		t.Error("expected the injected rule to reject a pod the webhook never wired")
+	}
+
+	injected := running()
+	injected.Annotations = map[string]string{AnnotationInjected: "true"}
+	if !isInjectedPod(injected) {
+		t.Error("expected the injected rule to accept a marked pod")
+	}
+
+	starting := running()
+	starting.Status.Phase = corev1.PodPending
+	if isRunningPod(starting) {
+		t.Error("expected a pod that is not Running to be rejected")
+	}
+
+	terminating := running()
+	now := metav1.Now()
+	terminating.DeletionTimestamp = &now
+	if isRunningPod(terminating) {
+		t.Error("expected a terminating pod to be rejected")
 	}
 }

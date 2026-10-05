@@ -1,0 +1,127 @@
+# Mounts the shared checkpoint storage on every worker node, at the host path
+# the rest of the FluidCR backend expects:
+#
+#   /shared-pvc/checkpoint-storage
+#
+# Three things read or write that host path, and none of them can use a
+# Kubernetes volume instead:
+#   - the archive-stager (archive-stager.yaml) moves each finished archive there;
+#   - CRI-O reads the archive from there when it restores a container (the
+#     pod's checkpoint-restore.crio.io/<container> annotation is a host path);
+#   - so a checkpoint taken on one node can be restored on any other.
+#
+# This DaemonSet does by itself what used to be done by hand on each node:
+# create the directory, mount the NFS export on it, and add the matching
+# /etc/fstab line so the node keeps it across a reboot. It re-checks every
+# minute and remounts if the mount went away. It never unmounts: deleting the
+# DaemonSet leaves the node mounted, because restores still depend on it.
+#
+# How: a privileged pod with the host's PID namespace runs the commands in the
+# host's mount namespace (nsenter -t 1), so the mount is the node's own, not
+# the pod's. The node needs an NFS client (mount.nfs, the nfs-common package
+# on Ubuntu); a node without one logs that and stays not ready.
+#
+# Readiness = the export is mounted on the node, so
+#   kubectl -n fluidcr-system get ds fluidcr-checkpoint-storage-mount
+# shows at a glance whether every node has it.
+#
+# Set the export for your cluster in the ConfigMap below. The export must let
+# root write (no_root_squash): the stager writes as root and CRI-O reads as root.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fluidcr-checkpoint-storage
+  namespace: fluidcr-system
+data:
+  NFS_SERVER: "203.253.17.37"
+  NFS_EXPORT: "/srv/nfs/k8s/checkpoint-storage"
+  NFS_OPTIONS: "defaults,_netdev"
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: fluidcr-checkpoint-storage-mount
+  namespace: fluidcr-system
+  labels:
+    app: fluidcr-checkpoint-storage-mount
+spec:
+  selector:
+    matchLabels:
+      app: fluidcr-checkpoint-storage-mount
+  updateStrategy:
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app: fluidcr-checkpoint-storage-mount
+    spec:
+      hostPID: true
+      # Same placement as the archive-stager: every node that can run a
+      # checkpointed pod (tainted GPU nodes included), never a control-plane
+      # node.
+      tolerations:
+        - operator: Exists
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: node-role.kubernetes.io/control-plane
+                    operator: DoesNotExist
+                  - key: node-role.kubernetes.io/master
+                    operator: DoesNotExist
+      containers:
+        - name: mount
+          image: busybox:1.36
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            privileged: true
+          envFrom:
+            - configMapRef:
+                name: fluidcr-checkpoint-storage
+          command: ["sh", "-c"]
+          args:
+            - |
+              MNT=/shared-pvc/checkpoint-storage
+              SRC="$NFS_SERVER:$NFS_EXPORT"
+              # Run on the node itself: its mount namespace, its binaries.
+              host() { nsenter -t 1 -m -u -i -n -p -- sh -c "$1"; }
+              mounted() { awk -v m="$MNT" '$2 == m { found = 1 } END { exit !found }' /proc/1/mounts; }
+
+              host "command -v mount.nfs >/dev/null 2>&1" || \
+                echo "checkpoint-storage: no NFS client on this node (mount.nfs); install nfs-common"
+
+              while true; do
+                if ! mounted; then
+                  echo "checkpoint-storage: mounting $SRC on $MNT"
+                  # mkdir only right before the mount, and remove the empty
+                  # directory again if the mount fails: the stager's hostPath
+                  # check (type Directory) must keep it waiting rather than
+                  # let it write archives onto the node's own disk.
+                  if host "mkdir -p '$MNT' && mount -t nfs -o '$NFS_OPTIONS' '$SRC' '$MNT'"; then
+                    echo "checkpoint-storage: mounted"
+                  else
+                    host "rmdir '$MNT' 2>/dev/null"
+                    echo "checkpoint-storage: mount failed, retrying in 60s"
+                  fi
+                fi
+                if mounted && ! host "awk -v m='$MNT' '\$2 == m { found = 1 } END { exit !found }' /etc/fstab"; then
+                  host "printf '%s %s nfs %s 0 0\n' '$SRC' '$MNT' '$NFS_OPTIONS' >> /etc/fstab" \
+                    && echo "checkpoint-storage: added to /etc/fstab"
+                fi
+                sleep 60
+              done
+          readinessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - awk '$2 == "/shared-pvc/checkpoint-storage" { found = 1 } END { exit !found }' /proc/1/mounts
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: 5m
+              memory: 16Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi

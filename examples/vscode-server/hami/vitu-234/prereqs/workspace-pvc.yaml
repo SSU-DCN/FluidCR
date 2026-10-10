@@ -1,0 +1,21 @@
+# Workspace bền vững cho pod code-server trong namespace anhvt-cr.
+#
+# Bản sao của ../../workspace-pvc.yaml cho namespace mới: pod ở đây không dùng
+# lại được PVC của `anhvt` (PVC là namespaced), nên workspace này bắt đầu rỗng.
+#
+# Để riêng file, KHÔNG gộp vào vscode-split-hami.yaml: gộp chung thì
+# `kubectl delete -f vscode-split-hami.yaml` sẽ xoá luôn PVC. nfs-csi có
+# reclaimPolicy Retain nên data vẫn nằm trên NFS server, nhưng PV rơi vào
+# trạng thái Released và PVC mới sẽ được cấp thư mục rỗng khác — muốn lấy lại
+# phải bind tay.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: vscode-workspace
+  namespace: anhvt-cr
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: nfs-csi
+  resources:
+    requests:
+      storage: 10Gi

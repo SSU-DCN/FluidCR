@@ -10,6 +10,22 @@
 # The prefix defaults to /opt/remote-dev, which is where the pod mounts the
 # hostPath. On the node itself pass the real path:
 #   ./install.sh /opt/remote-dev-instances/vscode-remote-dev-modified
+#
+# NOTE: do not run `code-server --list-extensions` (or any other extension CLI
+# command) against an instance directory that a running server uses. The CLI
+# writes $PREFIX/extensions/extensions.json with the extension location
+# serialised as a URI carrying its cached `fsPath` and `external` fields. The
+# server reads that same file as the authoritative list of installed
+# extensions, registers nothing from it, and the extension never activates --
+# so it never opens its bridge port and every panel button fails with
+# `bridge returned 500` from code-server's /proxy/<bridgePort>/ route, while
+# the buttons themselves still render because they are plain page script.
+# Seen on code-server 4.141.0; deleting extensions.json makes the server
+# rescan the directory and rewrite the file in its own form.
+#
+# To check whether the extension loaded, read the log rather than the CLI:
+#   grep _doActivateExtension \
+#     ~/.local/share/code-server/logs/*/exthost*/remoteexthost.log
 set -eu
 
 PREFIX="${1:-/opt/remote-dev}"

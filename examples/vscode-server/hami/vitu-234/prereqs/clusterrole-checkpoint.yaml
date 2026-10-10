@@ -1,0 +1,18 @@
+# Lets the editor container ask the kubelet to checkpoint the trainer
+# container. The endpoint belongs to the kubelet, not to the API server, but
+# the kubelet authorises a request by asking the API server a
+# SubjectAccessReview, so the permission is an ordinary RBAC rule.
+#
+# Split out of ../../../rbac-exec.yaml, which declares this same cluster-scoped
+# role next to ServiceAccount, Role and RoleBinding objects in namespace
+# `anhvt`. That namespace does not exist here, so applying that file as a whole
+# fails on the namespaced objects. Only the role is missing, and the binding
+# that uses it already lives in rbac-exec.yaml next to this file.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: vscode-checkpoint
+rules:
+- apiGroups: [""]
+  resources: ["nodes/checkpoint"]
+  verbs: ["create"]

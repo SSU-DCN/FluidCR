@@ -38,13 +38,13 @@ docker.io/anhvtssu/kernel-huggingface-gpu:3.2.3-cu128
 
 ### 2.1. Start vscode-server
 
-The pod mounts the hostPath `/opt/remote-dev-instances/vscode-remote-dev-modified` at `/opt/remote-dev`. If the node already has a code-server tree, copy it to a private one; if not, skip this (the init container installs it):
+The pod mounts the hostPath `/opt/remote-dev-instances/vscode-remote-dev-modified` at `/opt/remote-dev`. Create it before the first apply, owned by the UID the containers run as: `DirectoryOrCreate` would otherwise leave it `root:root`, and code-server runs as `1000` and has to create `extensions/` inside it.
 
 ```bash
-sudo cp -a /opt/remote-dev-instances/vscode-remote-dev \
-           /opt/remote-dev-instances/vscode-remote-dev-modified
-sudo chown -R 1000:100 /opt/remote-dev-instances/vscode-remote-dev-modified
+sudo install -d -o 1000 -g 100 /opt/remote-dev-instances/vscode-remote-dev-modified
 ```
+
+Leave it empty: the init container installs code-server on first start. Do not seed it from another instance directory -- those carry a `bin/kubectl` shim that runs commands in the editor container instead of exec-ing into `trainer`.
 
 ```bash
 kubectl apply -f examples/vscode-server/hami/vitu/prereqs

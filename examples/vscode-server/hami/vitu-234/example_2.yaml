@@ -1,0 +1,51 @@
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata: # kpt-merge: kube-system/hami-dra
+  name: hami-dra
+  namespace: kube-system
+  annotations:
+    internal.kpt.dev/upstream-identifier: 'helm.toolkit.fluxcd.io|HelmRelease|kube-system|hami-dra'
+spec:
+  interval: 5m
+  releaseName: hami-dra
+  chart:
+    spec:
+      chart: ./charts/hami-dra
+      reconcileStrategy: Revision
+      sourceRef:
+        kind: GitRepository
+        name: hami-dra-chart
+        namespace: kube-system
+  values:
+    # scheduler:
+    #   kubeScheduler:
+    #     # ⚠️ MUST match your Kubernetes version exactly
+    #     # replace this with your actual version
+    #     imageTag: v1.34.0
+    monitor:
+      enabled: true
+      service:
+        type: NodePort
+        nodePort:
+          metrics: 31995
+  install:
+    createNamespace: true
+    remediation:
+      retries: 3
+  upgrade:
+    remediation:
+      retries: 3
+
+---
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: GitRepository
+metadata: # kpt-merge: kube-system/hami-dra-chart
+  name: hami-dra-chart
+  namespace: kube-system
+  annotations:
+    internal.kpt.dev/upstream-identifier: 'source.toolkit.fluxcd.io|GitRepository|kube-system|hami-dra-chart'
+spec:
+  interval: 5m
+  url: https://github.com/vitu-mafeni/HAMi-DRA
+  ref:
+    tag: hami-dra-0.2.1-fix1

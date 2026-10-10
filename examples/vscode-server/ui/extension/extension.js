@@ -1935,14 +1935,58 @@ function readBody(req) {
 	});
 }
 
+/**
+ * Ask whatever holds the bridge port to let go, if it is another FluidCR bridge.
+ *
+ * code-server runs one extension host per browser window, and a window that is
+ * reloaded or reopened gets a NEW host while the old one is kept alive for the
+ * reconnection grace time. Both activate this extension and both want the same
+ * loopback port: the newcomer used to fail with EADDRINUSE, leaving the panel
+ * buttons talking to a host whose window is gone. The window in front of the
+ * user is the newest one, so it takes the port over.
+ *
+ * Only a FluidCR bridge is asked (it names itself in a response header); anything
+ * else holding the port is left alone and reported.
+ */
+function releaseBridge(port) {
+	return new Promise((resolve) => {
+		const req = http.request(
+			{ host: '127.0.0.1', port, path: '/__release', method: 'POST', timeout: 2000 },
+			(res) => {
+				const ours = Boolean(res.headers['x-fluidcr-bridge']);
+				res.resume();
+				res.on('end', () => resolve(ours && res.statusCode === 200));
+			}
+		);
+		req.on('timeout', () => { req.destroy(); resolve(false); });
+		req.on('error', () => resolve(false));
+		req.end();
+	});
+}
+
+const BRIDGE_LISTEN_ATTEMPTS = 5;
+const BRIDGE_RETRY_MS = 600;
+
 function startBridge(context) {
 	const port = config().get('bridgePort');
+	let disposed = false;
+	let server = null;
 
-	const server = http.createServer(async (req, res) => {
+	const handler = async (req, res) => {
 		const route = (req.url || '').split('?')[0].replace(/\/$/, '') || '/';
-		const command = ROUTES[route];
-
 		res.setHeader('Content-Type', 'application/json');
+		res.setHeader('X-FluidCR-Bridge', '1');
+
+		// A newer window is taking the port over: stop serving, let it bind.
+		if (route === '/__release' && req.method === 'POST') {
+			res.writeHead(200);
+			res.end(JSON.stringify({ ok: true }));
+			OUTPUT.appendLine(`bridge: released port ${port} to a newer window`);
+			setTimeout(closeServer, 50);
+			return;
+		}
+
+		const command = ROUTES[route];
 		if (!command) {
 			res.writeHead(404);
 			res.end(JSON.stringify({ error: 'unknown action' }));
@@ -1962,20 +2006,58 @@ function startBridge(context) {
 		vscode.commands.executeCommand(command, payload.command);
 		res.writeHead(200);
 		res.end(JSON.stringify({ ok: true, command }));
-	});
+	};
 
-	server.on('error', (err) => {
-		OUTPUT.appendLine(`bridge failed on port ${port}: ${err.message}`);
-		vscode.window.showErrorMessage(
-			`FluidCR: panel buttons unavailable, port ${port} is not usable (${err.message}).`
-		);
-	});
+	function closeServer() {
+		if (!server) {
+			return;
+		}
+		const old = server;
+		server = null;
+		old.close();
+		// Keep-alive connections from the panel would otherwise hold the port.
+		if (typeof old.closeAllConnections === 'function') {
+			old.closeAllConnections();
+		}
+	}
 
-	server.listen(port, '127.0.0.1', () => {
-		OUTPUT.appendLine(`bridge listening on 127.0.0.1:${port}`);
-	});
+	function listen(attempt) {
+		if (disposed) {
+			return;
+		}
+		const candidate = http.createServer(handler);
+		candidate.once('error', async (err) => {
+			if (disposed) {
+				return;
+			}
+			if (err.code === 'EADDRINUSE' && attempt < BRIDGE_LISTEN_ATTEMPTS) {
+				const released = await releaseBridge(port);
+				OUTPUT.appendLine(
+					`bridge: port ${port} in use (${released ? 'asked the previous FluidCR window to release it' : 'not a FluidCR bridge'}), retry ${attempt}/${BRIDGE_LISTEN_ATTEMPTS}`
+				);
+				setTimeout(() => listen(attempt + 1), released ? 100 : BRIDGE_RETRY_MS);
+				return;
+			}
+			OUTPUT.appendLine(`bridge failed on port ${port}: ${err.message}`);
+			vscode.window.showErrorMessage(
+				`FluidCR: panel buttons unavailable, port ${port} is not usable (${err.message}). ` +
+				`Another process holds it; change fluidcr.bridgePort (and BRIDGE_PORT in fluidcr-panel.js) or stop that process.`
+			);
+		});
+		candidate.listen(port, '127.0.0.1', () => {
+			server = candidate;
+			OUTPUT.appendLine(`bridge listening on 127.0.0.1:${port}`);
+		});
+	}
 
-	context.subscriptions.push({ dispose: () => server.close() });
+	listen(1);
+
+	context.subscriptions.push({
+		dispose: () => {
+			disposed = true;
+			closeServer();
+		}
+	});
 }
 
 // How long the startup sweep keeps watching for the workbench's own terminal.

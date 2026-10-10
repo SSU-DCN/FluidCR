@@ -80,7 +80,7 @@
         "fluidcr.workdir": {
           "type": "string",
           "default": "/home/jovyan/work",
-          "description": "Working directory the training command runs in."
+          "description": "Directory the CNLab bash terminal starts in. A training command runs in the directory the terminal is in at that moment (cd moves it), not always in this one."
         },
         "fluidcr.logFile": {
           "type": "string",
@@ -121,6 +121,11 @@
           "type": "number",
           "default": 330,
           "description": "Seconds to wait for every rank to reach a safe point when pausing for a checkpoint. Above fluidcr-ctrl's own 300s wait, so its report is what comes back rather than a killed exec."
+        },
+        "fluidcr.platformCheckpointUrl": {
+          "type": "string",
+          "default": "",
+          "description": "URL of a platform endpoint that takes the whole checkpoint (pause, dump, store, record) for this pod, authenticated with the pod's own service account token. Empty keeps the original behaviour: the editor pauses the job and asks the node's kubelet to dump the trainer container itself."
         },
         "fluidcr.bridgePort": {
           "type": "number",

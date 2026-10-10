@@ -799,9 +799,16 @@ function unbuffer(command) {
 	return [parts[0], '-u', ...parts.slice(1)].join(' ');
 }
 
+/**
+ * The command that starts a job. It runs in whatever directory the CNLab bash
+ * session is standing in -- the one its prompt shows -- so `python train.py`
+ * typed in ~ runs ~/train.py, typed in ~/work runs ~/work/train.py, exactly as it
+ * would in any shell. `fluidcr.workdir` is only where a NEW session starts (see
+ * startShell); it used to be forced here as well, which made a job typed in
+ * another directory fail with "can't open file '/home/jovyan/work/train.py'".
+ */
 function buildStartScript(command) {
 	const cfg = config();
-	const workdir = cfg.get('workdir');
 	const logFile = cfg.get('logFile');
 	const launcherArgs = (cfg.get('launcherArgs') || []).join(' ');
 	const logDir = logFile.replace(/\/[^/]*$/, '');
@@ -824,10 +831,10 @@ function buildStartScript(command) {
 	// while the terminal on its fd 1 is not -- CRIU stops at "dangling tty with
 	// sid N on peer fd 1" and the dump fails. Backgrounding the launcher alone
 	// puts the redirection on the only process that survives, so nothing in the
-	// job's tree holds anything but the log file. It also means a bad workdir is
-	// reported now instead of vanishing into a background exit status.
+	// job's tree holds anything but the log file. It also means a failure to
+	// prepare the log is reported now instead of vanishing into a background exit
+	// status.
 	const prepare = [
-		`cd ${workdir}`,
 		`mkdir -p ${logDir}`,
 		`rm -f ${logFile}`
 	].join(' && ');
@@ -1771,6 +1778,71 @@ async function checkpointTraining() {
 	}
 }
 
+/** POST an empty JSON body with the pod's service account token; resolves {status, body}. */
+function postWithPodToken(url, token, seconds) {
+	return new Promise((resolve, reject) => {
+		const target = new URL(url);
+		const client = target.protocol === 'https:' ? https : http;
+		const request = client.request(target, {
+			method: 'POST',
+			headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', 'Content-Length': 2 },
+			timeout: seconds * 1000
+		}, (response) => {
+			let body = '';
+			response.setEncoding('utf8');
+			response.on('data', (chunk) => { body += chunk; });
+			response.on('end', () => resolve({ status: response.statusCode, body: body.trim() }));
+		});
+		request.on('timeout', () => request.destroy(new Error(`no answer within ${seconds}s`)));
+		request.on('error', reject);
+		request.end('{}');
+	});
+}
+
+/** Checkpoint through the platform. The round runs on its side; this only starts it. */
+async function runPlatformCheckpoint(url) {
+	let token;
+	try {
+		token = fs.readFileSync(TOKEN_FILE, 'utf8').trim();
+	} catch (err) {
+		report(`Checkpoint failed: cannot read the service account token: ${err.message}`);
+		vscode.window.showErrorMessage(`FluidCR: checkpoint failed: ${err.message}`);
+		focusPrompt();
+		return;
+	}
+
+	let response;
+	try {
+		response = await postWithPodToken(url, token, 60);
+	} catch (err) {
+		report(`Checkpoint failed: cannot reach the platform: ${err.message}`);
+		vscode.window.showErrorMessage(`FluidCR: checkpoint failed: ${err.message}`);
+		focusPrompt();
+		return;
+	}
+
+	let detail = response.body;
+	let name = '';
+	try {
+		const parsed = JSON.parse(response.body);
+		detail = parsed.detail || parsed.message || response.body;
+		name = (parsed.checkpoint && parsed.checkpoint.name) || '';
+	} catch (err) {
+		// not JSON: show it as it came
+	}
+	if (response.status !== 200) {
+		report(`Checkpoint failed: the platform answered ${response.status}: ${detail || '(no body)'}`);
+		vscode.window.showErrorMessage(`FluidCR: checkpoint failed: ${detail || response.status}`);
+		focusPrompt();
+		return;
+	}
+
+	report(`Checkpoint ${name ? `"${name}" ` : ''}started by the platform: it pauses the job, dumps it and `
+		+ 'stores it where a restore can find it. Follow it under Checkpoints in the portal.');
+	vscode.window.showInformationMessage('FluidCR: checkpoint started. Follow it under Checkpoints in the portal.');
+	focusPrompt();
+}
+
 async function runCheckpoint() {
 	report('\n$ CHECKPOINT TRAINING');
 
@@ -1798,6 +1870,15 @@ async function runCheckpoint() {
 	if (answer !== 'Checkpoint training') {
 		report('Cancelled.');
 		focusPrompt();
+		return;
+	}
+
+	// A platform that records and stores checkpoints itself (fluidcr.platformCheckpointUrl) takes the
+	// whole round: it pauses the job, has the kubelet dump the container and files the archive where
+	// a restore finds it. This editor then neither pauses the job nor talks to the kubelet.
+	const platformUrl = config().get('platformCheckpointUrl');
+	if (platformUrl) {
+		await runPlatformCheckpoint(platformUrl);
 		return;
 	}
 

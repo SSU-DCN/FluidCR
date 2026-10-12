@@ -10,7 +10,7 @@ import ast
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import AbstractSet, List, Union
+from typing import AbstractSet, List, Optional, Tuple, Union
 
 # Cache: filename -> tuple of TrainingLoopSite for training loop range() call sites
 _scan_cache: dict = {}
@@ -180,3 +180,57 @@ def is_training_loop_site(filename: str, lineno: int) -> bool:
         find_training_loop_sites(path)
     cached = _scan_cache.get(key, ())
     return lineno in {s.lineno for s in cached}
+
+
+# Cache: resolved path -> ((for_lineno, end_lineno, range_call_lineno), ...)
+_range_loop_cache: dict = {}
+
+
+def _is_plain_range_loop(node: ast.AST) -> bool:
+    if not isinstance(node, ast.For):
+        return False
+    call = node.iter
+    return (
+        isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Name)
+        and call.func.id == "range"
+        and not call.keywords
+        and 1 <= len(call.args) <= 3
+    )
+
+
+def _range_loop_spans(path: Path) -> tuple:
+    key = str(path)
+    spans = _range_loop_cache.get(key)
+    if spans is None:
+        spans = ()
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+            spans = tuple(
+                (n.lineno, getattr(n, "end_lineno", None) or n.lineno, n.iter.lineno)
+                for n in ast.walk(tree)
+                if _is_plain_range_loop(n)
+            )
+        except (OSError, SyntaxError, ValueError):
+            pass
+        _range_loop_cache[key] = spans
+    return spans
+
+
+def enclosing_range_site(filename: str, lineno: int) -> Optional[Tuple[str, int]]:
+    """Return (resolved path, line of the range() call) of the innermost
+    ``for ... in range(...)`` loop whose body contains *lineno*, or None."""
+    if not filename or filename.startswith("<"):
+        return None
+    try:
+        path = Path(filename).resolve()
+    except (OSError, ValueError):
+        return None
+    if not path.exists():
+        return None
+    best = None
+    for start, end, call_line in _range_loop_spans(path):
+        if start < lineno <= end and (best is None or start > best[0]):
+            best = (start, call_line)
+    return (str(path), best[1]) if best else None
+

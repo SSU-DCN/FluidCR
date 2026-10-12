@@ -6,6 +6,8 @@ checkpoint save/load, RNG state management, and GPU resource cleanup.
 """
 
 import functools
+import itertools
+import operator
 import os
 import sys
 import threading
@@ -47,6 +49,15 @@ _saved_epoch: int = 0
 
 # range() patch: only patch the first matching range(stop) call (see option 3).
 _epoch_range_patch_consumed: bool = False
+
+# (resolved script path, line of the range() call) of the loop that drives one DataLoader
+# epoch per iteration. Found while training, stored in the checkpoint, and used after a
+# restore to resume exactly that loop, whatever shape the training loop has.
+_epoch_site: Optional[tuple] = None
+_site_path_cache: Dict[str, str] = {}
+
+_PACKAGE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__))).replace("\\", "/") + "/"
+_STDLIB_DIR = os.path.dirname(os.__file__).replace("\\", "/") + "/"
 
 # For Hugging Face Trainer: optimizer steps -> batches (step_count * gradient_accumulation_steps).
 _gradient_accumulation_steps: int = 1
@@ -168,6 +179,111 @@ def _maybe_patch_range(stop: int) -> Optional[object]:
     return range(_saved_epoch, stop)
 
 
+def _resolved_site_path(filename: str) -> str:
+    cached = _site_path_cache.get(filename)
+    if cached is None:
+        try:
+            cached = os.path.realpath(filename)
+        except (OSError, ValueError):
+            cached = filename
+        _site_path_cache[filename] = cached
+    return cached
+
+
+def _resolve_epoch_range(args: tuple, filename: str, lineno: int) -> Optional[range]:
+    """range(*args) resumed at the saved epoch, when this call is the recorded epoch loop."""
+    global _epoch_range_patch_consumed
+    if _epoch_range_patch_consumed or _saved_epoch <= 0 or _epoch_site is None:
+        return None
+    if lineno != _epoch_site[1] or _resolved_site_path(filename) != _epoch_site[0]:
+        return None
+    try:
+        values = [operator.index(a) for a in args]
+    except TypeError:
+        return None
+    if len(values) == 1:
+        start, stop, step = 0, values[0], 1
+    elif len(values) == 2:
+        start, stop, step = values[0], values[1], 1
+    elif len(values) == 3:
+        start, stop, step = values
+    else:
+        return None
+    if step <= 0:
+        return None
+    new_start = start + _saved_epoch * step
+    if new_start >= stop:
+        return None
+    _epoch_range_patch_consumed = True
+    log("Patching epoch range: range(%s) -> range(%d, %d, %d)" % (", ".join(map(str, values)), new_start, stop, step))
+    return range(new_start, stop, step)
+
+
+def _is_user_frame_file(filename: str) -> bool:
+    if not filename or filename.startswith("<"):
+        return False
+    norm = filename.replace("\\", "/")
+    if "/site-packages/" in norm or "/dist-packages/" in norm:
+        return False
+    return not norm.startswith(_PACKAGE_DIR) and not norm.startswith(_STDLIB_DIR)
+
+
+def _discover_epoch_site() -> Optional[tuple]:
+    """Innermost range() loop, in the user's own code, around the DataLoader loop being entered."""
+    from fluidcr._ast_scan import enclosing_range_site
+
+    frame = sys._getframe(1)
+    for _ in range(64):
+        if frame is None:
+            break
+        filename = frame.f_code.co_filename
+        if _is_user_frame_file(filename):
+            site = enclosing_range_site(filename, frame.f_lineno)
+            if site is not None:
+                return site
+        frame = frame.f_back
+    return None
+
+
+def _loader_len(loader: Any) -> Optional[int]:
+    try:
+        return len(loader)
+    except (TypeError, NotImplementedError):
+        return None
+
+
+def _note_dataloader_iteration(loader: Any) -> None:
+    """Learn steps_per_epoch and the epoch loop from the first training DataLoader iterated."""
+    global _steps_per_epoch, _epoch_site
+    length = _loader_len(loader)
+    if _steps_per_epoch is None and length:
+        _steps_per_epoch = length
+    if _epoch_site is None and length and length == _steps_per_epoch:
+        _epoch_site = _discover_epoch_site()
+
+
+def _install_dataloader_patch(dataloader_cls: Any) -> None:
+    """Route every way of iterating a DataLoader (plain for, enumerate, iter, next)
+    through the epoch bookkeeping and the post-restore batch skip."""
+    original_iter = dataloader_cls.__iter__
+
+    @functools.wraps(original_iter)
+    def _patched_iter(self: Any) -> Any:
+        global _dataloader_skip
+        _note_dataloader_iteration(self)
+        iterator = original_iter(self)
+        skip = _dataloader_skip
+        if skip > 0:
+            length = _loader_len(self)
+            if length is None or _steps_per_epoch is None or length == _steps_per_epoch:
+                _dataloader_skip = 0
+                log("Resuming dataloader -- skipping %d batches." % skip)
+                return itertools.islice(iterator, skip, None)
+        return iterator
+
+    dataloader_cls.__iter__ = _patched_iter
+
+
 # ---------------------------------------------------------------------------
 # RNG state helpers
 # ---------------------------------------------------------------------------
@@ -244,6 +360,8 @@ def _save_checkpoint(path: str) -> None:
         payload["epoch"] = epoch
         payload["step_in_epoch"] = step_in_epoch
         payload["steps_per_epoch"] = _steps_per_epoch
+        if _epoch_site is not None:
+            payload["epoch_site"] = list(_epoch_site)
 
     for idx, mdl in enumerate(models):
         inner = _unwrap_model(mdl)
@@ -418,7 +536,7 @@ def _try_load_checkpoint() -> None:
             warn(f"checkpoint has optimizer[{idx}] but only {len(optimizers)} optimizer(s) tracked")
 
     # Restore step counts ---------------------------------------------------
-    global _dataloader_skip, _steps_per_epoch, _saved_epoch
+    global _dataloader_skip, _steps_per_epoch, _saved_epoch, _epoch_site
     step_counts = ckpt.get("step_counts", [])
     for idx, count in enumerate(step_counts):
         if idx < len(optimizers):
@@ -437,6 +555,9 @@ def _try_load_checkpoint() -> None:
         _saved_epoch = int(epoch)
         _steps_per_epoch = int(steps_per_epoch)
         _dataloader_skip = int(step_in_epoch)
+        site = ckpt.get("epoch_site")
+        if site and len(site) == 2:
+            _epoch_site = (str(site[0]), int(site[1]))
         log(f"Resuming from epoch {_saved_epoch} (step {step_in_epoch}/{steps_per_epoch})")
     elif step_counts:
         # step_counts are optimizer steps; multiply by gradient_accumulation_steps
@@ -718,6 +839,16 @@ def _apply_patches(_module: Any) -> None:
         _try_load_checkpoint()
 
     optim.Optimizer.__init__ = _patched_optimizer_init  # type: ignore[method-assign]
+
+    if os.environ.get("FLUIDCR_DISABLE_DATALOADER_PATCH", "").strip().lower() in {"1", "true", "yes"}:
+        log("FLUIDCR_DISABLE_DATALOADER_PATCH set; leaving DataLoader iteration unmodified.", level="INFO")
+    else:
+        try:
+            from torch.utils.data import DataLoader
+
+            _install_dataloader_patch(DataLoader)
+        except Exception as exc:  # pragma: no cover - defensive
+            warn(f"could not patch DataLoader iteration: {exc}")
 
     log("Patches applied -- tracking torch.nn.Module & torch.optim.Optimizer")
 

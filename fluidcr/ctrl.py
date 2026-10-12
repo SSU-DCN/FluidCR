@@ -8,6 +8,8 @@ This module provides:
     GPU-using worker PIDs registered by running Launcher instances.
   - ``resume`` subcommand to remove lock files under ``/checkpoint/<PPID>/lock*``
     for specific PPIDs or for all pending checkpoints.
+  - ``snapshot`` subcommand to send SIGUSR2 to the GPU worker(s): checkpoint
+    at the next optimizer step and keep training (``fluidcr.twophase``).
 - A lightweight HTTP server that exposes the same actions for external
   controllers to call via REST. The server is intended to run *inside* the
   training container; the controller talks to it over the Pod IP.
@@ -357,6 +359,28 @@ def checkpoint_ranks(targets) -> Dict[int, str]:
     return results
 
 
+def snapshot_workers() -> Dict[int, str]:
+    """Send SIGUSR2 to every registered GPU worker: checkpoint, keep training.
+
+    Unlike ``checkpoint_ranks`` nothing is waited for. The Worker takes the
+    snapshot at its next optimizer step and persists it in the background; the
+    launcher never parks and no lock is written. Progress is in the Worker's
+    log (``Persisted checkpoint ...``) and in the checkpoint sidecar.
+    """
+    workers = registered_worker_pids()
+    results: Dict[int, str] = {}
+    for _launcher_pid, worker_pid in workers.items():
+        if not _pid_uses_gpu(worker_pid):
+            results[worker_pid] = "skipped-no-gpu"
+            continue
+        try:
+            os.kill(worker_pid, signal.SIGUSR2)
+            results[worker_pid] = "snapshot-signalled"
+        except ProcessLookupError:
+            results[worker_pid] = "gone"
+    return results
+
+
 def pending_lock_paths() -> List[str]:
     """Return absolute path of every checkpoint lock file currently present.
 
@@ -629,6 +653,8 @@ class _CtrlRequestHandler(BaseHTTPRequestHandler):
             self._handle_checkpoint()
         elif self.path == "/resume":
             self._handle_resume()
+        elif self.path == "/snapshot":
+            self._send_json(200, {"results": snapshot_workers()})
         else:
             self._send_json(404, {"error": "not-found"})
 
@@ -778,6 +804,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Resume all pending checkpoints under the base directory.",
     )
 
+    # snapshot ----------------------------------------------------------------
+    subparsers.add_parser(
+        "snapshot",
+        help="Checkpoint without stopping: SIGUSR2 to the GPU worker(s); the "
+        "snapshot is taken at the next optimizer step and persisted in the "
+        "background while training continues.",
+    )
+
     # status ------------------------------------------------------------------
     subparsers.add_parser(
         "status",
@@ -861,6 +895,15 @@ def main_cli(argv: Optional[List[str]] = None) -> int:
                 print(f"PPID {ppid}: {status}")
         else:
             parser.error("resume: one of --ppid/--all is required")
+        return 0
+
+    if args.command == "snapshot":
+        results = snapshot_workers()
+        if not results:
+            print(f"No GPU-using workers detected (registry {_WORKER_REGISTRY_DIR}).")
+            return 1
+        for pid, status in results.items():
+            print(f"PID {pid}: {status}")
         return 0
 
     if args.command == "status":

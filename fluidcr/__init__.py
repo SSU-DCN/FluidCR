@@ -36,6 +36,7 @@ import os
 import signal
 import sys
 import threading
+import time
 from typing import Any, Iterable, Iterator, Optional, Tuple
 
 from fluidcr._config import CHECKPOINT_PATH, EXIT_CODE, log, warn
@@ -760,6 +761,29 @@ def _sigusr1_handler(signum: int, frame: Any) -> None:
 
 if hasattr(signal, "SIGUSR1"):
     signal.signal(signal.SIGUSR1, _sigusr1_handler)
+
+
+# ---------------------------------------------------------------------------
+# SIGUSR2: checkpoint and keep training
+# ---------------------------------------------------------------------------
+#
+# The other checkpoint. SIGUSR1 saves and ends the Worker because a migration
+# needs the GPU free; SIGUSR2 only records a request, and the optimizer-step
+# hook takes a two-phase snapshot at the next boundary and persists it in the
+# background while training continues (see ``fluidcr.twophase``). Nothing is
+# touched from the handler itself: CUDA work from an asynchronous signal
+# handler would land at an arbitrary point of the iteration.
+
+
+def _checkpoint_continue_handler(signum: int, frame: Any) -> None:
+    from fluidcr import twophase
+
+    log("SIGUSR2 received: checkpoint at the next optimizer step, training continues.")
+    twophase.request_snapshot()
+
+
+if hasattr(signal, "SIGUSR2"):
+    signal.signal(signal.SIGUSR2, _checkpoint_continue_handler)
 
 
 # ---------------------------------------------------------------------------

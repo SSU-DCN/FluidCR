@@ -24,6 +24,7 @@ from fluidcr._config import (
     warn,
 )
 from fluidcr.backends import AbstractBackend, register
+from fluidcr import twophase as _twophase
 
 # ---------------------------------------------------------------------------
 # Tracking state
@@ -211,10 +212,14 @@ def _restore_rng_states(rng: Dict[str, Any]) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _save_checkpoint(path: str) -> None:
-    """Serialize all tracked state to *path*."""
-    import torch
+def _build_payload() -> Dict[str, Any]:
+    """Assemble the checkpoint dictionary over the live tensors (no copy).
 
+    Shared by the migration save, which serialises it at once, and by the
+    two-phase checkpoint (``fluidcr.twophase``), which first copies every
+    tensor into its own buffers so training can go on while the file is
+    written.
+    """
     models = _root_models()
     optimizers = _live_refs(_tracked_optimizers)
 
@@ -259,6 +264,25 @@ def _save_checkpoint(path: str) -> None:
             "cls": type(opt).__qualname__,
             "state_dict": opt.state_dict(),
         })
+    return payload
+
+
+def _save_checkpoint(path: str) -> None:
+    """Serialize all tracked state to *path* (the migration save)."""
+    import torch
+
+    # A checkpoint-and-continue persist may still be writing the same file;
+    # two writers on one .tmp would corrupt both.
+    try:
+        from fluidcr import twophase
+
+        twophase.wait_for_persist()
+    except Exception:
+        pass
+
+    payload = _build_payload()
+    step_counts = payload["step_counts"]
+    global_step = step_counts[0] if step_counts else 0
 
     ckpt_dir = os.path.dirname(path)
     if ckpt_dir:
@@ -704,12 +728,17 @@ def _apply_patches(_module: Any) -> None:
         # optimizer.step.__func__ when wrapping step; assigning a plain function
         # breaks with AttributeError on newer torch.
         def _counted_step(opt: optim.Optimizer, *a: Any, **kw: Any) -> Any:
+            # A two-phase snapshot issued at the previous boundary may still
+            # be copying; this step is the first thing that mutates the state.
+            _twophase.before_step(opt)
             result = _orig_step(*a, **kw)
             opt._fluidcr_step += 1  # type: ignore[attr-defined]
             # Coordinated-checkpoint rendezvous: a lockstep point across all
             # ranks where the backward all-reduce is done and no training
             # collective is in flight (no-op unless FLUIDCR_DISTRIBUTED=1).
             _maybe_coordinated_checkpoint(opt)
+            # Checkpoint-and-continue (periodic or SIGUSR2), same boundary.
+            _twophase.after_step(opt, opt._fluidcr_step)  # type: ignore[attr-defined]
             return result
 
         self.step = types.MethodType(_counted_step, self)  # type: ignore[assignment]

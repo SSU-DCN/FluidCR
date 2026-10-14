@@ -1,0 +1,162 @@
+# fluidcr-api — the FluidCR checkpoint executor the ml-platform's quota-api
+# calls for its FluidCR backend (quota_api/fluidcr_checkpoint_service.py in the
+# ml-platform repo). Source: examples/vscode-server/api. Published to GHCR by
+# .github/workflows/docker-images.yml on every v* tag
+# (`git tag v0.3.1 && git push origin v0.3.1` -> ghcr.io/vitu-mafeni/fluidcr-api:0.3.1).
+# Not docker.io/anhvtssu/fluidcr-api:0.1.0: that predates the bearer-token
+# auth and FLUIDCR_API_CTRL_COMMAND used here.
+#
+# Part of deploy/ml-platform, deployed together with its namespace
+# (namespace.yaml), its token Secret fluidcr-api-auth (secrets.yaml) and the
+# archive-stager: `kubectl apply -f deploy/ml-platform/`, or GitOps pointed at
+# that directory. Rollout steps: the ml-platform repo's deploy/fluidcr/README.md.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: fluidcr-api
+  namespace: fluidcr-system
+---
+# Kernel pods live in the Enterprise Gateway namespace: fluidcr-api reads them
+# (hostIP for the kubelet, container state) and execs fluidcr-ctrl in them.
+# Only its checkpoint route is used — restores go through Enterprise Gateway —
+# so no `create` on pods.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: fluidcr-api
+  namespace: enterprise-gateway
+rules:
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list"]
+- apiGroups: [""]
+  resources: ["pods/exec"]
+  verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: fluidcr-api
+  namespace: enterprise-gateway
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: fluidcr-api
+subjects:
+- kind: ServiceAccount
+  name: fluidcr-api
+  namespace: fluidcr-system
+---
+# The kubelet authorizes POST /checkpoint with a SubjectAccessReview for
+# nodes/checkpoint, so it is an ordinary (cluster-scoped) RBAC rule.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: fluidcr-api-checkpoint
+rules:
+- apiGroups: [""]
+  resources: ["nodes/checkpoint"]
+  verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: fluidcr-api-checkpoint
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: fluidcr-api-checkpoint
+subjects:
+- kind: ServiceAccount
+  name: fluidcr-api
+  namespace: fluidcr-system
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fluidcr-api
+  namespace: fluidcr-system
+  labels:
+    app: fluidcr-api
+spec:
+  # One replica on purpose: its one-round-per-container lock is in memory.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: fluidcr-api
+  template:
+    metadata:
+      labels:
+        app: fluidcr-api
+    spec:
+      serviceAccountName: fluidcr-api
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        runAsNonRoot: true
+      containers:
+      - name: api
+        image: ghcr.io/vitu-mafeni/fluidcr-api:0.3.1
+        imagePullPolicy: IfNotPresent
+        ports:
+        - containerPort: 8080
+          name: http
+        env:
+        - name: FLUIDCR_API_KUBECTL
+          value: /usr/local/bin/kubectl
+        - name: FLUIDCR_API_KUBELET_PORT
+          value: "10250"
+        # Where kernel-pod.yaml.j2 stages fluidcr-ctrl; it is not on the
+        # kernel container's own PATH for `kubectl exec`. Must match
+        # quota-api's FLUIDCR_CTRL_COMMAND (config.py default).
+        - name: FLUIDCR_API_CTRL_COMMAND
+          value: /opt/fluidcr/bin/fluidcr-ctrl
+        - name: FLUIDCR_API_AUTH_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: fluidcr-api-auth
+              key: token
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: http
+          initialDelaySeconds: 3
+          periodSeconds: 10
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: http
+          # A round holds a worker thread for minutes; restarting the pod
+          # under it would leave the job paused.
+          initialDelaySeconds: 15
+          periodSeconds: 30
+          timeoutSeconds: 10
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: "1"
+            memory: 512Mi
+        volumeMounts:
+        - mountPath: /tmp
+          name: tmp
+      volumes:
+      - name: tmp
+        emptyDir: {}
+---
+# ClusterIP only: quota-api is the one caller.
+apiVersion: v1
+kind: Service
+metadata:
+  name: fluidcr-api
+  namespace: fluidcr-system
+spec:
+  selector:
+    app: fluidcr-api
+  ports:
+  - name: http
+    port: 8080
+    targetPort: http

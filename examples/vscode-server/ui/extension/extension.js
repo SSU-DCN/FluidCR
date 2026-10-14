@@ -799,9 +799,16 @@ function unbuffer(command) {
 	return [parts[0], '-u', ...parts.slice(1)].join(' ');
 }
 
+/**
+ * The command that starts a job. It runs in whatever directory the CNLab bash
+ * session is standing in -- the one its prompt shows -- so `python train.py`
+ * typed in ~ runs ~/train.py, typed in ~/work runs ~/work/train.py, exactly as it
+ * would in any shell. `fluidcr.workdir` is only where a NEW session starts (see
+ * startShell); it used to be forced here as well, which made a job typed in
+ * another directory fail with "can't open file '/home/jovyan/work/train.py'".
+ */
 function buildStartScript(command) {
 	const cfg = config();
-	const workdir = cfg.get('workdir');
 	const logFile = cfg.get('logFile');
 	const launcherArgs = (cfg.get('launcherArgs') || []).join(' ');
 	const logDir = logFile.replace(/\/[^/]*$/, '');
@@ -824,10 +831,10 @@ function buildStartScript(command) {
 	// while the terminal on its fd 1 is not -- CRIU stops at "dangling tty with
 	// sid N on peer fd 1" and the dump fails. Backgrounding the launcher alone
 	// puts the redirection on the only process that survives, so nothing in the
-	// job's tree holds anything but the log file. It also means a bad workdir is
-	// reported now instead of vanishing into a background exit status.
+	// job's tree holds anything but the log file. It also means a failure to
+	// prepare the log is reported now instead of vanishing into a background exit
+	// status.
 	const prepare = [
-		`cd ${workdir}`,
 		`mkdir -p ${logDir}`,
 		`rm -f ${logFile}`
 	].join(' && ');
@@ -1771,6 +1778,71 @@ async function checkpointTraining() {
 	}
 }
 
+/** POST an empty JSON body with the pod's service account token; resolves {status, body}. */
+function postWithPodToken(url, token, seconds) {
+	return new Promise((resolve, reject) => {
+		const target = new URL(url);
+		const client = target.protocol === 'https:' ? https : http;
+		const request = client.request(target, {
+			method: 'POST',
+			headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', 'Content-Length': 2 },
+			timeout: seconds * 1000
+		}, (response) => {
+			let body = '';
+			response.setEncoding('utf8');
+			response.on('data', (chunk) => { body += chunk; });
+			response.on('end', () => resolve({ status: response.statusCode, body: body.trim() }));
+		});
+		request.on('timeout', () => request.destroy(new Error(`no answer within ${seconds}s`)));
+		request.on('error', reject);
+		request.end('{}');
+	});
+}
+
+/** Checkpoint through the platform. The round runs on its side; this only starts it. */
+async function runPlatformCheckpoint(url) {
+	let token;
+	try {
+		token = fs.readFileSync(TOKEN_FILE, 'utf8').trim();
+	} catch (err) {
+		report(`Checkpoint failed: cannot read the service account token: ${err.message}`);
+		vscode.window.showErrorMessage(`FluidCR: checkpoint failed: ${err.message}`);
+		focusPrompt();
+		return;
+	}
+
+	let response;
+	try {
+		response = await postWithPodToken(url, token, 60);
+	} catch (err) {
+		report(`Checkpoint failed: cannot reach the platform: ${err.message}`);
+		vscode.window.showErrorMessage(`FluidCR: checkpoint failed: ${err.message}`);
+		focusPrompt();
+		return;
+	}
+
+	let detail = response.body;
+	let name = '';
+	try {
+		const parsed = JSON.parse(response.body);
+		detail = parsed.detail || parsed.message || response.body;
+		name = (parsed.checkpoint && parsed.checkpoint.name) || '';
+	} catch (err) {
+		// not JSON: show it as it came
+	}
+	if (response.status !== 200) {
+		report(`Checkpoint failed: the platform answered ${response.status}: ${detail || '(no body)'}`);
+		vscode.window.showErrorMessage(`FluidCR: checkpoint failed: ${detail || response.status}`);
+		focusPrompt();
+		return;
+	}
+
+	report(`Checkpoint ${name ? `"${name}" ` : ''}started by the platform: it pauses the job, dumps it and `
+		+ 'stores it where a restore can find it. Follow it under Checkpoints in the portal.');
+	vscode.window.showInformationMessage('FluidCR: checkpoint started. Follow it under Checkpoints in the portal.');
+	focusPrompt();
+}
+
 async function runCheckpoint() {
 	report('\n$ CHECKPOINT TRAINING');
 
@@ -1798,6 +1870,15 @@ async function runCheckpoint() {
 	if (answer !== 'Checkpoint training') {
 		report('Cancelled.');
 		focusPrompt();
+		return;
+	}
+
+	// A platform that records and stores checkpoints itself (fluidcr.platformCheckpointUrl) takes the
+	// whole round: it pauses the job, has the kubelet dump the container and files the archive where
+	// a restore finds it. This editor then neither pauses the job nor talks to the kubelet.
+	const platformUrl = config().get('platformCheckpointUrl');
+	if (platformUrl) {
+		await runPlatformCheckpoint(platformUrl);
 		return;
 	}
 
@@ -1935,14 +2016,58 @@ function readBody(req) {
 	});
 }
 
+/**
+ * Ask whatever holds the bridge port to let go, if it is another FluidCR bridge.
+ *
+ * code-server runs one extension host per browser window, and a window that is
+ * reloaded or reopened gets a NEW host while the old one is kept alive for the
+ * reconnection grace time. Both activate this extension and both want the same
+ * loopback port: the newcomer used to fail with EADDRINUSE, leaving the panel
+ * buttons talking to a host whose window is gone. The window in front of the
+ * user is the newest one, so it takes the port over.
+ *
+ * Only a FluidCR bridge is asked (it names itself in a response header); anything
+ * else holding the port is left alone and reported.
+ */
+function releaseBridge(port) {
+	return new Promise((resolve) => {
+		const req = http.request(
+			{ host: '127.0.0.1', port, path: '/__release', method: 'POST', timeout: 2000 },
+			(res) => {
+				const ours = Boolean(res.headers['x-fluidcr-bridge']);
+				res.resume();
+				res.on('end', () => resolve(ours && res.statusCode === 200));
+			}
+		);
+		req.on('timeout', () => { req.destroy(); resolve(false); });
+		req.on('error', () => resolve(false));
+		req.end();
+	});
+}
+
+const BRIDGE_LISTEN_ATTEMPTS = 5;
+const BRIDGE_RETRY_MS = 600;
+
 function startBridge(context) {
 	const port = config().get('bridgePort');
+	let disposed = false;
+	let server = null;
 
-	const server = http.createServer(async (req, res) => {
+	const handler = async (req, res) => {
 		const route = (req.url || '').split('?')[0].replace(/\/$/, '') || '/';
-		const command = ROUTES[route];
-
 		res.setHeader('Content-Type', 'application/json');
+		res.setHeader('X-FluidCR-Bridge', '1');
+
+		// A newer window is taking the port over: stop serving, let it bind.
+		if (route === '/__release' && req.method === 'POST') {
+			res.writeHead(200);
+			res.end(JSON.stringify({ ok: true }));
+			OUTPUT.appendLine(`bridge: released port ${port} to a newer window`);
+			setTimeout(closeServer, 50);
+			return;
+		}
+
+		const command = ROUTES[route];
 		if (!command) {
 			res.writeHead(404);
 			res.end(JSON.stringify({ error: 'unknown action' }));
@@ -1962,20 +2087,58 @@ function startBridge(context) {
 		vscode.commands.executeCommand(command, payload.command);
 		res.writeHead(200);
 		res.end(JSON.stringify({ ok: true, command }));
-	});
+	};
 
-	server.on('error', (err) => {
-		OUTPUT.appendLine(`bridge failed on port ${port}: ${err.message}`);
-		vscode.window.showErrorMessage(
-			`FluidCR: panel buttons unavailable, port ${port} is not usable (${err.message}).`
-		);
-	});
+	function closeServer() {
+		if (!server) {
+			return;
+		}
+		const old = server;
+		server = null;
+		old.close();
+		// Keep-alive connections from the panel would otherwise hold the port.
+		if (typeof old.closeAllConnections === 'function') {
+			old.closeAllConnections();
+		}
+	}
 
-	server.listen(port, '127.0.0.1', () => {
-		OUTPUT.appendLine(`bridge listening on 127.0.0.1:${port}`);
-	});
+	function listen(attempt) {
+		if (disposed) {
+			return;
+		}
+		const candidate = http.createServer(handler);
+		candidate.once('error', async (err) => {
+			if (disposed) {
+				return;
+			}
+			if (err.code === 'EADDRINUSE' && attempt < BRIDGE_LISTEN_ATTEMPTS) {
+				const released = await releaseBridge(port);
+				OUTPUT.appendLine(
+					`bridge: port ${port} in use (${released ? 'asked the previous FluidCR window to release it' : 'not a FluidCR bridge'}), retry ${attempt}/${BRIDGE_LISTEN_ATTEMPTS}`
+				);
+				setTimeout(() => listen(attempt + 1), released ? 100 : BRIDGE_RETRY_MS);
+				return;
+			}
+			OUTPUT.appendLine(`bridge failed on port ${port}: ${err.message}`);
+			vscode.window.showErrorMessage(
+				`FluidCR: panel buttons unavailable, port ${port} is not usable (${err.message}). ` +
+				`Another process holds it; change fluidcr.bridgePort (and BRIDGE_PORT in fluidcr-panel.js) or stop that process.`
+			);
+		});
+		candidate.listen(port, '127.0.0.1', () => {
+			server = candidate;
+			OUTPUT.appendLine(`bridge listening on 127.0.0.1:${port}`);
+		});
+	}
 
-	context.subscriptions.push({ dispose: () => server.close() });
+	listen(1);
+
+	context.subscriptions.push({
+		dispose: () => {
+			disposed = true;
+			closeServer();
+		}
+	});
 }
 
 // How long the startup sweep keeps watching for the workbench's own terminal.

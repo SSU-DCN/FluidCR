@@ -6,15 +6,21 @@ step ends the round. Nothing here knows about HTTP, archives or manifests.
 """
 
 import json
+import os
 import re
 import time
 from typing import Callable, Sequence
 
 from . import kube
 
-PAUSE_COMMAND = ["fluidcr-ctrl", "checkpoint", "--rank", "all"]
-RESUME_COMMAND = ["fluidcr-ctrl", "resume", "--all"]
-STATUS_COMMAND = ["fluidcr-ctrl", "status"]
+# `kubectl exec` resolves a bare name on the container's own PATH, which only
+# holds fluidcr-ctrl when the image or a webhook put it there. A pod that stages
+# FluidCR elsewhere names the full path instead.
+CTRL = os.environ.get("FLUIDCR_API_CTRL_COMMAND", "fluidcr-ctrl")
+
+PAUSE_COMMAND = [CTRL, "checkpoint", "--rank", "all"]
+RESUME_COMMAND = [CTRL, "resume", "--all"]
+STATUS_COMMAND = [CTRL, "status"]
 
 # The rank branch prints only these three: `checkpoint-signalled`,
 # `skipped-no-gpu` for a worker holding no GPU, and `gone` for one that exited

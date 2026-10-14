@@ -26,6 +26,13 @@
 	// Must match fluidcr.bridgePort in the extension's package.json.
 	var BRIDGE_PORT = 39217;
 
+	// code-server's own root path. It is "/" when code-server is served
+	// directly, but a reverse proxy may serve it under a path prefix (the
+	// ml-platform serves it under /workloads/<user>/kernels/<id>/vscode/).
+	// The workbench page is served at that root, so the directory part of
+	// the page's path is the prefix.
+	var ROOT = window.location.pathname.replace(/[^/]*$/, '');
+
 	var BUTTONS = [
 		{
 			id: 'start',
@@ -119,7 +126,7 @@
 
 	function send(spec, button) {
 		button.disabled = true;
-		fetch(window.location.origin + '/proxy/' + BRIDGE_PORT + spec.route, { method: 'POST' })
+		fetch(window.location.origin + ROOT + 'proxy/' + BRIDGE_PORT + spec.route, { method: 'POST' })
 			.then(function (response) {
 				if (!response.ok) {
 					throw new Error('bridge returned ' + response.status);

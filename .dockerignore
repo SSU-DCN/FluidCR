@@ -6,3 +6,5 @@ dist
 docs
 benchmarking
 examples
+# Dockerfile.payload ships the VS Code UI.
+!examples/vscode-server/ui

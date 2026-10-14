@@ -199,17 +199,38 @@ def _range_proxy(*args, **kwargs):
     Only patches range() calls at detected training-loop sites.
     Set FLUIDCR_EPOCH_RANGE_USE_AST=0 for legacy first-matching-call behavior (e.g. exec/-c).
     """
-    if len(args) != 1 or len(kwargs) != 0:
-        return _original_range(*args, **kwargs)
-    stop = args[0]
-    try:
-        stop_int = int(stop)
-    except (TypeError, ValueError):
+    if kwargs or not 1 <= len(args) <= 3:
         return _original_range(*args, **kwargs)
 
     try:
         from fluidcr.backends import pytorch as _pt
     except ImportError:
+        return _original_range(*args, **kwargs)
+
+    if _pt._saved_epoch <= 0 or _pt._epoch_range_patch_consumed:
+        return _original_range(*args, **kwargs)
+
+    # The epoch loop recorded while training (any loop shape: range(n), range(1, n + 1),
+    # plain for over the DataLoader, enumerate, helper functions). Nothing else is touched.
+    if _pt._epoch_site is not None:
+        try:
+            frame = inspect.currentframe()
+            caller = frame.f_back if frame is not None else None
+            patched = (
+                _pt._resolve_epoch_range(args, caller.f_code.co_filename, caller.f_lineno)
+                if caller is not None
+                else None
+            )
+        except Exception:
+            patched = None
+        return patched if patched is not None else _original_range(*args, **kwargs)
+
+    if len(args) != 1:
+        return _original_range(*args, **kwargs)
+    stop = args[0]
+    try:
+        stop_int = int(stop)
+    except (TypeError, ValueError):
         return _original_range(*args, **kwargs)
 
     use_ast = _USE_AST_FOR_RANGE_PATCH

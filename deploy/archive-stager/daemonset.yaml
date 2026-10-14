@@ -1,0 +1,108 @@
+# Moves kubelet checkpoint archives from /var/lib/kubelet/checkpoints onto the
+# shared checkpoint storage every node mounts at STAGER_STORAGE_DIR, so a restore
+# can land on any node. See archive_stager.py for the HTTP calls.
+#
+# Prerequisites:
+#   * the shared storage is mounted on every node at the same host path
+#     (/shared-pvc/checkpoint-storage below) and is writable by uid 0 -- an NFS
+#     export with root_squash will refuse the copy
+#   * a Secret holding the bearer token callers must send:
+#       kubectl -n fluidcr-system create secret generic fluidcr-archive-stager \
+#         --from-literal=token="$(openssl rand -hex 32)"
+#
+# APPLY
+#   kubectl apply -k deploy/archive-stager
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: fluidcr-archive-stager
+  namespace: fluidcr-system
+  labels:
+    app: fluidcr-archive-stager
+spec:
+  selector:
+    matchLabels:
+      app: fluidcr-archive-stager
+  template:
+    metadata:
+      labels:
+        app: fluidcr-archive-stager
+    spec:
+      # Every node that can run a checkpointed pod needs one; archives are
+      # written on whichever node that is. Tolerating every taint keeps it on
+      # tainted GPU nodes; the affinity keeps it off control-plane nodes,
+      # which run no workloads and usually lack the shared checkpoint mount
+      # (the pod would sit Pending there on the hostPath type check).
+      tolerations:
+        - operator: Exists
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: node-role.kubernetes.io/control-plane
+                    operator: DoesNotExist
+                  - key: node-role.kubernetes.io/master
+                    operator: DoesNotExist
+      containers:
+        - name: stager
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "/opt/stager/archive_stager.py"]
+          ports:
+            - name: http
+              containerPort: 8299
+          env:
+            - name: STAGER_PORT
+              value: "8299"
+            - name: STAGER_SOURCE_DIR
+              value: /var/lib/kubelet/checkpoints
+            - name: STAGER_STORAGE_DIR
+              value: /shared-pvc/checkpoint-storage
+            - name: STAGER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: fluidcr-archive-stager
+                  key: token
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 30
+          # Archives are root-only (0600): reading and unlinking them needs
+          # uid 0, and so does writing them back out root-only.
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 500m
+              memory: 128Mi
+          volumeMounts:
+            - name: checkpoints
+              mountPath: /var/lib/kubelet/checkpoints
+            - name: storage
+              mountPath: /shared-pvc/checkpoint-storage
+            - name: script
+              mountPath: /opt/stager
+              readOnly: true
+      volumes:
+        - name: checkpoints
+          hostPath:
+            path: /var/lib/kubelet/checkpoints
+            type: DirectoryOrCreate
+        # Directory, not DirectoryOrCreate: on a node without the shared mount
+        # the pod stays Pending instead of silently filling the root disk.
+        - name: storage
+          hostPath:
+            path: /shared-pvc/checkpoint-storage
+            type: Directory
+        - name: script
+          configMap:
+            name: fluidcr-archive-stager
+            defaultMode: 0555

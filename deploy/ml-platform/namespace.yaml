@@ -1,0 +1,6 @@
+# Namespace for the FluidCR services: fluidcr-api (fluidcr-api.yaml), the
+# archive-stager (archive-stager.yaml) and their token Secrets (secrets.yaml).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: fluidcr-system

@@ -36,7 +36,7 @@ metadata:
     # migration without being re-applied.
     app: fluidcr-notebook
   annotations:
-    checkpoint-restore.crio.io/notebook: "/var/lib/kubelet/checkpoints/checkpoint-fluidcr-notebook-demo_fluidcr-notebook-notebook-2026-10-01T13:56:21+09:00.tar"
+    checkpoint-restore.crio.io/notebook: "/var/lib/kubelet/checkpoints/checkpoint-fluidcr-notebook-demo_fluidcr-notebook-notebook-2026-10-12T20:47:05+09:00.tar"
     fluidcr.dcnlab.com/inject: "true"
     fluidcr.dcnlab.com/mode: "notebook"
     fluidcr.dcnlab.com/checkpoint-claim: "fluidcr-notebook-checkpoint"

@@ -102,6 +102,14 @@ def _wait_for_lock_removal() -> None:
         time.sleep(POLL_INTERVAL)
 
 
+def _remove_lock_quietly() -> None:
+    """Remove the lock file, ignoring one that is already gone."""
+    try:
+        os.remove(LOCK_PATH)
+    except OSError:
+        pass
+
+
 def _memfd_create(name: str) -> int:
     """Create an anonymous in-memory file and return its descriptor.
 
@@ -169,6 +177,33 @@ def _close_quietly(fd: Optional[int]) -> None:
         pass
 
 
+def _wait_through_interrupt(proc: subprocess.Popen) -> None:
+    """Wait for the Worker, riding out a Ctrl+C instead of abandoning it.
+
+    A terminal delivers Ctrl+C to the whole foreground process group, so the
+    Worker receives the same SIGINT and is already winding down, possibly in
+    the middle of saving. Returning at once would orphan it, cut its last output
+    off from whoever is following this process, and surface the interrupt as a
+    traceback. The first interrupt therefore keeps waiting; a second one kills
+    the Worker, the way out of one that ignores SIGINT. KeyboardInterrupt is
+    raised again once the Worker is gone, so the caller still ends the run.
+    """
+    interrupted = False
+    while True:
+        try:
+            proc.wait()
+            break
+        except KeyboardInterrupt:
+            if interrupted:
+                proc.kill()
+            else:
+                interrupted = True
+                _log("[Launcher] Interrupted. Waiting for the Worker to exit "
+                     "(Ctrl+C again to kill it).")
+    if interrupted:
+        raise KeyboardInterrupt
+
+
 def _spawn_worker(
     command: List[str],
     env: Dict[str, str],
@@ -203,7 +238,7 @@ def _spawn_worker(
 
     register_worker_pid(launcher_pid, proc.pid)
     try:
-        proc.wait()
+        _wait_through_interrupt(proc)
     finally:
         unregister_worker_pid(launcher_pid)
     return proc.returncode
@@ -271,7 +306,14 @@ def main(command: List[str]) -> int:
         _create_lock()
         _log(f"[Launcher] Lock at {LOCK_PATH}. Waiting for controller...")
 
-        _wait_for_lock_removal()
+        try:
+            _wait_for_lock_removal()
+        except KeyboardInterrupt:
+            # The held checkpoint dies with this process, so nobody is coming
+            # back for this snapshot. Left behind, the lock would still be
+            # listed by `fluidcr-ctrl` as a parked job.
+            _remove_lock_quietly()
+            raise
         _log("[Launcher] Snapshot complete. Resuming...")
 
 
@@ -318,5 +360,12 @@ def main_cli() -> int:
     DEBUG = debug
 
     user_command = _normalize_command(argv)
-    return main(user_command)
+    try:
+        return main(user_command)
+    except KeyboardInterrupt:
+        # Ctrl+C is how a run started from a terminal is meant to end, so it is
+        # reported with the status a shell gives an interrupted command rather
+        # than as a traceback.
+        _log("[Launcher] Interrupted.")
+        return 130
 

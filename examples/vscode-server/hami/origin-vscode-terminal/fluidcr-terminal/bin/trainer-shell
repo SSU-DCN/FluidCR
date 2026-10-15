@@ -1,0 +1,129 @@
+#!/bin/sh
+# Opens a bash in the container that gets checkpointed, with the functions of
+# fluidcr.bashrc loaded, so a training job typed there survives the checkpoint.
+#
+#   trainer-shell                 interactive shell (the terminal profile)
+#   trainer-shell attach          stream the running job, then stay as a shell;
+#                                 exits at once when there is no job to show
+#   trainer-shell attach --check  exit 0 only when there is a job to attach to
+#
+# How the container is reached:
+#   FLUIDCR_EXEC       full command prefix, e.g. "docker exec -i trainer"; empty
+#                      runs bash right here (editor and job in one container)
+#   POD_NAME           pod to exec into (default: this pod, from hostname)
+#   FLUIDCR_CONTAINER  container to exec into (default: trainer)
+#   FLUIDCR_KUBECTL    kubectl binary (default: <prefix>/bin/kubectl, then PATH)
+#   FLUIDCR_WINDOW_PID set by the extension: hang up once this process is gone
+#
+# The rcfile is sent along on every call and written into the container
+# rather than read from a shared volume: the container needs no mount for it,
+# and a restored container, whose filesystem is as old as the checkpoint, gets
+# the current one with its next terminal.
+here=$(dirname "$(readlink -f "$0")")
+rcfile=$here/../shell/fluidcr.bashrc
+
+mode=shell
+if [ "${1-}" = attach ]; then
+  mode=attach
+  [ "${2-}" = --check ] && mode=check
+fi
+
+# Runs inside the container as `bash -c`: $1 is the rcfile, $2 the mode, $3
+# the session token. Written through a temp file so a terminal opening at the
+# same moment never reads half of it. An interactive session records its PID
+# under the token and carries the token in its environment, so `stop` below
+# can find it again and be sure it is still the same process.
+remote='
+rc=$HOME/.fluidcr/bashrc
+sessions=$HOME/.fluidcr/sessions
+mkdir -p "$sessions" && printf "%s\n" "$1" >"$rc.$$" && mv -f "$rc.$$" "$rc" || exit 1
+if [ "$2" != check ]; then
+  # Drop records of sessions that are gone without being stopped, such as
+  # those a restored container brings back from before its checkpoint.
+  for f in "$sessions"/*; do
+    [ -e "$f" ] || continue
+    grep -qz "^FLUIDCR_SESSION=${f##*/}\$" "/proc/$(cat "$f")/environ" 2>/dev/null || rm -f "$f"
+  done
+  echo $$ >"$sessions/$3"
+  export FLUIDCR_SESSION=$3
+fi
+case $2 in
+  shell)  exec bash --rcfile "$rc" -i ;;
+  check)  . "$rc" >/dev/null 2>&1; fluidcr-attach --check ;;
+  attach) exec bash --rcfile "$rc" -ic "fluidcr-attach --check || exit 0; fluidcr-attach; FLUIDCR_RC=\$? exec bash --rcfile \"\$0\" -i" "$rc" ;;
+esac'
+
+# Hangs up the session of token $1, as closing an ordinary terminal would.
+stop='
+f=$HOME/.fluidcr/sessions/$1
+pid=$(cat "$f" 2>/dev/null)
+rm -f "$f"
+[ -n "$pid" ] && grep -qz "^FLUIDCR_SESSION=$1\$" "/proc/$pid/environ" 2>/dev/null && kill -HUP "$pid"
+exit 0'
+
+if [ -n "${FLUIDCR_EXEC+set}" ]; then
+  # Word-split on purpose: it is a command line.
+  # shellcheck disable=SC2086
+  into() { $FLUIDCR_EXEC "$@"; }
+  into_tty() { exec $FLUIDCR_EXEC "$@"; }
+else
+  kubectl=${FLUIDCR_KUBECTL:-}
+  if [ -z "$kubectl" ]; then
+    # Installed as <prefix>/extensions/<extension>/bin/trainer-shell, next to
+    # <prefix>/bin/kubectl.
+    kubectl=$here/../../../bin/kubectl
+    [ -x "$kubectl" ] || kubectl=kubectl
+  fi
+  pod=${POD_NAME:-$(hostname)}
+  container=${FLUIDCR_CONTAINER:-trainer}
+  tty=
+  [ -t 0 ] && tty=-t
+  into() { "$kubectl" exec -i "$pod" -c "$container" -- "$@"; }
+  # shellcheck disable=SC2086
+  into_tty() { exec "$kubectl" exec -i $tty "$pod" -c "$container" -- "$@"; }
+fi
+
+if [ "$mode" = check ]; then
+  into bash -c "$remote" fluidcr-shell "$(cat "$rcfile")" check
+  exit
+fi
+
+# Closing a terminal hangs up the session it runs, and the shell then hangs
+# up its jobs. A session reached through `kubectl exec` gets no such signal:
+# the container side outlives the client, so a job followed there would run
+# on unseen and keep counting as followed. So the session is hung up here,
+# once the client has ended for whatever reason: the tab was closed, the
+# window went away, or the shell simply exited (then there is nothing left to
+# hang up).
+#
+# A window going away does not end the client by itself: code-server keeps a
+# terminal's process for hours after the page is closed or reloaded, in case
+# it reconnects. The extension host does go with its window, so a watcher
+# ends the client once the extension host it was given is gone.
+#
+# The client runs in the background so that the editor's SIGHUP is handled at
+# once instead of after the client has exited; an asynchronous command would
+# otherwise read /dev/null, hence the explicit stdin. into_tty execs, so
+# $client is the client itself.
+token=$(hostname)-$$-$(date +%s)
+trap 'kill -HUP "$client" 2>/dev/null' HUP TERM
+trap : INT
+exec 3<&0
+into_tty bash -c "$remote" fluidcr-shell "$(cat "$rcfile")" "$mode" "$token" <&3 &
+client=$!
+watcher=
+if [ -n "${FLUIDCR_WINDOW_PID-}" ]; then
+  (
+    while kill -0 "$FLUIDCR_WINDOW_PID" 2>/dev/null; do sleep 2; done
+    kill -HUP "$client" 2>/dev/null
+  ) </dev/null &
+  watcher=$!
+fi
+status=0
+while kill -0 "$client" 2>/dev/null; do
+  wait "$client"
+  status=$?
+done
+[ -n "$watcher" ] && kill "$watcher" 2>/dev/null
+into bash -c "$stop" fluidcr-stop "$token" </dev/null >/dev/null 2>&1
+exit "$status"

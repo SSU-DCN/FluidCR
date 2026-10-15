@@ -21,285 +21,38 @@ spec:
     runAsGroup: 100
     fsGroup: 100
 
-  initContainers:
-  - name: provision-code-server
-    image: 192.168.40.246:30080/anhvt/curl:8.11.1
-    imagePullPolicy: IfNotPresent
-    command: ["sh", "-c"]
-    args:
-    - |
-      set -e
-      # install.sh caches into ~/.cache; $HOME is not writable for a non-root
-      # UID, so point it at /tmp.
-      export HOME=/tmp
-
-      if [ -x /opt/remote-dev/bin/code-server ]; then
-        echo "code-server already present in /opt/remote-dev, skipping install."
-        exit 0
-      fi
-
-      curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 https://code-server.dev/install.sh \
-        | sh -s -- --method=standalone --prefix=/opt/remote-dev
-    securityContext:
-      runAsUser: 0
-      runAsGroup: 0
-    volumeMounts:
-    - mountPath: /opt/remote-dev
-      name: remote-dev
-
-  - name: provision-kubectl
-    image: 192.168.40.246:30080/anhvt/curl:8.11.1
-    imagePullPolicy: IfNotPresent
-    command: ["sh", "-c"]
-    args:
-    - |
-      set -e
-      if [ -x /opt/remote-dev/bin/kubectl ]; then
-        echo "kubectl already present in /opt/remote-dev, skipping download."
-        exit 0
-      fi
-
-      # Pinned to the cluster's own version rather than stable.txt so the
-      # client cannot drift ahead of the API server after an upgrade.
-      curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 \
-        -o /opt/remote-dev/bin/kubectl.tmp \
-        https://dl.k8s.io/release/v1.35.0/bin/linux/amd64/kubectl
-      chmod 0755 /opt/remote-dev/bin/kubectl.tmp
-      mv /opt/remote-dev/bin/kubectl.tmp /opt/remote-dev/bin/kubectl
-    securityContext:
-      runAsUser: 0
-      runAsGroup: 0
-    volumeMounts:
-    - mountPath: /opt/remote-dev
-      name: remote-dev
-
-  - name: provision-editor-config
-    image: 192.168.40.246:30080/anhvt/curl:8.11.1
-    imagePullPolicy: IfNotPresent
-    command: ["sh", "-c"]
-    args:
-    - |
-      set -e
-
-      # Default terminal profile của code-server trỏ vào script này.
-      #
-      # Tên pod lấy từ hostname chứ không hardcode: mọi container trong pod
-      # dùng chung UTS namespace nên hostname luôn bằng tên pod, kể cả sau khi
-      # đổi metadata.name. Không dùng ${env:POD_NAME} trong settings.json vì
-      # việc thay thế biến ở terminal profile phụ thuộc phiên bản VS Code,
-      # còn script thì không.
-      cat > /opt/remote-dev/bin/trainer-shell <<'EOF'
-      #!/bin/sh
-      POD="${POD_NAME:-$(hostname)}"
-      # Written by the vscode container onto the workspace volume; see there.
-      RC=/home/jovyan/work/.vscode/fluidcr.bashrc
-      if [ "$1" = attach ]; then
-        # Run by the folderOpen task in /home/jovyan/work/.vscode/tasks.json.
-        # With a job to show, stream it and stay on as an ordinary trainer
-        # shell once it ends; with none, exit so the task closes its terminal.
-        exec /opt/remote-dev/bin/kubectl exec -it "$POD" -c trainer -- \
-          bash --rcfile "$RC" -ic \
-          'fluidcr-attach --check || exit 0; fluidcr-attach; exec bash --rcfile "$0" -i' "$RC"
-      fi
-      exec /opt/remote-dev/bin/kubectl exec -it "$POD" -c trainer -- bash --rcfile "$RC" -i
-      EOF
-      chmod 0755 /opt/remote-dev/bin/trainer-shell
-
-      # User settings chỉ ghi khi chưa có, để sửa tay trong UI không bị init
-      # container ghi đè ở lần recreate pod sau. Muốn lấy lại bản gốc thì xoá
-      # file này đi.
-      mkdir -p /opt/remote-dev/user-data/User
-      if [ ! -f /opt/remote-dev/user-data/User/settings.json ]; then
-        cat > /opt/remote-dev/user-data/User/settings.json <<'EOF'
-      {
-        "terminal.integrated.defaultProfile.linux": "trainer",
-        "terminal.integrated.profiles.linux": {
-          "trainer": {
-            "path": "/opt/remote-dev/bin/trainer-shell",
-            "icon": "server-process"
-          },
-          "editor container": {
-            "path": "bash",
-            "args": ["-l"],
-            "icon": "terminal-bash"
-          }
-        },
-        "security.workspace.trust.enabled": false,
-        "task.allowAutomaticTasks": "on"
-      }
-      EOF
-      fi
-      # Keys added after the file was first written are merged into it, so a
-      # hand-edited file still picks them up. Inserted right after the opening
-      # brace, which stays valid JSON whatever follows.
-      if ! grep -q '"task.allowAutomaticTasks"' /opt/remote-dev/user-data/User/settings.json; then
-        sed -i '1s/^{/{ "task.allowAutomaticTasks": "on",/' /opt/remote-dev/user-data/User/settings.json
-      fi
-
-      # hostPath có thể đã tồn tại với owner root từ lần chạy trước.
-      chown -R 1000:100 /opt/remote-dev/user-data
-      chown 1000:100 /opt/remote-dev/bin/trainer-shell
-    securityContext:
-      runAsUser: 0
-      runAsGroup: 0
-    volumeMounts:
-    - mountPath: /opt/remote-dev
-      name: remote-dev
-
   containers:
   # Editor only. Never checkpointed, holds no GPU.
   - name: vscode
     image: 192.168.40.246:30080/anhvt/kernel-huggingface-gpu:3.2.3-cu128
     imagePullPolicy: IfNotPresent
-    command: ["sh", "-c"]
-    args:
-    - |
-      # Bản vanilla không cài extension nào (bản có panel FluidCR dùng
-      # ../../ui/install.sh và cần --extensions-dir trỏ vào hostPath), nên để
-      # code-server dùng mặc định $HOME/.local/share/code-server/extensions.
-      # Đổi lại: extension cài từ UI nằm trên writable layer nên mất mỗi lần
-      # recreate pod — muốn giữ thì thêm lại
-      # `--extensions-dir /opt/remote-dev/extensions`.
-      #
-      # --user-data-dir thì vẫn trỏ vào hostPath: settings, workspace trust và
-      # layout của panel terminal đều sống ở đây, trong đó có profile terminal
-      # mặc định trỏ vào container trainer.
-      #
-      # Only the trainer is checkpointed, so a restored pod comes back with the
-      # job still running but none of the editor terminals that were showing
-      # it. This task reattaches one each time the folder is opened. Written
-      # only when absent, so a project's own tasks.json is left alone.
-      mkdir -p /home/jovyan/work/.vscode
-      # The rcfile trainer-shell starts every trainer terminal with. It
-      # lives on the workspace volume rather than in the trainer's
-      # ~/.bashrc because a container checkpoint did not carry an edit to
-      # that file across a restore, so a restored trainer lost the
-      # functions. Rewritten on every start, so changes here always land.
-      cat > /home/jovyan/work/.vscode/fluidcr.bashrc <<'FLUIDCR_BASHRC'
-      # Written by the vscode container on every start; edits are lost.
-      # Login-shell setup first (~/.profile sources ~/.bashrc and conda).
-      [ -f "$HOME/.profile" ] && . "$HOME/.profile"
-      # `python <script>.py` typed here would hang off this `kubectl exec`
-      # session, outside the tree a container checkpoint dumps. These functions
-      # run it under PID 1 through fluidcr-launcher instead, while its output
-      # still streams here, Ctrl+C still stops it and $? is still its exit
-      # status. `command python ...` bypasses them.
-      python()  { _fluidcr_python python "$@"; }
-      python3() { _fluidcr_python python3 "$@"; }
-
-      _fluidcr_python() {
-        local py=$1 a unbuffered=-u
-        shift
-        for a in "$@"; do
-          case $a in
-            -c|-m) break ;;
-            -u) unbuffered= ;;
-            -*) ;;
-            *.py) _fluidcr_run "$py" $unbuffered "$@"; return ;;
-            *) break ;;
-          esac
-        done
-        command "$py" "$@"
-      }
-
-      _fluidcr_run() {
-        local state=$HOME/logs/train running
-        # A second job would truncate the log the first one still holds open,
-        # and CRIU refuses to restore a file whose size changed after the dump.
-        running=$(pgrep -f '^[^ ]*python[^ ]* [^ ]*/fluidcr-launcher( |$)' | head -n 1)
-        if [ -n "$running" ]; then
-          echo "fluidcr: a job is already running (launcher PID $running); stop it first." >&2
-          return 1
-        fi
-        mkdir -p "$HOME/logs"
-        rm -f "$state.pid" "$state.rc"
-        # setsid -f always forks, so the job is reparented to PID 1 at once.
-        # Its stdio must not be this terminal's pty, or the dump fails on it.
-        # The bash stays as group leader only to record the exit status. It
-        # traps the stop signals with a no-op rather than ignoring them, since
-        # an ignored signal would be inherited by the job, and the trap runs
-        # only after the job has ended. $BASHPID, not the usual PID variable:
-        # Kubernetes collapses a doubled dollar sign in container args to one.
-        setsid -f bash -c '
-          echo $BASHPID > "$0.pid"
-          trap : INT HUP TERM
-          fluidcr-launcher --debug "$@"
-          echo $? > "$0.rc"
-        ' "$state" "$@" </dev/null >"$state.log" 2>&1
-        while [ ! -s "$state.pid" ]; do sleep 0.1; done
-        _fluidcr_follow "$(cat "$state.pid")" 1
-      }
-
-      # Streams the job's log from byte $2 on until the job is gone, then
-      # returns its exit status and removes the log. The subshell is the
-      # terminal's foreground job, so Ctrl+C lands on it, and it passes the
-      # signal on to the job's whole process group. tail, started in the
-      # background, ignores SIGINT: it keeps printing the job's shutdown output
-      # and exits by itself once the job is gone.
-      _fluidcr_follow() {
-        local pid=$1 from=$2 state=$HOME/logs/train rc
-        (
-          trap 'kill -INT -- -$pid 2>/dev/null' INT HUP
-          tail -c +"$from" -f --pid="$pid" "$state.log" &
-          while kill -0 $! 2>/dev/null; do wait $!; done
-        )
-        rc=1
-        [ -s "$state.rc" ] && rc=$(cat "$state.rc")
-        rm -f "$state.log" "$state.pid" "$state.rc"
-        return "$rc"
-      }
-
-      # Reattaches this terminal to a job whose terminal is gone, typically
-      # after a restore: only the trainer is checkpointed, the editor's
-      # terminals are not. Shows the whole log, then behaves as if the job had
-      # been started here. --check only reports whether there is such a job:
-      # alive, and not already followed by another terminal.
-      fluidcr-attach() {
-        local state=$HOME/logs/train pid size
-        pid=$(cat "$state.pid" 2>/dev/null)
-        if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null \
-            || pgrep -f -- "--pid=$pid " >/dev/null; then
-          [ "$1" = --check ] || echo "fluidcr: no job to attach to." >&2
-          return 1
-        fi
-        [ "$1" = --check ] && return 0
-        # Split at a fixed byte, so a line written meanwhile is neither lost
-        # nor shown twice.
-        size=$(stat -c %s "$state.log")
-        head -c "$size" "$state.log"
-        if ls "${FLUIDCR_CHECKPOINT_DIR:-/checkpoint}"/*/lock >/dev/null 2>&1; then
-          echo "fluidcr: the job is parked at a checkpoint; run 'fluidcr-ctrl resume --all' to continue it."
-        fi
-        _fluidcr_follow "$pid" "$(expr "$size" + 1)"
-      }
-      FLUIDCR_BASHRC
-      if [ ! -f /home/jovyan/work/.vscode/tasks.json ]; then
-        cat > /home/jovyan/work/.vscode/tasks.json <<'EOF'
-      {
-        "version": "2.0.0",
-        "tasks": [
-          {
-            "label": "FluidCR job",
-            "type": "process",
-            "command": "/opt/remote-dev/bin/trainer-shell",
-            "args": ["attach"],
-            "runOptions": { "runOn": "folderOpen" },
-            "presentation": {
-              "reveal": "always",
-              "focus": true,
-              "panel": "dedicated",
-              "close": true
-            },
-            "problemMatcher": []
-          }
-        ]
-      }
-      EOF
-      fi
-      exec /opt/remote-dev/bin/code-server \
-        --bind-addr 0.0.0.0:8890 --auth none \
-        --user-data-dir /opt/remote-dev/user-data \
-        /home/jovyan/work
+    # Runs straight from the hostPath, which fluidcr-terminal/install.sh fills
+    # on the node beforehand.
+    #
+    # --user-data-dir: settings and the panel layout outlive a pod recreate.
+    # --extensions-dir: holds the FluidCR terminal extension, which makes a
+    #   shell in the trainer container the default terminal and reopens the
+    #   job's terminal after a restore. Extensions installed from the UI land
+    #   here too, so they also outlive a recreate.
+    # --reconnection-grace-time: how long the terminals of a window that lost
+    #   its connection are kept for it to come back (default 3 hours). A
+    #   terminal that is gone stops the job it was running, as an ordinary
+    #   terminal would, so a closed or reloaded page stops it within a minute
+    #   rather than hours later; a shorter network drop does not.
+    command:
+    - /opt/remote-dev/bin/code-server
+    - --bind-addr
+    - 0.0.0.0:8890
+    - --auth
+    - none
+    - --reconnection-grace-time
+    - "60"
+    - --disable-workspace-trust
+    - --user-data-dir
+    - /opt/remote-dev/user-data
+    - --extensions-dir
+    - /opt/remote-dev/extensions
+    - /home/jovyan/work
     env:
     - name: HOME
       value: /home/jovyan
@@ -400,9 +153,12 @@ spec:
 
   volumes:
   - name: remote-dev
+    # Directory, not DirectoryOrCreate: on a node where install.sh never ran
+    # the pod fails to start and names the missing path, instead of starting
+    # an editor with nothing in it.
     hostPath:
       path: /opt/remote-dev-instances/vscode-remote-dev-terminal-origin
-      type: DirectoryOrCreate
+      type: Directory
   - name: workspace
     persistentVolumeClaim:
       claimName: vscode-workspace-origin

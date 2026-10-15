@@ -1,0 +1,25 @@
+{
+  "name": "fluidcr-terminal",
+  "displayName": "FluidCR terminal",
+  "description": "Terminals in the checkpointed container, and reattaching the job after a restore.",
+  "publisher": "fluidcr",
+  "version": "0.1.0",
+  "engines": { "vscode": "^1.80.0" },
+  "extensionKind": ["workspace"],
+  "main": "./extension.js",
+  "activationEvents": ["onStartupFinished"],
+  "contributes": {
+    "terminal": {
+      "profiles": [
+        { "id": "fluidcr.trainer", "title": "trainer", "icon": "server-process" }
+      ]
+    },
+    "configurationDefaults": {
+      "terminal.integrated.defaultProfile.linux": "trainer",
+      "terminal.integrated.enablePersistentSessions": false
+    },
+    "commands": [
+      { "command": "fluidcr.attach", "title": "Attach to job", "category": "FluidCR" }
+    ]
+  }
+}

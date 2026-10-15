@@ -1,0 +1,29 @@
+# Workspace bền vững cho pod `vscode-origin` (bản VS Code vanilla).
+#
+# Tên riêng, không dùng lại `vscode-workspace` của các biến thể vitu/vitu-234:
+# chúng mount chung một PVC, nên mọi file cấu hình editor ghi vào
+# /home/jovyan/work (.vscode/tasks.json, settings.json) sẽ áp cho cả bản có
+# panel FluidCR. PVC riêng là thứ cho phép hai pod chạy song song mà không
+# giẫm lên cấu hình của nhau.
+#
+# PVC mới được cấp một thư mục rỗng trên NFS, nên dist/*.whl và train.py phải
+# copy sang trước khi trainer chạy; nfs-csi đặt dữ liệu ở
+# /nfs/checkpoints/<ns>-<pvc>-<pv-uid> trên chính gpu-1 (nó là NFS server),
+# nên copy bằng cp thường rồi chown 1000:100.
+#
+# Để riêng file, KHÔNG gộp vào vscode-split-hami.yaml: gộp chung thì
+# `kubectl delete -f vscode-split-hami.yaml` sẽ xoá luôn PVC. nfs-csi có
+# reclaimPolicy Retain nên data vẫn nằm trên NFS server, nhưng PV rơi vào
+# trạng thái Released và PVC mới sẽ được cấp thư mục rỗng khác — muốn lấy lại
+# phải bind tay.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: vscode-workspace-origin
+  namespace: anhvt-cr
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: nfs-csi
+  resources:
+    requests:
+      storage: 10Gi

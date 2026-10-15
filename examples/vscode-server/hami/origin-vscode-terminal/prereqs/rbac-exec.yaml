@@ -1,0 +1,72 @@
+# Bản sao cho namespace anhvt-cr của ../../rbac-exec.yaml.
+#
+# Pod chuyển từ `anhvt` sang `anhvt-cr` vì webhook mutate.hami.io loại trừ
+# `anhvt` trong namespaceSelector, mà không có webhook thì các limit
+# nvidia.com/gpumem và nvidia.com/gpucores không được viết lại thành
+# ResourceClaim — không node nào quảng bá chúng nên pod nằm Pending. Service
+# account và RBAC là namespaced, nên phải tạo lại ở đây.
+#
+# Lets the editor container drive the trainer container through `kubectl exec`.
+# The namespace's default service account cannot do this: the cluster-wide
+# `kernel-controller` role grants `create` on `pods`, which is not the same as
+# `create` on the `pods/exec` subresource. `kubectl auth can-i create pods/exec`
+# answers yes against that role and the API server still denies the call, so
+# trust the exec itself, not can-i.
+#
+# Scope is deliberately narrow: exec into pods of this namespace, nothing else.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: vscode-exec
+  namespace: anhvt-cr
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: vscode-exec
+  namespace: anhvt-cr
+rules:
+# kubectl exec resolves the pod before opening the stream, so plain `get` on
+# pods is required alongside the subresource.
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get"]
+- apiGroups: [""]
+  resources: ["pods/exec"]
+  verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: vscode-exec
+  namespace: anhvt-cr
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: vscode-exec
+subjects:
+- kind: ServiceAccount
+  name: vscode-exec
+  namespace: anhvt-cr
+---
+# Lets the editor container ask the kubelet to checkpoint the trainer
+# container. The endpoint belongs to the kubelet, not to the API server, but
+# the kubelet authorises a request by asking the API server a
+# SubjectAccessReview, so the permission is an ordinary RBAC rule.
+#
+# The ClusterRole `vscode-checkpoint` itself is cluster-scoped and already
+# created by ../../rbac-exec.yaml, so only a binding is added here — under its
+# own name, so that applying this file cannot drop the `anhvt` subject from the
+# original binding.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: vscode-checkpoint-anhvt-cr
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: vscode-checkpoint
+subjects:
+- kind: ServiceAccount
+  name: vscode-exec
+  namespace: anhvt-cr

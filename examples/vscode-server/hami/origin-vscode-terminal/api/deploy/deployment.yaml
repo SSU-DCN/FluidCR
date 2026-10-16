@@ -1,0 +1,87 @@
+# One API serves every pod: the namespace, pod and container come from the URL.
+# So these objects carry the same names as ../../../../api/deploy/, and only one
+# of the two folders is ever applied. This one supersedes it.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fluidcr-api
+  namespace: anhvt-cr
+  labels:
+    app: fluidcr-api
+spec:
+  # One replica on purpose. The "one round at a time per container" lock lives
+  # in the process's memory, so a second pod would happily start a second dump
+  # of a container the first one is already dumping.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: fluidcr-api
+  template:
+    metadata:
+      labels:
+        app: fluidcr-api
+    spec:
+      serviceAccountName: fluidcr-api
+      # Pinned away from storage-gpu-0 for two reasons. Its CRI-O is not
+      # configured for the plain-HTTP registry at 192.168.40.246:30080, so an
+      # image served from there never pulls on that node; and its kubelet has
+      # been silent since 2026-09-28 while the node still reports Ready, so a
+      # pod scheduled onto it stays Pending with no events and the rollout
+      # never finishes.
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - key: kubernetes.io/hostname
+                operator: In
+                values: ["gpu-1", "gpu-3"]
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        runAsNonRoot: true
+      containers:
+      - name: api
+        image: docker.io/anhvtssu/fluidcr-api:0.1.0
+        imagePullPolicy: Always
+        ports:
+        - containerPort: 8080
+          name: http
+        env:
+        - name: FLUIDCR_API_KUBECTL
+          value: /usr/local/bin/kubectl
+        - name: FLUIDCR_API_KUBELET_PORT
+          value: "10250"
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: http
+          initialDelaySeconds: 3
+          periodSeconds: 10
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: http
+          # Well above the longest step: a round holds a worker thread for
+          # minutes, and restarting the pod underneath it would cut the answer
+          # off with the job left paused.
+          initialDelaySeconds: 15
+          periodSeconds: 30
+          timeoutSeconds: 10
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: "1"
+            memory: 512Mi
+        volumeMounts:
+        - mountPath: /tmp
+          name: tmp
+      volumes:
+      # An emptyDir rather than the writable layer, so the
+      # readOnlyRootFilesystem option stays open later.
+      - name: tmp
+        emptyDir: {}

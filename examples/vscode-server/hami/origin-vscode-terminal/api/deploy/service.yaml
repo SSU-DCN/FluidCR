@@ -1,0 +1,20 @@
+# One API serves every pod: the namespace, pod and container come from the URL.
+# So these objects carry the same names as ../../../../api/deploy/, and only one
+# of the two folders is ever applied. This one supersedes it.
+#
+# NodePort because the caller is outside the cluster. Inside it, the API is
+# http://fluidcr-api.anhvt-cr.svc:8080 and the NodePort is unnecessary.
+apiVersion: v1
+kind: Service
+metadata:
+  name: fluidcr-api
+  namespace: anhvt-cr
+spec:
+  type: NodePort
+  selector:
+    app: fluidcr-api
+  ports:
+  - name: http
+    port: 8080
+    targetPort: http
+    nodePort: 30088

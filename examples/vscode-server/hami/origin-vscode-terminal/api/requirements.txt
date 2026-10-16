@@ -1,0 +1,6 @@
+# Pinned to what the tests were run against.
+fastapi==0.141.1
+uvicorn[standard]==0.53.0
+# The pod manifest travels as YAML: read out of the pod, handed to the caller,
+# handed back to /restore.
+pyyaml==6.0.3

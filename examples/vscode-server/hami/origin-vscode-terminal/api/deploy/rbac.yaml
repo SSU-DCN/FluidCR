@@ -1,0 +1,79 @@
+# One API serves every pod: the namespace, pod and container come from the URL.
+# So these objects carry the same names as ../../../../api/deploy/, and only one
+# of the two folders is ever applied. This one supersedes it.
+#
+# What the API needs, and nothing more.
+#
+# A separate account from `vscode-exec`, which belongs to the pod being
+# checkpointed: an account that can dump a container should not be the one
+# handed to every editor session.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: fluidcr-api
+  namespace: anhvt-cr
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: fluidcr-api
+  namespace: anhvt-cr
+rules:
+# `get` reads the pod three times over: status.hostIP to find the kubelet to
+# post a dump to, the last-applied annotation a restore is rebuilt from, and
+# the container status a restore waits on. `create` is the restore itself.
+# `list` is not used by the API; it is what makes `kubectl get pods` work when
+# debugging from inside the container.
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list", "create"]
+# kubectl exec resolves the pod before opening the stream, so plain `get` on
+# pods above is required alongside this subresource.
+- apiGroups: [""]
+  resources: ["pods/exec"]
+  verbs: ["create"]
+# No `delete` here, deliberately: a restore refuses to run until the name it
+# needs is free, and the caller is the one who runs the delete. Note that this
+# withholds nothing today -- the enterprise-gateway chart binds ClusterRole
+# `kernel-controller` to the group `system:serviceaccounts`, so every account in
+# the cluster already has create and delete on pods. What keeps this API from
+# removing a pod is that it has no code that does, not this rule.
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: fluidcr-api
+  namespace: anhvt-cr
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: fluidcr-api
+subjects:
+- kind: ServiceAccount
+  name: fluidcr-api
+  namespace: anhvt-cr
+---
+# The checkpoint endpoint belongs to the kubelet, not to the API server, but the
+# kubelet authorises a request by asking the API server a SubjectAccessReview,
+# so the permission is an ordinary RBAC rule. Cluster-scoped because `nodes` is.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: fluidcr-api-checkpoint
+rules:
+- apiGroups: [""]
+  resources: ["nodes/checkpoint"]
+  verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: fluidcr-api-checkpoint
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: fluidcr-api-checkpoint
+subjects:
+- kind: ServiceAccount
+  name: fluidcr-api
+  namespace: anhvt-cr

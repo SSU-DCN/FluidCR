@@ -11,12 +11,13 @@
   "contributes": {
     "terminal": {
       "profiles": [
-        { "id": "fluidcr.trainer", "title": "trainer", "icon": "server-process" }
+        { "id": "fluidcr.trainer", "title": "CNLab bash", "icon": "server-process" }
       ]
     },
     "configurationDefaults": {
-      "terminal.integrated.defaultProfile.linux": "trainer",
-      "terminal.integrated.enablePersistentSessions": false
+      "terminal.integrated.defaultProfile.linux": "CNLab bash",
+      "terminal.integrated.enablePersistentSessions": true,
+      "terminal.integrated.persistentSessionReviveProcess": "never"
     },
     "commands": [
       { "command": "fluidcr.attach", "title": "Attach to job", "category": "FluidCR" }

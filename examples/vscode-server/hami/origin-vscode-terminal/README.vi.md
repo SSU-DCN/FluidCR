@@ -38,8 +38,8 @@ origin-vscode-terminal/
 
 Extension `fluidcr.fluidcr-terminal` làm 3 việc:
 
-- Đặt profile terminal **trainer** làm mặc định.
-- Khi mở editor, nếu có job đang chạy mà chưa terminal nào theo dõi, nó tự mở terminal **FluidCR job**.
+- Đặt profile terminal **CNLab bash** làm mặc định.
+- Mỗi terminal **CNLab bash** khi mở ra sẽ tự nhận job nếu có job đang chạy mà chưa terminal nào theo dõi (sau restore, hoặc sau reload). Khi mở editor, nếu cửa sổ không có terminal nào nhận job, extension tự mở một terminal **CNLab bash** để theo dõi job.
 - Thêm lệnh **FluidCR: Attach to job** vào Command Palette.
 
 Workspace của người dùng (PVC) không chứa file nào của tính năng này. Ngoại lệ duy nhất là `dist/`, nơi chứa wheel FluidCR để trainer cài.
@@ -61,7 +61,7 @@ Job chạy dưới PID 1 nên nằm trong checkpoint. Terminal chỉ là nơi xe
 
 ### 1. Mở terminal
 
-- Extension khai báo profile **trainer**, profile này chạy `bin/trainer-shell`.
+- Extension khai báo profile **CNLab bash**, profile này chạy `bin/trainer-shell`.
 - `trainer-shell` chạy `kubectl exec -it <pod> -c trainer` và gửi nội dung `fluidcr.bashrc` làm tham số. Phía trainer ghi nội dung đó ra `~/.fluidcr/bashrc` rồi chạy `bash --rcfile` với file này.
 - Mỗi terminal có một mã session. Trainer lưu `~/.fluidcr/sessions/<mã>`, chứa PID của bash, để sau này dừng đúng session đó (xem mục 5).
 
@@ -92,29 +92,27 @@ Hai chi tiết của container trainer cũng phục vụ checkpoint:
 ### 4. Restore và mở lại terminal
 
 1. CRI-O tạo container trainer từ file tar. `tini`, bash, launcher (đang chờ `lock`), memfd và log trở lại nguyên trạng. Container `vscode` khởi động như mới, không có terminal nào.
-2. Khi cửa sổ editor mở, extension chạy `trainer-shell attach --check`. Lệnh này trả về "có job" khi thỏa cả hai điều kiện:
+2. Một job "đang chờ người nhận" khi thỏa cả hai điều kiện:
    - PID trong `train.pid` còn sống;
-   - chưa có `tail --pid=<pid>` nào đang theo dõi job đó.
+   - chưa terminal nào giữ khóa `~/.fluidcr/follow.lock`. Terminal theo dõi job giữ khóa này suốt lúc theo dõi, nên một job không bao giờ có hai terminal theo dõi (đóng một trong hai sẽ dừng job).
 
-   Nếu có job, extension mở terminal **FluidCR job**.
+   Terminal **CNLab bash** nào mở ra cũng kiểm tra điều này trước khi hiện prompt và nhận job nếu nó đang chờ. Nếu panel Terminal đang mở, VS Code tự mở terminal mặc định và terminal đó nhận job. Nếu không, extension (dò `trainer-shell attach --check` trong 30 giây đầu) mở một terminal để nhận job. Extension chỉ mở terminal khi cửa sổ chưa có terminal nào, hoặc khi các terminal đã có không nhận job sau 4 giây.
 3. `fluidcr-attach` in log tới kích thước hiện tại của file. Nếu đang có `lock`, nó in thêm dòng báo job đang park. Sau đó nó theo dõi log từ byte kế tiếp, nên không mất dòng nào và cũng không lặp dòng nào. Từ đây terminal này hoạt động như thể job được chạy trong nó.
 
 Các file session được khôi phục từ checkpoint sẽ bị dọn ở lần mở terminal kế tiếp, vì PID trong đó không còn khớp với session nào.
 
-### 5. Terminal mất thì job dừng
+### 5. Terminal mất thì job dừng, reload thì job được chuyển sang cửa sổ mới
 
-Có hai lý do khiến job không tự dừng khi terminal mất:
+Session `kubectl exec` phía container không nhận SIGHUP khi client chết, nên `trainer-shell` tự dừng session: khi terminal kết thúc, nó dừng `kubectl exec`, rồi gọi thêm một `kubectl exec` không có tty để gửi SIGHUP tới bash của session. Trước khi gửi, nó kiểm tra `/proc/<pid>/environ` có `FLUIDCR_SESSION=<mã>` hay không, để không gửi nhầm vào một process khác đã dùng lại PID đó.
 
-- Session `kubectl exec` phía container không nhận SIGHUP khi client chết.
-- Code-server vẫn giữ terminal của một cửa sổ đã đóng thêm một thời gian.
+Terminal theo dõi job mất theo hai cách:
 
-Vì vậy `trainer-shell` tự dừng session theo ba cách:
+- **Đóng tab terminal**: VS Code gửi SIGHUP cho `trainer-shell`, nó dừng session như trên và job dừng ngay.
+- **Cửa sổ mất** (reload, đóng trình duyệt, hoặc mất kết nối quá `--reconnection-grace-time` 60 giây): code-server giữ process của terminal nhưng không trả nó lại cho trang mới. Extension truyền PID của extension host qua biến `FLUIDCR_WINDOW_PID`, và `trainer-shell` theo dõi PID này. Khi extension host kết thúc, phía server không phân biệt được reload với đóng trình duyệt, nên `trainer-shell` **thả job ra** thay vì dừng job: ngừng `tail`, để job ở trạng thái không ai theo dõi.
+  - **Reload**: job đang chờ người nhận, nên terminal **CNLab bash** đầu tiên của cửa sổ mới nhận nó, giống hệt sau restore (mục 4): in lại toàn bộ log rồi theo dõi tiếp, Ctrl+C và `$?` như cũ. Terminal cũ thấy đã có người giữ khóa thì tự thoát, không đụng vào job hay log.
+  - **Không ai nhận job sau 30 giây** (trình duyệt đã đóng): job bị dừng như khi đóng tab.
 
-- **Khi terminal đóng**, `trainer-shell` dừng `kubectl exec`, rồi gọi thêm một `kubectl exec` không có tty để gửi SIGHUP tới bash của session. Trước khi gửi, nó kiểm tra `/proc/<pid>/environ` có `FLUIDCR_SESSION=<mã>` hay không, để không gửi nhầm vào một process khác đã dùng lại PID đó.
-- **Khi cửa sổ mất** (reload, đóng trình duyệt, hoặc mất kết nối quá `--reconnection-grace-time` 60 giây):
-  - Extension truyền PID của extension host qua biến `FLUIDCR_WINDOW_PID`.
-  - `trainer-shell` theo dõi PID này. Khi extension host kết thúc, nó dừng session như trên.
-- **Khi mở lại editor**, terminal cũ không được khôi phục, vì extension đặt `terminal.integrated.enablePersistentSessions` thành `false`.
+Extension bật `terminal.integrated.enablePersistentSessions` để code-server không giết terminal cũ ngay lúc reload (bị giết như vậy thì bị coi như đóng tab, và job dừng ngay), và đặt `terminal.integrated.persistentSessionReviveProcess` thành `never` để code-server không mở lại các terminal cũ thành shell trống.
 
 Bash nhận SIGHUP sẽ chuyển tín hiệu cho job đang chạy foreground. Trap HUP trong hàm theo dõi log khi đó:
 
@@ -196,7 +194,7 @@ Mở editor tại `http://<node>:30893`.
 
 ### Chạy job
 
-Mở terminal (Ctrl+\`). Terminal mặc định là **trainer**, tức là bash trong container trainer.
+Mở terminal (Ctrl+\`). Terminal mặc định là **CNLab bash**, tức là bash trong container trainer.
 
 ```sh
 python -u /home/jovyan/work/train.py
@@ -206,10 +204,10 @@ python -u /home/jovyan/work/train.py
 - **Ctrl+C** dừng job, giống chạy `python` bình thường. Nhấn lần hai nếu job không chịu dừng.
 - **`$?`** là exit code của job. Ctrl+C cho 130.
 - **Terminal mất đi thì job cũng dừng**, giống một terminal thường. Job nhận Ctrl+C, rồi log được dọn như khi bạn tự nhấn Ctrl+C:
-  - đóng tab terminal hoặc reload trang: job dừng ngay;
-  - đóng trình duyệt, hoặc mất mạng lâu hơn 60 giây: job dừng sau khoảng 1 phút. Mất mạng ngắn hơn thì cửa sổ tự kết nối lại và job chạy tiếp.
+  - đóng tab terminal: job dừng ngay;
+  - đóng trình duyệt: job dừng sau khoảng 30 giây. Mất mạng lâu hơn 60 giây: job dừng sau khoảng 90 giây. Mất mạng ngắn hơn thì cửa sổ tự kết nối lại và job chạy tiếp.
 
-  Muốn job chạy tiếp thì giữ trang mở.
+  **Reload trang không dừng job**: sau vài giây terminal **CNLab bash** của trang mới in lại toàn bộ log rồi theo dõi tiếp. Muốn job chạy tiếp thì giữ trang mở; reload thoải mái.
 
 Các trường hợp hàm `python` **không** bọc:
 
@@ -217,15 +215,15 @@ Các trường hợp hàm `python` **không** bọc:
 - `python` không kèm file `.py`, tức chế độ REPL;
 - `command python ...`. Dùng cách này khi bạn muốn chạy thẳng mà không qua launcher.
 
-Mỗi container chỉ chạy được một job tại một thời điểm. Khởi động job thứ hai sẽ báo `fluidcr: a job is already running`.
+Mỗi container chỉ chạy được một job tại một thời điểm. Khởi động job thứ hai sẽ báo `FluidCR: a job is already running`.
 
 Muốn mở bash trong container `vscode`, chọn profile **bash** ở nút `+` của panel terminal.
 
 ### Checkpoint
 
-Giữ trang editor mở từ lúc chạy job cho tới khi bước 2 xong. Đóng hoặc reload trang trước đó sẽ dừng job (xem phần Chạy job), và sẽ không còn gì để checkpoint.
+Giữ trang editor mở từ lúc chạy job cho tới khi bước 2 xong. Đóng trang trước đó sẽ dừng job (xem phần Chạy job; reload thì không), và sẽ không còn gì để checkpoint.
 
-1. Trong một terminal trainer khác (nút `+`), đóng băng job:
+1. Trong một terminal **CNLab bash** khác (nút `+`), đóng băng job:
    ```sh
    fluidcr-ctrl checkpoint --rank all
    ```
@@ -246,16 +244,16 @@ Giữ trang editor mở từ lúc chạy job cho tới khi bước 2 xong. Đón
    kubectl delete pod -n anhvt-cr vscode-origin
    kubectl apply -f vscode-split-restore-hami.yaml
    ```
-3. Mở editor. Terminal **FluidCR job** tự mở, hiện toàn bộ log từ đầu, rồi in thêm dòng:
+3. Mở editor. Một terminal **CNLab bash** tự mở để theo dõi job, hiện toàn bộ log từ đầu, rồi in thêm dòng:
    ```
-   fluidcr: the job is parked at a checkpoint; run 'fluidcr-ctrl resume --all' to continue it.
+   FluidCR: the job is parked at a checkpoint; run 'fluidcr-ctrl resume --all' to continue it.
    ```
-4. Mở một terminal trainer khác và chạy `fluidcr-ctrl resume --all`. Log tiếp tục chạy trong terminal **FluidCR job**, từ đúng step lúc checkpoint chứ không chạy lại từ đầu. Ctrl+C và `$?` hoạt động như lúc chạy job bình thường.
+4. Mở một terminal **CNLab bash** khác và chạy `fluidcr-ctrl resume --all`. Log tiếp tục chạy trong terminal của job, từ đúng step lúc checkpoint chứ không chạy lại từ đầu. Ctrl+C và `$?` hoạt động như lúc chạy job bình thường.
 
-Terminal **FluidCR job** chỉ tự mở một lần: mở thêm một tab trình duyệt khi đã có terminal đang theo dõi job thì không có terminal trùng mở ra. Như mọi terminal khác, đóng hay reload trang đang theo dõi job sẽ dừng job, kể cả khi job đang park chờ resume. Muốn attach lại bằng tay thì có hai cách:
+Terminal của job chỉ tự mở một lần: mở thêm một tab trình duyệt khi đã có terminal đang theo dõi job thì không có terminal trùng mở ra. Như mọi terminal khác, đóng trang đang theo dõi job sẽ dừng job, kể cả khi job đang park chờ resume; reload thì không. Muốn attach lại bằng tay thì có hai cách:
 
 - chạy lệnh **FluidCR: Attach to job** trong Command Palette;
-- gõ `fluidcr-attach` trong một terminal trainer.
+- gõ `fluidcr-attach` trong một terminal **CNLab bash**.
 
 > **Giới hạn của HAMi.** Pod restore vẫn giữ vùng nhớ chia sẻ vGPU theo UID của pod cũ. Một job GPU **mới** khởi động trong pod restore (kể cả `nvidia-smi`) sẽ bị segfault. Job được restore từ checkpoint thì không bị ảnh hưởng. Muốn chạy job mới, hoặc làm theo các bước post-restore trong `../README.md`, hoặc tạo pod mới bằng `vscode-split-hami.yaml`.
 
@@ -298,7 +296,7 @@ Code-server cần chạy với:
 |---|---|
 | Pod `ContainerCreating`, event báo `hostPath type check failed` | Node chưa chạy `install.sh`, hoặc đường dẫn hostPath trong YAML không khớp. |
 | Terminal mới mở vào container `vscode`, không vào trainer | Extension chưa được nạp. Kiểm tra log: `grep -i fluidcr /opt/remote-dev/user-data/logs/*/exthost*/remoteexthost.log`. Chạy lại `install.sh` (nó sẽ xóa `extensions.json` để code-server quét lại), rồi tạo lại pod. |
-| Không thấy terminal **FluidCR job** sau restore | Chạy **FluidCR: Attach to job**. Nếu báo `no job to attach to`, nghĩa là job không còn chạy, hoặc đang có terminal khác (ở một tab trình duyệt khác) theo dõi nó. |
-| Job tự dừng giữa chừng, cuối log có `KeyboardInterrupt` dù không nhấn Ctrl+C | Terminal theo dõi job đã mất: tab bị đóng, trang bị reload hoặc rớt mạng. |
-| `fluidcr: a job is already running` | Job đang chạy ở một terminal khác, có thể ở một tab trình duyệt khác. Chuyển sang terminal đó để xem, hoặc nhấn Ctrl+C ở đó để dừng. |
+| Không thấy terminal của job sau restore | Chạy **FluidCR: Attach to job**. Nếu báo `no job to attach to`, nghĩa là job không còn chạy, hoặc đang có terminal khác (ở một tab trình duyệt khác) theo dõi nó. |
+| Job tự dừng giữa chừng, cuối log có `KeyboardInterrupt` dù không nhấn Ctrl+C | Terminal theo dõi job đã mất: tab terminal bị đóng, trình duyệt bị đóng hoặc rớt mạng quá 60 giây. |
+| `FluidCR: a job is already running` | Job đang chạy ở một terminal khác, có thể ở một tab trình duyệt khác. Chuyển sang terminal đó để xem, hoặc nhấn Ctrl+C ở đó để dừng. |
 | Lệnh `fluidcr-ctrl`/`fluidcr-launcher` không tìm thấy | Trainer chưa cài được wheel. Xem `kubectl logs -c trainer` (dòng `[startup] installing ...`) và kiểm tra `dist/` trên PVC. |

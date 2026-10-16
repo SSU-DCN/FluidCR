@@ -2,9 +2,12 @@
 # Opens a bash in the container that gets checkpointed, with the functions of
 # fluidcr.bashrc loaded, so a training job typed there survives the checkpoint.
 #
-#   trainer-shell                 interactive shell (the terminal profile)
+#   trainer-shell                 interactive shell (the terminal profile); if
+#                                 a job is running that no terminal follows,
+#                                 streams it first, as attach does
 #   trainer-shell attach          stream the running job, then stay as a shell;
-#                                 exits at once when there is no job to show
+#                                 exits at once when there is no job to show,
+#                                 or when another terminal takes it first
 #   trainer-shell attach --check  exit 0 only when there is a job to attach to
 #
 # How the container is reached:
@@ -13,7 +16,8 @@
 #   POD_NAME           pod to exec into (default: this pod, from hostname)
 #   FLUIDCR_CONTAINER  container to exec into (default: trainer)
 #   FLUIDCR_KUBECTL    kubectl binary (default: <prefix>/bin/kubectl, then PATH)
-#   FLUIDCR_WINDOW_PID set by the extension: hang up once this process is gone
+#   FLUIDCR_WINDOW_PID set by the extension: let go of the job once this
+#                      process is gone
 #
 # The rcfile is sent along on every call and written into the container
 # rather than read from a shared volume: the container needs no mount for it,
@@ -48,9 +52,9 @@ if [ "$2" != check ]; then
   export FLUIDCR_SESSION=$3
 fi
 case $2 in
-  shell)  exec bash --rcfile "$rc" -i ;;
+  shell)  exec bash --rcfile "$rc" -ic "if fluidcr-attach --check; then fluidcr-attach; r=\$?; [ -n \"\$_fluidcr_taken\" ] || export FLUIDCR_RC=\$r; fi; exec bash --rcfile \"\$0\" -i" "$rc" ;;
   check)  . "$rc" >/dev/null 2>&1; fluidcr-attach --check ;;
-  attach) exec bash --rcfile "$rc" -ic "fluidcr-attach --check || exit 0; fluidcr-attach; FLUIDCR_RC=\$? exec bash --rcfile \"\$0\" -i" "$rc" ;;
+  attach) exec bash --rcfile "$rc" -ic "fluidcr-attach --check || exit 0; fluidcr-attach; r=\$?; [ -n \"\$_fluidcr_taken\" ] && exit 0; FLUIDCR_RC=\$r exec bash --rcfile \"\$0\" -i" "$rc" ;;
 esac'
 
 # Hangs up the session of token $1, as closing an ordinary terminal would.
@@ -59,6 +63,22 @@ f=$HOME/.fluidcr/sessions/$1
 pid=$(cat "$f" 2>/dev/null)
 rm -f "$f"
 [ -n "$pid" ] && grep -qz "^FLUIDCR_SESSION=$1\$" "/proc/$pid/environ" 2>/dev/null && kill -HUP "$pid"
+exit 0'
+
+# Lets go of the job the session of token $1 is following, for its window
+# went away while the terminal stayed open; see _fluidcr_handoff in the
+# rcfile. The follower is the child of the session's shell whose own child is
+# the tail. A session following no job is hung up as `stop` does. Removing
+# the record first turns the `stop` that follows into a no-op.
+handoff='
+f=$HOME/.fluidcr/sessions/$1
+pid=$(cat "$f" 2>/dev/null)
+rm -f "$f"
+[ -n "$pid" ] && grep -qz "^FLUIDCR_SESSION=$1\$" "/proc/$pid/environ" 2>/dev/null || exit 0
+for c in $(pgrep -P "$pid"); do
+  pgrep -P "$c" -f -- "--pid=" >/dev/null && { kill -USR1 "$c"; exit 0; }
+done
+kill -HUP "$pid"
 exit 0'
 
 if [ -n "${FLUIDCR_EXEC+set}" ]; then
@@ -97,9 +117,12 @@ fi
 # hang up).
 #
 # A window going away does not end the client by itself: code-server keeps a
-# terminal's process for hours after the page is closed or reloaded, in case
-# it reconnects. The extension host does go with its window, so a watcher
-# ends the client once the extension host it was given is gone.
+# terminal's process after the page is reloaded or closed, and never gives it
+# back to a reloaded page. The extension host does go with its window, so a
+# watcher notices that. It cannot tell a reload from a closed browser, so it
+# hands the job over instead of hanging it up: the first terminal of a
+# reloaded window takes it, and a job nobody takes is stopped after 30 s
+# (_fluidcr_handoff). Then it ends the client.
 #
 # The client runs in the background so that the editor's SIGHUP is handled at
 # once instead of after the client has exited; an asynchronous command would
@@ -114,7 +137,8 @@ client=$!
 watcher=
 if [ -n "${FLUIDCR_WINDOW_PID-}" ]; then
   (
-    while kill -0 "$FLUIDCR_WINDOW_PID" 2>/dev/null; do sleep 2; done
+    while kill -0 "$FLUIDCR_WINDOW_PID" 2>/dev/null; do sleep 0.5; done
+    into bash -c "$handoff" fluidcr-handoff "$token" </dev/null >/dev/null 2>&1
     kill -HUP "$client" 2>/dev/null
   ) </dev/null &
   watcher=$!

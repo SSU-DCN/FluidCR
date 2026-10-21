@@ -1,0 +1,184 @@
+# cnlab-sshd tren image GPU that cua platform, chia GPU bang HAMi.
+#
+# Khac pod.yaml o bon diem:
+#   - image kernel-huggingface-gpu:3.2.3-cu128 thay cho python:3.11-slim
+#   - xin GPU qua HAMi (nvidia.com/gpumem + gpucores), khong chiem ca card
+#   - chay duoi jovyan (1000:100) nhu cac pod that, de conda/CUDA trong image
+#     dung nguyen moi truong cua no
+#   - cai FluidCR luc khoi dong, giong container trainer cua
+#     ../vscode-server/hami/origin-vscode-terminal/vscode-split-hami.yaml
+#
+# Muc dich: kiem chung loi hua cua README — session SSH dung shell thuong
+# (khong phai login shell) nen PATH, CUDA/NVIDIA va bien conda cua container
+# den duoc shell y nguyen.
+#
+# Secret cnlab-sshd-test-keys dung chung voi pod.yaml. Neu chua co:
+#   sed "s|__AUTHORIZED_KEYS_B64__|$(base64 -w0 < cnlab-k8s-key.pub)|" pod.yaml \
+#     | kubectl apply -f - --dry-run=client -o yaml | kubectl apply -f -
+#
+#   kubectl apply -f workspace-pvc.yaml   # mot lan, xem comment trong file do
+#   kubectl apply -f pod-gpu.yaml
+#   kubectl port-forward -n anhvt-cr pod/cnlab-sshd-gpu 12223:2222
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: cnlab-sshd-gpu
+  namespace: anhvt-cr
+  labels:
+    app: cnlab-sshd-gpu
+  annotations:
+    cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+spec:
+  restartPolicy: Never
+
+  # Chi gpu-1 co HAMi ResourceSlice cho V100; gpu-3 va storage-gpu-0 khong
+  # dung duoc (xem README).
+  nodeSelector:
+    kubernetes.io/hostname: gpu-1
+
+  # jovyan, giong cac pod vscode that. cnlab-sshd van chay duoc voi UID tuy y
+  # (pod.yaml dung 100001), nhung image nay co san home + conda cho 1000:100.
+  securityContext:
+    runAsUser: 1000
+    runAsGroup: 100
+    fsGroup: 100
+
+  volumes:
+    - name: remote-dev
+      emptyDir: {}
+    - name: keys
+      secret:
+        secretName: cnlab-sshd-test-keys
+    # Mang theo dist/fluidcr-*.whl. Tao bang workspace-pvc.yaml.
+    - name: workspace
+      persistentVolumeClaim:
+        claimName: cnlab-workspace
+    # Chi init container mount; xem comment trong init container.
+    - name: fluidcr-shell
+      configMap:
+        name: cnlab-fluidcr-shell
+
+  initContainers:
+    - name: provision-sshd
+      image: ghcr.io/vitu-mafeni/cnlab-sshd:latest
+      imagePullPolicy: IfNotPresent
+      command: ["/bin/sh", "-c"]
+      args:
+        - |
+          set -eu
+          cp /usr/local/bin/cnlab-sshd /remote-dev/cnlab-sshd
+          chmod 0755 /remote-dev/cnlab-sshd
+          # Session shell and its rcfile, from the cnlab-fluidcr-shell
+          # ConfigMap (see fluidcr-shell/install.sh). Copied here rather than
+          # mounted into the kernel container: that container is the one being
+          # checkpointed, and every bind mount it has must be reproduced
+          # exactly at restore time, while /remote-dev is an emptyDir this
+          # init container refills identically on every start, restores
+          # included.
+          cp /etc/fluidcr/fluidcr.bashrc /remote-dev/fluidcr.bashrc
+          cp /etc/fluidcr/session-shell /remote-dev/session-shell
+          chmod 0644 /remote-dev/fluidcr.bashrc
+          chmod 0755 /remote-dev/session-shell
+          /remote-dev/cnlab-sshd set-keys \
+            --file /remote-dev/authorized_keys \
+            --b64 "$(cat /etc/cnlab/authorized_keys_b64)"
+          ls -l /remote-dev
+      volumeMounts:
+        - { name: remote-dev, mountPath: /remote-dev }
+        - { name: keys, mountPath: /etc/cnlab, readOnly: true }
+        - { name: fluidcr-shell, mountPath: /etc/fluidcr, readOnly: true }
+
+  containers:
+    - name: kernel
+      image: 192.168.40.246:30080/anhvt/kernel-huggingface-gpu:3.2.3-cu128
+      imagePullPolicy: IfNotPresent
+      command: ["sh", "-c"]
+      args:
+        - |
+          # Offline wheel install, the same step the trainer container of
+          # ../vscode-server/hami/origin-vscode-terminal/vscode-split-hami.yaml
+          # runs: site-packages lives in the container's writable layer, so the
+          # install is gone on every pod recreate and has to be redone here.
+          # A restored container brings its own site-packages back inside
+          # rootfs-diff.tar, and this script does not run again on that path.
+          WHEEL=$(ls /home/jovyan/work/dist/fluidcr-*.whl 2>/dev/null | tail -1)
+          if [ -n "$WHEEL" ]; then
+            echo "[startup] installing $WHEEL"
+            pip install --no-index --no-deps --force-reinstall "$WHEEL" \
+              || echo "[startup] WARN: pip install failed, keeping existing install"
+          fi
+
+          # Checkpoint bookkeeping and the job log stay on the writable layer
+          # rather than on the PVC.
+          #
+          # Checkpoint dir: the state itself never lands here anyway, since the
+          # worker writes it into a memfd the launcher holds open across the
+          # lock (fluidcr/launcher.py), so CRIU carries it inside the memory
+          # image and only `lock` plus `latest.pt.meta.json` touch this
+          # directory. Keeping it pod-local stops `fluidcr-ctrl resume --all`
+          # from removing locks belonging to launchers in other pods on the
+          # same PVC.
+          #
+          # Log dir: CRIU records the size of every regular file an open fd
+          # points at, and refuses to restore when it no longer matches ("has
+          # bad size N (expect M)"). A log on the PVC is not part of the image,
+          # so resuming the job after a dump grows it and silently invalidates
+          # that checkpoint. On the writable layer the log travels inside
+          # rootfs-diff.tar and always matches.
+          mkdir -p /home/jovyan/checkpoints /home/jovyan/logs
+
+          # tini stays PID 1, exactly as before this wrapper existed; `exec`
+          # replaces this shell so nothing extra sits above it.
+          #
+          # --shell points every session at /remote-dev/session-shell, which
+          # loads fluidcr-shell/fluidcr.bashrc. That is what makes `python
+          # train.py` typed over SSH run detached under PID 1 through
+          # fluidcr-launcher instead of on the session's pty, which CRIU
+          # cannot dump. cnlab-sshd falls back to a plain bash if the file is
+          # missing, so the pod still works without the ConfigMap.
+          #
+          # cnlab-sshd la binary Go, chi wait() nhung process no tu spawn, nen
+          # mot session SSH chet di de lai con mo coi (vi du `python` chay
+          # trong session do) reparent ve PID 1 roi nam lai dang <defunct>
+          # vinh vien: khong kill duoc, moi session them mot con. Zombie do di
+          # thang vao checkpoint va quay lai sau moi lan restore. CRIU dump
+          # duoc chung, nhung zombie trong image tung lam restore deadlock o
+          # CR_STATE_RESTORE_SIGCHLD (xem comment container trainer trong
+          # ../vscode-server/hami/origin-vscode-terminal/vscode-split-hami.yaml).
+          # Pod kernel that cua platform cung co PID 1 la tini.
+          exec /usr/bin/tini -s -- /remote-dev/cnlab-sshd \
+            serve \
+            --listen=0.0.0.0:2222 \
+            --user=cnlabuser \
+            --authorized-keys=/remote-dev/authorized_keys \
+            --forward=loopback \
+            --shell=/remote-dev/session-shell
+      env:
+        - { name: HOME, value: /home/jovyan }
+        # cnlab-sshd la binary Go, tu Go 1.24 listener bat MPTCP mac dinh.
+        # CRIU khong dump duoc socket proto 262 (IPPROTO_MPTCP): no bao
+        # "Unsupported proto 262" trong /tmp/criu.log roi tra ve DUMP errno 0,
+        # nen checkpoint pod nay that bai ngay ca khi khong ai dang SSH.
+        - { name: GODEBUG, value: multipathtcp=0 }
+        # cnlab-sshd passes the container environment to the session shell
+        # unchanged, so these reach a `fluidcr-ctrl` or `fluidcr-launcher`
+        # typed over SSH without any per-session setup.
+        - { name: FLUIDCR_CHECKPOINT_DIR, value: /home/jovyan/checkpoints }
+        - { name: FLUIDCR_REGISTRY_DIR, value: /tmp/fluidcr-workers }
+      ports:
+        - { name: ssh, containerPort: 2222 }
+      volumeMounts:
+        - { name: remote-dev, mountPath: /remote-dev }
+        - { name: workspace, mountPath: /home/jovyan/work }
+      resources:
+        requests:
+          cpu: "1"
+          memory: 4Gi
+        limits:
+          # HAMi: mot lat cat cua card, khong phai ca card.
+          nvidia.com/gpu: 1
+          nvidia.com/gpumem: 8192
+          nvidia.com/gpucores: 30
+          cpu: "2"
+          memory: 8Gi

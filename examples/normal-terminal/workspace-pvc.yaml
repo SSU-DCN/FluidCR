@@ -1,0 +1,33 @@
+# Workspace for cnlab-sshd-gpu, holding the FluidCR wheel the container
+# installs at startup and whatever training scripts the SSH session runs.
+#
+# Own claim, not `vscode-workspace-origin`: that one belongs to the
+# vscode-origin pod and carries its editor configuration under
+# /home/jovyan/work (.vscode/tasks.json, settings.json). Sharing it would let
+# this pod and that one overwrite each other's files.
+#
+# A fresh claim is given an empty directory on NFS, so dist/*.whl and the
+# training script have to be copied in before the pod starts. nfs-csi places
+# the data at /nfs/checkpoints/<ns>-<pvc>-<pv-uid> on gpu-1 itself (it is the
+# NFS server), so a plain cp followed by chown 1000:100 is enough:
+#
+#   D=$(ls -d /nfs/checkpoints/anhvt-cr-cnlab-workspace-*)
+#   S=$(ls -d /nfs/checkpoints/anhvt-cr-vscode-workspace-origin-*)
+#   cp -r "$S/dist" "$S/train.py" "$D/"
+#   sudo chown -R 1000:100 "$D"
+#
+# Kept in its own file on purpose: merged into pod-gpu.yaml,
+# `kubectl delete -f pod-gpu.yaml` would delete the claim too. nfs-csi has
+# reclaimPolicy Retain so the data would survive on the NFS server, but the PV
+# would go Released and the next claim would get a different empty directory.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: cnlab-workspace
+  namespace: anhvt-cr
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: nfs-csi
+  resources:
+    requests:
+      storage: 10Gi

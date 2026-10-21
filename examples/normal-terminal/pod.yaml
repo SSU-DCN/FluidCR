@@ -1,0 +1,98 @@
+# cnlab-sshd - pod thu nghiem trong namespace anhvt-cr.
+#
+# Mo phong cach platform stage binary: init container "provision-sshd" copy
+# /usr/local/bin/cnlab-sshd tu image cnlab-sshd sang mot volume dung chung,
+# container chinh (image khac han) chay binary do. Binary la static nen chay
+# duoc tren bat ky image nao, bat ke libc.
+#
+# Truoc khi apply: dien authorized_keys_b64 ben duoi, hoac dung ./deploy.sh.
+#
+#   kubectl apply -f pod.yaml
+#   kubectl wait --for=condition=Ready pod/cnlab-sshd-test -n anhvt-cr --timeout=120s
+#   kubectl port-forward -n anhvt-cr pod/cnlab-sshd-test 12222:2222
+#   ssh -i <private key> -p 12222 cnlabuser@127.0.0.1
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: cnlab-sshd-test-keys
+  namespace: anhvt-cr
+type: Opaque
+stringData:
+  # base64 cua noi dung authorized_keys:  base64 -w0 < ~/.ssh/id_ed25519.pub
+  authorized_keys_b64: "__AUTHORIZED_KEYS_B64__"
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: cnlab-sshd-test
+  namespace: anhvt-cr
+  labels:
+    app: cnlab-sshd-test
+spec:
+  restartPolicy: Never
+
+  # Chi gpu-1 con kubelet song: storage-gpu-0 va gpu-3 co heartbeat tu
+  # 2026-09-27, pod dua vao do se ket Pending vinh vien.
+  nodeSelector:
+    kubernetes.io/hostname: gpu-1
+
+  # UID tuy y, khong co entry trong /etc/passwd cua image chinh - day chinh la
+  # truong hop ma OpenSSH/Dropbear khong xu ly duoc.
+  securityContext:
+    runAsUser: 100001
+    runAsGroup: 100001
+    fsGroup: 100001
+    runAsNonRoot: true
+
+  volumes:
+    - name: remote-dev        # noi binary duoc stage, giong code-server/ttyd
+      emptyDir: {}
+    - name: home
+      emptyDir: {}
+    - name: keys
+      secret:
+        secretName: cnlab-sshd-test-keys
+
+  initContainers:
+    - name: provision-sshd    # dung vai tro init container that cua platform
+      image: ghcr.io/vitu-mafeni/cnlab-sshd:latest
+      imagePullPolicy: IfNotPresent
+      command: ["/bin/sh", "-c"]
+      args:
+        - |
+          set -eu
+          cp /usr/local/bin/cnlab-sshd /remote-dev/cnlab-sshd
+          chmod 0755 /remote-dev/cnlab-sshd
+          # set-keys validate tung dong truoc khi ghi; --file la file DICH,
+          # --b64 la NOI DUNG moi (README cua repo mo ta cho nay chua ro).
+          /remote-dev/cnlab-sshd set-keys \
+            --file /remote-dev/authorized_keys \
+            --b64 "$(cat /etc/cnlab/authorized_keys_b64)"
+          ls -l /remote-dev
+      volumeMounts:
+        - { name: remote-dev, mountPath: /remote-dev }
+        - { name: keys, mountPath: /etc/cnlab, readOnly: true }
+
+  containers:
+    - name: kernel            # image "kernel" hoan toan khac: debian/glibc
+      image: python:3.11-slim
+      imagePullPolicy: IfNotPresent
+      command: ["/remote-dev/cnlab-sshd"]
+      args:
+        - serve
+        - --listen=0.0.0.0:2222
+        - --user=cnlabuser
+        - --authorized-keys=/remote-dev/authorized_keys
+        - --home=/home/cnlab
+        - --forward=loopback          # chan tunnel vao mang cluster
+      env:
+        - { name: HOME, value: /home/cnlab }
+      ports:
+        - { name: ssh, containerPort: 2222 }
+      volumeMounts:
+        - { name: remote-dev, mountPath: /remote-dev }
+        - { name: home, mountPath: /home/cnlab }
+      resources:
+        requests: { cpu: 50m, memory: 64Mi }
+        limits:   { cpu: "1", memory: 512Mi }

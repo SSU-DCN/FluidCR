@@ -1,0 +1,217 @@
+# Restore container `kernel` tu checkpoint tar do checkpoint-pod-terminal.sh tao.
+#
+# Pod nay la ban sao cua pod-gpu.yaml, chi them annotation
+# checkpoint-restore.crio.io/<ten container>. Moi thu khac phai giong het ban
+# goc, vi CRIU khoi phuc lai dung cay process cu: thieu mot bind mount hay doi
+# UID la restore fail. Mount /home/jovyan/work cung vay — bo no di thi restore
+# fail, du script khoi dong khong chay lai o duong restore.
+#
+# BEFORE the checkpoint, park the FluidCR job. A live CUDA worker holds an fd
+# on the HAMi shared region under the CURRENT pod UID, and the restored pod has
+# a different one, so CRIU fails with
+#   Can't open file usr/local/vgpu/containers/<old pod UID>_kernel/<uuid>.cache
+#   Unable to open fd=4 ... Restoring FAILED  (type RESTORE errno 0)
+# Parking ends the worker, leaving only the launcher waiting at its lock with
+# the state held in a memfd that travels inside the memory image:
+#
+#   kubectl -n anhvt-cr exec cnlab-sshd-gpu -c kernel -- fluidcr-ctrl checkpoint --rank all
+#   kubectl -n anhvt-cr exec cnlab-sshd-gpu -c kernel -- tail -1 /home/jovyan/logs/train.log
+#   # -> [Launcher] Lock at /home/jovyan/checkpoints/<pid>/lock. Waiting for controller...
+#
+# AFTER the restore, run the HAMi symlink + seed steps of
+# ../vscode-server/hami/README.md (the new pod UID has to be made to point at
+# the checkpoint's shared region) and only then:
+#
+#   kubectl -n anhvt-cr exec cnlab-sshd-gpu -c kernel -- fluidcr-ctrl resume --all
+#
+# The launcher respawns the worker from the in-memory state and the job carries
+# on from the step it was parked at. An SSH session opened afterwards attaches
+# to it by itself; see fluidcr-shell/session-shell.
+#
+# Cach dung:
+#   1. Lay duong dan tar tu output cua ./checkpoint-pod-terminal.sh va dan vao
+#      annotation ben duoi. Gia tri phai co nhay kep vi timestamp RFC3339 chua
+#      dau hai cham.
+#   2. Xoa pod cu. Bat buoc, va khong chi vi trung ten: khi pod cu con song,
+#      `kubectl apply` lam 3-way merge va BO ROI annotation restore. Pod van
+#      len binh thuong nen nhin ngoai khong thay gi la, nhung do la mot
+#      container khoi dong moi toanh chu khong phai restore.
+#        kubectl delete pod cnlab-sshd-gpu -n anhvt-cr
+#   3. Dung `create`, dung `apply`:
+#        kubectl create -f restore-pod-gpu.yaml
+#      Kiem lai annotation that su den duoc pod:
+#        kubectl get pod cnlab-sshd-gpu -n anhvt-cr \
+#          -o jsonpath='{.metadata.annotations.checkpoint-restore\.crio\.io/kernel}'
+#
+# Cach xac nhan da restore that (chu khong phai khoi dong moi): `started_at`
+# trong `cnlab-sshd status` la thoi diem process cu bat dau, som hon
+# `creationTimestamp` cua pod. Host key fingerprint cung giu nguyen, nen SSH
+# khong bao mismatch — pod khoi dong moi thi sinh key khac.
+#
+# Tar la file cuc bo tren node da dump, nen restore phai roi dung node do.
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: cnlab-sshd-gpu
+  namespace: anhvt-cr
+  labels:
+    # Giu nguyen label de svc-gpu.yaml tu bam vao pod duoc restore.
+    app: cnlab-sshd-gpu
+  annotations:
+    checkpoint-restore.crio.io/kernel: "/var/lib/kubelet/checkpoints/checkpoint-cnlab-sshd-gpu_anhvt-cr-kernel-2026-10-21T16:06:16+09:00.tar"
+    cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+spec:
+  restartPolicy: Never
+
+  nodeSelector:
+    kubernetes.io/hostname: gpu-1
+
+  securityContext:
+    runAsUser: 1000
+    runAsGroup: 100
+    fsGroup: 100
+
+  volumes:
+    - name: remote-dev
+      emptyDir: {}
+    - name: keys
+      secret:
+        secretName: cnlab-sshd-test-keys
+    - name: workspace
+      persistentVolumeClaim:
+        claimName: cnlab-workspace
+    # Chi init container mount; xem comment trong init container.
+    - name: fluidcr-shell
+      configMap:
+        name: cnlab-fluidcr-shell
+
+  # Init container nay KHONG phai thua. /remote-dev la emptyDir, tao lai rong
+  # tron o pod moi, trong khi binary cnlab-sshd dang chay duoc mmap tu
+  # /remote-dev/cnlab-sshd. CRIU ghi lai kich thuoc cua moi file duoc mmap va
+  # tu choi restore neu file do mat hoac doi kich thuoc, nen phai do lai dung
+  # noi dung cu truoc khi container duoc restore.
+  initContainers:
+    - name: provision-sshd
+      image: ghcr.io/vitu-mafeni/cnlab-sshd:latest
+      imagePullPolicy: IfNotPresent
+      command: ["/bin/sh", "-c"]
+      args:
+        - |
+          set -eu
+          cp /usr/local/bin/cnlab-sshd /remote-dev/cnlab-sshd
+          chmod 0755 /remote-dev/cnlab-sshd
+          # Session shell and its rcfile, from the cnlab-fluidcr-shell
+          # ConfigMap (see fluidcr-shell/install.sh). Copied here rather than
+          # mounted into the kernel container: that container is the one being
+          # checkpointed, and every bind mount it has must be reproduced
+          # exactly at restore time, while /remote-dev is an emptyDir this
+          # init container refills identically on every start, restores
+          # included.
+          cp /etc/fluidcr/fluidcr.bashrc /remote-dev/fluidcr.bashrc
+          cp /etc/fluidcr/session-shell /remote-dev/session-shell
+          chmod 0644 /remote-dev/fluidcr.bashrc
+          chmod 0755 /remote-dev/session-shell
+          /remote-dev/cnlab-sshd set-keys \
+            --file /remote-dev/authorized_keys \
+            --b64 "$(cat /etc/cnlab/authorized_keys_b64)"
+          ls -l /remote-dev
+      volumeMounts:
+        - { name: remote-dev, mountPath: /remote-dev }
+        - { name: keys, mountPath: /etc/cnlab, readOnly: true }
+        - { name: fluidcr-shell, mountPath: /etc/fluidcr, readOnly: true }
+
+  containers:
+    - name: kernel
+      image: 192.168.40.246:30080/anhvt/kernel-huggingface-gpu:3.2.3-cu128
+      imagePullPolicy: IfNotPresent
+      # CRI-O bo qua command/args khi restore (process tree den tu tar), nen
+      # buoc cai wheel o day khong chay lai: site-packages cua container cu
+      # quay ve nguyen ven trong rootfs-diff.tar. Van giu y het pod-gpu.yaml de
+      # pod nay chay duoc nhu pod thuong neu bo annotation.
+      command: ["sh", "-c"]
+      args:
+        - |
+          # Offline wheel install, the same step the trainer container of
+          # ../vscode-server/hami/origin-vscode-terminal/vscode-split-hami.yaml
+          # runs: site-packages lives in the container's writable layer, so the
+          # install is gone on every pod recreate and has to be redone here.
+          # A restored container brings its own site-packages back inside
+          # rootfs-diff.tar, and this script does not run again on that path.
+          WHEEL=$(ls /home/jovyan/work/dist/fluidcr-*.whl 2>/dev/null | tail -1)
+          if [ -n "$WHEEL" ]; then
+            echo "[startup] installing $WHEEL"
+            pip install --no-index --no-deps --force-reinstall "$WHEEL" \
+              || echo "[startup] WARN: pip install failed, keeping existing install"
+          fi
+
+          # Checkpoint bookkeeping and the job log stay on the writable layer
+          # rather than on the PVC.
+          #
+          # Checkpoint dir: the state itself never lands here anyway, since the
+          # worker writes it into a memfd the launcher holds open across the
+          # lock (fluidcr/launcher.py), so CRIU carries it inside the memory
+          # image and only `lock` plus `latest.pt.meta.json` touch this
+          # directory. Keeping it pod-local stops `fluidcr-ctrl resume --all`
+          # from removing locks belonging to launchers in other pods on the
+          # same PVC.
+          #
+          # Log dir: CRIU records the size of every regular file an open fd
+          # points at, and refuses to restore when it no longer matches ("has
+          # bad size N (expect M)"). A log on the PVC is not part of the image,
+          # so resuming the job after a dump grows it and silently invalidates
+          # that checkpoint. On the writable layer the log travels inside
+          # rootfs-diff.tar and always matches.
+          mkdir -p /home/jovyan/checkpoints /home/jovyan/logs
+
+          # tini stays PID 1, exactly as before this wrapper existed; `exec`
+          # replaces this shell so nothing extra sits above it.
+          #
+          # --shell points every session at /remote-dev/session-shell, which
+          # loads fluidcr-shell/fluidcr.bashrc. That is what makes `python
+          # train.py` typed over SSH run detached under PID 1 through
+          # fluidcr-launcher instead of on the session's pty, which CRIU
+          # cannot dump. cnlab-sshd falls back to a plain bash if the file is
+          # missing, so the pod still works without the ConfigMap.
+          #
+          # cnlab-sshd la binary Go, chi wait() nhung process no tu spawn, nen
+          # mot session SSH chet di de lai con mo coi (vi du `python` chay
+          # trong session do) reparent ve PID 1 roi nam lai dang <defunct>
+          # vinh vien: khong kill duoc, moi session them mot con. Zombie do di
+          # thang vao checkpoint va quay lai sau moi lan restore. CRIU dump
+          # duoc chung, nhung zombie trong image tung lam restore deadlock o
+          # CR_STATE_RESTORE_SIGCHLD (xem comment container trainer trong
+          # ../vscode-server/hami/origin-vscode-terminal/vscode-split-hami.yaml).
+          # Pod kernel that cua platform cung co PID 1 la tini.
+          exec /usr/bin/tini -s -- /remote-dev/cnlab-sshd \
+            serve \
+            --listen=0.0.0.0:2222 \
+            --user=cnlabuser \
+            --authorized-keys=/remote-dev/authorized_keys \
+            --forward=loopback \
+            --shell=/remote-dev/session-shell
+      env:
+        - { name: HOME, value: /home/jovyan }
+        - { name: GODEBUG, value: multipathtcp=0 }
+        - { name: FLUIDCR_CHECKPOINT_DIR, value: /home/jovyan/checkpoints }
+        - { name: FLUIDCR_REGISTRY_DIR, value: /tmp/fluidcr-workers }
+      ports:
+        - { name: ssh, containerPort: 2222 }
+      volumeMounts:
+        - { name: remote-dev, mountPath: /remote-dev }
+        - { name: workspace, mountPath: /home/jovyan/work }
+      # A restored container reopens the HAMi vGPU shared region under the pod
+      # UID it had at checkpoint time, so this claim does not take effect on
+      # its own. Run the post-restore symlink/seed steps in
+      # ../vscode-server/hami/README.md before touching the GPU; `nvidia-smi`
+      # inside this container before that step locks the old limit in.
+      resources:
+        requests:
+          cpu: "1"
+          memory: 4Gi
+        limits:
+          nvidia.com/gpu: 1
+          nvidia.com/gpumem: 8192
+          nvidia.com/gpucores: 30
+          cpu: "2"
+          memory: 8Gi

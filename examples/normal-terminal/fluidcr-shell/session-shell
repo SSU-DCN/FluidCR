@@ -1,0 +1,31 @@
+#!/bin/sh
+# The shell cnlab-sshd starts for every session, passed as
+# --shell=/remote-dev/session-shell. The init container copies it there from
+# the cnlab-fluidcr-shell ConfigMap, next to the rcfile it loads.
+#
+# cnlab-sshd runs the configured shell with no arguments for an interactive
+# session and with `-c <command>` for `ssh <host> <command>`, so this handles
+# both. Only the interactive one is wrapped: a job started by a one-shot
+# command dies with that command either way, and loading the rcfile for every
+# such command would also load it for every bash script run from one.
+#
+# If anything here is missing the session falls back to a plain bash, which is
+# what it was before FluidCR was wired in. resolveShell() in cnlab-sshd does
+# the same if this file itself is gone.
+RC=/remote-dev/fluidcr.bashrc
+
+[ $# -gt 0 ] && exec /bin/bash "$@"
+[ -r "$RC" ] || exec /bin/bash
+
+# A job whose follower went away keeps running, so a new session picks it up
+# before showing its first prompt: this is how an SSH session after a restore
+# lands back on the job the checkpoint carried. fluidcr-attach exits 1 at once
+# when there is nothing to attach to, or when another session took it first
+# (_fluidcr_taken), and in that case its status is not the job's and must not
+# become $? at the prompt.
+exec /bin/bash --rcfile "$RC" -ic \
+  'if fluidcr-attach --check; then
+     fluidcr-attach; r=$?
+     [ -n "$_fluidcr_taken" ] || export FLUIDCR_RC=$r
+   fi
+   exec bash --rcfile "$0" -i' "$RC"

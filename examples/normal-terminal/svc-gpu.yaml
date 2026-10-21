@@ -1,0 +1,30 @@
+# NodePort cho cnlab-sshd-gpu, thay cho `kubectl port-forward`.
+#
+# Service chon pod qua label `app: cnlab-sshd-gpu` (co san trong pod-gpu.yaml)
+# nen no tu bam vao pod moi moi lan ban xoa va tao lai pod khi test checkpoint.
+# Khong co tien trinh nao phai giu, khong sua gi tren node.
+#
+# Khac biet so voi port-forward: port-forward chi bind 127.0.0.1, con NodePort
+# mo tren moi IP cua moi node, tuc daemon nay nghe ca LAN. Van phai publickey
+# moi vao duoc, nhung be mat phoi ra rong hon.
+#
+#   kubectl apply -f svc-gpu.yaml
+#   ssh -i cnlab-k8s-key -p 30222 cnlabuser@<node>
+#
+# Go bo (xoa file yaml KHONG xoa object):
+#   kubectl delete svc cnlab-sshd-gpu -n anhvt-cr
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cnlab-sshd-gpu
+  namespace: anhvt-cr
+spec:
+  type: NodePort
+  selector:
+    app: cnlab-sshd-gpu
+  ports:
+    - name: ssh
+      port: 2222
+      targetPort: 2222
+      nodePort: 30222

@@ -9,3 +9,6 @@ dist
 examples/coder/pod-godebug.yaml
 examples/coder/pod-godebug.yaml.live
 examples/coder/restore-pod-vscode.yaml
+# SSH test keypair for examples/normal-terminal; deploy.sh regenerates it
+examples/normal-terminal/cnlab-k8s-key
+examples/normal-terminal/cnlab-k8s-key.pub

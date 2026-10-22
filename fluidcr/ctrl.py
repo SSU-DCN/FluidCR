@@ -27,6 +27,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Dict, List, Optional, Tuple
 
 from fluidcr._config import EXIT_CODE, log, warn
+from fluidcr.hami import seed_shared_region
 
 # Base directory for checkpoints (mirrors launcher.py behaviour).
 _BASE_DIR: str = os.environ.get("FLUIDCR_CHECKPOINT_DIR", "/checkpoint")
@@ -829,6 +830,11 @@ def main_cli(argv: Optional[List[str]] = None) -> int:
     if args.command == "resume":
         if args.ppids and args.all:
             parser.error("resume: specify either --ppid or --all, not both")
+        if not (args.all or args.ppids):
+            parser.error("resume: one of --ppid/--all is required")
+        # Before any lock is released: a respawned worker that initialises CUDA
+        # first would create the HAMi shared region with the checkpoint's limits.
+        seed_shared_region()
         if args.all:
             results = resume_all_pending()
             if not results:
@@ -840,8 +846,6 @@ def main_cli(argv: Optional[List[str]] = None) -> int:
             ppid_results = resume_ppids(args.ppids)
             for ppid, status in ppid_results.items():
                 print(f"PPID {ppid}: {status}")
-        else:
-            parser.error("resume: one of --ppid/--all is required")
         return 0
 
     if args.command == "status":

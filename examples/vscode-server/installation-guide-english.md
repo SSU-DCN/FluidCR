@@ -12,7 +12,7 @@
 
 **CRI-O**
 - Repo: [lehuannhatrang/leehun-cri-o](https://github.com/lehuannhatrang/leehun-cri-o)
-- Branch: `2026-08-18/fix-redundant-mount`
+- Branch: `2026-10-22/hami-shared-cache-env`
 
 ### 1.2. FluidCR wheel
 

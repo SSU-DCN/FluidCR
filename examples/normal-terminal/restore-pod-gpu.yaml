@@ -59,7 +59,7 @@ metadata:
     # Giu nguyen label de svc-gpu.yaml tu bam vao pod duoc restore.
     app: cnlab-sshd-gpu
   annotations:
-    checkpoint-restore.crio.io/kernel: "/var/lib/kubelet/checkpoints/checkpoint-cnlab-sshd-gpu_anhvt-cr-kernel-2026-10-21T16:06:16+09:00.tar"
+    checkpoint-restore.crio.io/kernel: "/var/lib/kubelet/checkpoints/checkpoint-cnlab-sshd-gpu_anhvt-cr-kernel-2026-10-22T15:58:52+09:00.tar"
     cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
 spec:
   restartPolicy: Never
@@ -211,7 +211,7 @@ spec:
           memory: 4Gi
         limits:
           nvidia.com/gpu: 1
-          nvidia.com/gpumem: 8192
+          nvidia.com/gpumem: 12192
           nvidia.com/gpucores: 30
           cpu: "2"
           memory: 8Gi

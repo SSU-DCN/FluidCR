@@ -471,6 +471,41 @@ Launcher respawn worker từ state trong memfd và job chạy tiếp từ đúng
 park. Session SSH mở sau đó tự bám vào job — đây là thứ tương đương với việc
 extension của code-server mở lại terminal của job sau restore.
 
+#### Resume through `kubectl exec`, never from an SSH session
+
+Before releasing the lock, `fluidcr-ctrl resume` creates HAMi's shared region
+by running `nvidia-smi` with its own environment. The memory and SM limits of
+that process are written into the region, and every CUDA process in the pod
+reads them from there for the rest of the pod's life.
+
+| Started from | `CUDA_DEVICE_MEMORY_LIMIT_0` |
+|---|---|
+| `kubectl exec` | the claim of the restored pod (`gpumem` in `restore-pod-gpu.yaml`) |
+| SSH session | the claim of the first pod in the chain |
+
+cnlab-sshd is part of the process tree CRIU brings back, so every session it
+spawns inherits the environment the container had when it was first created,
+whatever the restore manifest asks for. Resuming from SSH locks that old limit
+in.
+
+Measured on gpu-3, 2026-10-23: checkpoint taken at 8192 MiB, restored with
+`gpumem: 12192`, `fluidcr-ctrl resume --all` typed in an SSH session. The
+region was written with 8192 MiB, and `nvidia-smi` showed 8192 MiB from SSH and
+from `kubectl exec` alike. The same happens with anything that touches the GPU
+over SSH before the resume (`nvidia-smi`, `torch.cuda`).
+
+- Resume from outside, as in the block above:
+  `kubectl -n anhvt-cr exec cnlab-sshd-gpu -c kernel -- fluidcr-ctrl resume --all`.
+- Use the GPU over SSH only after that. Once the region exists, sessions read
+  the limit from it and see the new value, even though their environment
+  still shows the old one.
+- A pod that already got the old limit cannot be corrected in place: delete it,
+  restore again from the same tar and resume through `kubectl exec`.
+
+To see the difference, compare
+`kubectl -n anhvt-cr exec cnlab-sshd-gpu -c kernel -- sh -c 'env | grep CUDA_DEVICE_MEMORY_LIMIT_0'`
+with `env | grep CUDA_DEVICE_MEMORY_LIMIT_0` typed over SSH.
+
 ### Kết quả đo trên gpu-1, 2026-10-21
 
 | Phép đo | Kết quả |

@@ -166,6 +166,18 @@ spec:
         # typed over SSH without any per-session setup.
         - { name: FLUIDCR_CHECKPOINT_DIR, value: /home/jovyan/checkpoints }
         - { name: FLUIDCR_REGISTRY_DIR, value: /tmp/fluidcr-workers }
+        # gpu-1 has AVX-512, gpu-3 does not. glibc and PyTorch pick their CPU
+        # code paths when a process starts, and those choices travel inside
+        # the checkpoint, so a job started on gpu-1 without these dies on
+        # SIGILL right after a restore on gpu-3. Cap every library at AVX2 so
+        # the checkpoint restores on either node. Same set as the trainer in
+        # ../vscode-server/hami/origin-vscode-terminal/vscode-split-hami.yaml.
+        - { name: GLIBC_TUNABLES, value: "glibc.cpu.hwcaps=-AVX512F,-AVX512VL,-AVX512BW,-AVX512DQ,-AVX512CD" }
+        - { name: ATEN_CPU_CAPABILITY, value: avx2 }
+        - { name: ONEDNN_MAX_CPU_ISA, value: AVX2 }
+        - { name: MKL_ENABLE_INSTRUCTIONS, value: AVX2 }
+        - { name: OPENBLAS_CORETYPE, value: Haswell }
+        - { name: NPY_DISABLE_CPU_FEATURES, value: "AVX512F AVX512CD AVX512_SKX" }
       ports:
         - { name: ssh, containerPort: 2222 }
       volumeMounts:

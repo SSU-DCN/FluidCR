@@ -5,7 +5,7 @@ sequenceDiagram
     participant Launcher as Launcher Process (Source)
     participant Worker as Worker Process (Source)
     participant GPU as GPU Hardware (Source)
-    participant Storage as Shared Storage (PVC/NFS)
+    participant Storage as Checkpoint Volume (hostPath/NFS, outlives the pod)
     participant TargetNode as Target Node (New)
 
     Note over Launcher, GPU: === PHASE 1: NORMAL TRAINING (SOURCE) ===
@@ -15,58 +15,86 @@ sequenceDiagram
         Worker->>Worker: Train Batch...
     end
 
-    Note over Controller, Storage: === PHASE 2: INITIATE SNAPSHOT ===
-    Controller->>Launcher: 1. Send Signal (SIGUSR1)
-    
+    Note over Controller, Storage: === PHASE 1b: TWO-PHASE CHECKPOINT, TRAINING CONTINUES ===
+    opt On-demand trigger
+        Controller->>Launcher: POST /snapshot
+        Launcher->>Worker: SIGUSR2 (request only, acted on at the next optimizer.step())
+    end
+    loop Every FLUIDCR_CHECKPOINT_INTERVAL optimizer steps
+        rect rgb(255, 245, 220)
+            Note right of Worker: SNAPSHOT (after optimizer.step(), not waited for)
+            Worker->>GPU: Copy model/optimizer tensors to pinned host buffers (side CUDA stream)
+            Worker->>Worker: Next step runs, waits only if the copies are not done
+            Note right of Worker: PERSIST (background thread)
+            Worker->>Storage: torch.save to latest.pt.tmp, fsync, rename over latest.pt
+        end
+    end
+
+    Note over Controller, Storage: === PHASE 2: INITIATE MIGRATION SNAPSHOT ===
+    Controller->>Launcher: 1. POST /checkpoint
+    Launcher->>Worker: Send Signal (SIGUSR1)
+
     rect rgb(255, 220, 220)
         Note right of Worker: CRITICAL: CLEAN TEARDOWN
-        Worker->>Storage: Save Model/Optimizer State (ckpt.pt)
-        Worker->>Worker: SYS.EXIT(99)
+        Worker->>Worker: Wait for a persist in flight (same latest.pt)
+        Worker->>Storage: Save Model/Optimizer State (latest.pt)
+        Worker->>Worker: Terminate DataLoader workers, SYS.EXIT(99)
         Note right of Worker: Worker DIES. GPU Context Cleared.
     end
-    
+
     Worker-->>Launcher: Exit Code 99
-    Launcher->>Disk: Create Flag File: /tmp/READY_FOR_CRIU
+    Launcher->>Storage: Create Lock File: lock.<hostname>
     Launcher->>Launcher: Enter Wait Loop (Sleep)
     Note right of Launcher: Launcher is now "Clean" (CPU Only)
 
     Note over Controller, Kubelet: === PHASE 3: KUBELET CHECKPOINT (LIVE) ===
-    Controller->>Launcher: Poll for /tmp/READY_FOR_CRIU
+    Controller->>Launcher: Poll for checkpoint-ready (lock file exists)
     Controller->>Kubelet: 2. POST /checkpoint/{pod}/{container}
-    
+
     rect rgb(200, 240, 255)
-        Note right of Kubelet: SYSTEM SNAPSHOT (Forensic Mode)
+        Note right of Kubelet: SYSTEM SNAPSHOT (CRIU)
         Kubelet->>Launcher: Freeze Process
-        Kubelet->>Storage: Write Launcher Memory (checkpoint.tar)
+        Kubelet->>Kubelet: Write Launcher Memory + filesystem diff (checkpoint.tar, no model state)
         Kubelet->>Launcher: UNFREEZE (Implicit --leave-running)
     end
-    
+
     Kubelet-->>Controller: 200 OK (Checkpoint Done)
 
     par === PATH A: RESUME (SOURCE NODE) ===
-        Controller->>Launcher: 3. Exec: "rm /tmp/READY_FOR_CRIU"
-        Launcher->>Launcher: Detect Flag Removed
+        Controller->>Launcher: 3. POST /resume (remove lock file)
+        Launcher->>Launcher: Detect Lock Removed
         Launcher->>Worker: RESPAWN NEW WORKER
-        
+
         rect rgb(200, 255, 200)
             Note right of Worker: WORKER REBIRTH
             Worker->>GPU: Init Context (Source GPU)
-            Worker->>Storage: Load State (ckpt.pt)
+            Worker->>Storage: Load State (latest.pt)
             Worker->>Worker: Resume Training Loop
         end
 
     and === PATH B: RESTORE (TARGET NODE - e.g., A100) ===
         Controller->>TargetNode: 4. Create Pod with Checkpoint
-        TargetNode->>Storage: Read Launcher Memory (checkpoint.tar)
+        TargetNode->>Kubelet: Read Launcher Memory (checkpoint.tar)
         TargetNode->>Launcher: Restore Launcher Process
-        
         Launcher->>Launcher: Wakes up on New Node
         Launcher->>Worker: SPAWN NEW WORKER
-        
+
         rect rgb(200, 255, 200)
             Note right of Worker: MIGRATION COMPLETE
             Worker->>GPU: Init Context (Target GPU)
-            Worker->>Storage: Load State (ckpt.pt)
+            Worker->>Storage: Load State (latest.pt)
             Worker->>Worker: Resume Training Loop
+        end
+
+    and === PATH C: RECOVERY AFTER A KILLED POD (NO CRIU) ===
+        Controller->>TargetNode: Create a new Pod with the same manifest
+        TargetNode->>Launcher: Start a fresh Launcher
+        Launcher->>Worker: SPAWN NEW WORKER
+
+        rect rgb(200, 255, 200)
+            Note right of Worker: RESUME FROM THE LAST PERSISTED CHECKPOINT
+            Worker->>GPU: Init Context
+            Worker->>Storage: Load State (latest.pt, last persisted step)
+            Worker->>Worker: Skip forward to the saved step, resume
         end
     end

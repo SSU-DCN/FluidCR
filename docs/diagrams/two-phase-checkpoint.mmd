@@ -1,0 +1,47 @@
+sequenceDiagram
+    autonumber
+    participant Ctrl as Controller / fluidcr-ctrl
+    participant Train as Training thread (worker process)
+    participant GPU as GPU (main CUDA stream)
+    participant Side as Side CUDA stream + pinned host buffers
+    participant Persist as Persist thread (background)
+    participant Vol as Checkpoint volume (hostPath / NFS)
+
+    Note over Ctrl, Vol: Two-phase checkpoint: checkpoint and keep training (fluidcr.twophase, CheckFreq design)
+
+    Note over Ctrl, Train: Trigger: every FLUIDCR_CHECKPOINT_INTERVAL optimizer steps, or on demand
+    opt On-demand trigger
+        Ctrl->>Train: POST /snapshot (fluidcr-ctrl snapshot) -> SIGUSR2
+        Note right of Train: Handler only records a request.<br/>the step hook acts at the next boundary
+    end
+
+    loop Every training step
+        Train->>GPU: forward and backward (reads parameters, writes gradients)
+        Note over Train, Side: before_step(): wait only if the copies of the previous snapshot are not done yet
+        Train->>Side: event.synchronize() (usually 0 s, max about 0.1 s)
+        Train->>GPU: optimizer.step() (the only place model and optimizer state change)
+        Train->>Train: step counter += 1
+
+        alt after_step(): step % interval == 0, or a request is pending
+            rect rgb(255, 245, 220)
+                Note over Train, Persist: SNAPSHOT PHASE (training thread, not waited for)
+                Train->>Persist: wait_for_persist() if the previous persist is still writing (buffers are about to be reused)
+                Train->>Side: copy every tensor of model state, optimizer state into reusable pinned host buffers (non-blocking, side stream)
+                Note right of Side: RNG states, step counters,<br/>epoch position are copied on the CPU
+                Train->>Side: record CUDA event after the copies
+                Train->>Persist: start persist thread with the buffers and the event
+            end
+            Note right of Train: Training continues: the next forward and backward overlap the copies
+
+            rect rgb(220, 240, 255)
+                Note over Persist, Vol: PERSIST PHASE (background thread)
+                Persist->>Side: event.synchronize() (copies done)
+                Persist->>Vol: torch.save(buffers) to latest.pt.tmp
+                Persist->>Vol: fsync(latest.pt.tmp)
+                Persist->>Vol: rename latest.pt.tmp over latest.pt (atomic replace)
+                Persist->>Vol: fsync(directory), write metadata sidecar
+            end
+        end
+    end
+
+    Note over Train, Vol: Same file and format as the migration save, a killed pod resumes from the last persisted step<br/>The migration save (SIGUSR1) waits for a persist in flight before writing latest.pt

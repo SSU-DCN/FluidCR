@@ -4,18 +4,32 @@ sequenceDiagram
     participant CRD as FluidCR CRD
     participant Controller as FluidCR Controller
     participant Wrapper as Workload Layer
+    participant Storage as Checkpoint Volume
 
-    Note over Orchestrator, Wrapper: C/R Controller continuously watches the CRD State
+    Note over Orchestrator, Storage: C/R Controller continuously watches the CRD State
     Controller->>CRD: Watch CRD Events
-    
-    Orchestrator->>CRD: Issue C/R Request (Create / Update CRD Specification)
-    CRD->>Controller: Trigger Reconcile (CRD State Changed)
-    
-    Controller->>Wrapper: Send C/R Signals (IPC / Network Signal)
-    activate Wrapper
-    Note over Wrapper: Wait for Safe Boundary (End of Batch)
-    Wrapper->>Wrapper: Intercept and Serialize Model Weights & States
-    Wrapper-->>Controller: Acknowledge Signal Completion
-    deactivate Wrapper
-    
-    Controller-->>CRD: 7. Update CRD Status to Succeeded
+
+    rect rgb(255, 245, 220)
+        Note over Controller, Storage: Two-phase checkpoint (checkpoint and keep training)
+        Note over Wrapper: Every FLUIDCR_CHECKPOINT_INTERVAL optimizer steps,<br/>or on demand (POST /snapshot, SIGUSR2)
+        Wrapper->>Wrapper: Snapshot: copy model and optimizer state into pinned host buffers (side CUDA stream, not waited for)
+        Wrapper->>Storage: Persist in a background thread: torch.save to .tmp, fsync, rename over latest.pt
+        Note over Wrapper: Training keeps going, stalls only if the copies<br/>are not done by the next optimizer.step()
+    end
+
+    rect rgb(240, 248, 255)
+        Note over Orchestrator, Storage: Migration checkpoint (checkpoint and stop)
+        Orchestrator->>CRD: Issue C/R Request (Create / Update CRD Specification)
+        CRD->>Controller: Trigger Reconcile (CRD State Changed)
+
+        Controller->>Wrapper: Send C/R Signals (POST /checkpoint -> SIGUSR1)
+        activate Wrapper
+        Note over Wrapper: Wait for a persist in flight,<br/>then save at the safe boundary
+        Wrapper->>Storage: Serialize Model Weights & States to latest.pt
+        Wrapper-->>Controller: Acknowledge Signal Completion (worker exits, GPU freed)
+        deactivate Wrapper
+
+        Controller-->>CRD: Update CRD Status to Succeeded
+    end
+
+    Note over Wrapper, Storage: Both paths write the same latest.pt, a restored or recovered<br/>worker resumes from it at the saved step

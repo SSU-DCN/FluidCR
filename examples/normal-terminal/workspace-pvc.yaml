@@ -16,8 +16,8 @@
 #   cp -r "$S/dist" "$S/train.py" "$D/"
 #   sudo chown -R 1000:100 "$D"
 #
-# Kept in its own file on purpose: merged into pod-gpu.yaml,
-# `kubectl delete -f pod-gpu.yaml` would delete the claim too. nfs-csi has
+# Kept in its own file on purpose: merged into pod-gpu-v2.yaml,
+# `kubectl delete -f pod-gpu-v2.yaml` would delete the claim too. nfs-csi has
 # reclaimPolicy Retain so the data would survive on the NFS server, but the PV
 # would go Released and the next claim would get a different empty directory.
 apiVersion: v1

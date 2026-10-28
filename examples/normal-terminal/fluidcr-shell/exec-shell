@@ -1,0 +1,62 @@
+#!/bin/sh
+# Opens a FluidCR shell in the pod through `kubectl exec`, the counterpart of
+# an SSH session: the same /remote-dev/session-shell, so `python x.py` runs
+# detached under PID 1 and a job nobody follows is picked up first. Run it on
+# the machine that has kubectl, not in the pod:
+#
+#   fluidcr-shell/exec-shell                  # pod cnlab-sshd-gpu in anhvt-cr
+#   NS=ns CONTAINER=kernel fluidcr-shell/exec-shell <pod>
+#
+# A plain `kubectl exec -it <pod> -- bash` does not load fluidcr.bashrc, and
+# `kubectl exec -it <pod> -- /remote-dev/session-shell` does but leaves a gap:
+# when the client goes away (closed terminal, dropped connection, killed
+# kubectl), CRI-O keeps the session running in the container and never hangs
+# it up. A session left that way keeps following the job, holding the follow
+# lock, so no later SSH or exec session can attach to it. This script hangs
+# the session up itself once the client has ended, which is what sshd does
+# when an SSH connection drops: the session lets go of the job and the job
+# keeps running.
+#
+# A session left behind does not break a checkpoint either way: an exec'd
+# process is not a descendant of the container's PID 1, so CRIU neither dumps
+# nor restores it.
+NS=${NS:-anhvt-cr}
+POD=${1:-cnlab-sshd-gpu}
+CONTAINER=${CONTAINER:-kernel}
+KUBECTL=${KUBECTL:-kubectl}
+
+# Marks the session's processes, so the hangup below finds this session and
+# no other.
+token=$(hostname)-$$-$(date +%s)
+
+# Runs in the container as `sh -c`, $1 the token. Only the top process of an
+# exec session has PPID 0; the job carries the token in its environment too,
+# since it was started from the session, but it hangs off PID 1. SIGHUP makes
+# the interactive bash hang up its jobs, the follower among them, and exit.
+hangup='
+ps -eo pid=,ppid= | while read -r pid ppid; do
+  [ "$ppid" = 0 ] || continue
+  grep -qz "^FLUIDCR_SESSION=$1\$" "/proc/$pid/environ" 2>/dev/null && kill -HUP "$pid"
+done
+exit 0'
+
+tty=
+[ -t 0 ] && tty=-t
+
+# The client runs in the background so that a SIGHUP from the local terminal
+# is handled at once rather than after the client exits; a background command
+# would otherwise read /dev/null, hence the explicit stdin.
+trap 'kill -HUP "$client" 2>/dev/null' HUP TERM
+trap : INT
+exec 3<&0
+"$KUBECTL" exec -i $tty -n "$NS" "$POD" -c "$CONTAINER" -- \
+  env FLUIDCR_SESSION="$token" /remote-dev/session-shell <&3 &
+client=$!
+status=0
+while kill -0 "$client" 2>/dev/null; do
+  wait "$client"
+  status=$?
+done
+"$KUBECTL" exec -n "$NS" "$POD" -c "$CONTAINER" -- \
+  sh -c "$hangup" fluidcr-hangup "$token" </dev/null >/dev/null 2>&1
+exit "$status"

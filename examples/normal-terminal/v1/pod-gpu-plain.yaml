@@ -1,0 +1,121 @@
+# Baseline twin of pod-gpu.yaml: same image, same HAMi slice, same cnlab-sshd,
+# with FluidCR removed. It exists to be compared against pod-gpu.yaml, so every
+# difference between the two files is a deliberate one.
+#
+# Removed (this is all FluidCR is, in pod form):
+#   - the cnlab-fluidcr-shell ConfigMap volume and the two `cp` lines that put
+#     fluidcr.bashrc / session-shell into /remote-dev
+#   - --shell=/remote-dev/session-shell, so cnlab-sshd starts a plain /bin/bash
+#     for every session (resolveShell() falls back on its own)
+#   - the startup `pip install` of dist/fluidcr-*.whl, so there is no
+#     fluidcr-launcher, fluidcr-ctrl or fluidcr-attach in the container
+#   - FLUIDCR_CHECKPOINT_DIR / FLUIDCR_REGISTRY_DIR and the mkdir of
+#     ~/checkpoints and ~/logs
+#
+# Kept on purpose, although none of it belongs to FluidCR. Dropping any of it
+# would add a second variable and make the comparison meaningless:
+#   - tini as PID 1, exactly as in the platform's real kernel pods
+#   - GODEBUG=multipathtcp=0, without which a dump fails on the Go listener's
+#     MPTCP socket for reasons that have nothing to do with FluidCR
+#   - the AVX2 caps, which only matter for a restore on a node without AVX-512
+#
+# The workspace PVC is ReadWriteMany and train.py imports nothing from fluidcr,
+# so both pods can mount it at once and run the identical script. pod-gpu.yaml
+# keeps its checkpoint bookkeeping on its own writable layer, so nothing here
+# collides with it.
+#
+#   kubectl apply -f pod-gpu-plain.yaml
+#   kubectl port-forward -n anhvt-cr pod/cnlab-sshd-gpu-plain 12224:2222
+#   ssh -i ./cnlab-k8s-key -o StrictHostKeyChecking=no -o IdentitiesOnly=yes \
+#       -p 12224 cnlabuser@127.0.0.1
+#
+# Secret cnlab-sshd-test-keys and PVC cnlab-workspace are shared with
+# pod-gpu.yaml; see the header of that file if neither exists yet.
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: cnlab-sshd-gpu-plain
+  namespace: anhvt-cr
+  labels:
+    app: cnlab-sshd-gpu-plain
+  annotations:
+    cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+spec:
+  restartPolicy: Never
+
+  # Only gpu-1 has a HAMi ResourceSlice for the V100s (see README).
+  nodeSelector:
+    kubernetes.io/hostname: gpu-1
+
+  securityContext:
+    runAsUser: 1000
+    runAsGroup: 100
+    fsGroup: 100
+
+  volumes:
+    - name: remote-dev
+      emptyDir: {}
+    - name: keys
+      secret:
+        secretName: cnlab-sshd-test-keys
+    - name: workspace
+      persistentVolumeClaim:
+        claimName: cnlab-workspace
+
+  initContainers:
+    - name: provision-sshd
+      image: ghcr.io/vitu-mafeni/cnlab-sshd:latest
+      imagePullPolicy: IfNotPresent
+      command: ["/bin/sh", "-c"]
+      args:
+        - |
+          set -eu
+          cp /usr/local/bin/cnlab-sshd /remote-dev/cnlab-sshd
+          chmod 0755 /remote-dev/cnlab-sshd
+          /remote-dev/cnlab-sshd set-keys \
+            --file /remote-dev/authorized_keys \
+            --b64 "$(cat /etc/cnlab/authorized_keys_b64)"
+          ls -l /remote-dev
+      volumeMounts:
+        - { name: remote-dev, mountPath: /remote-dev }
+        - { name: keys, mountPath: /etc/cnlab, readOnly: true }
+
+  containers:
+    - name: kernel
+      image: 192.168.40.246:30080/anhvt/kernel-huggingface-gpu:3.2.3-cu128
+      imagePullPolicy: IfNotPresent
+      # No startup script at all, unlike pod-gpu.yaml: nothing is installed and
+      # no directory is prepared, so tini can exec cnlab-sshd directly.
+      command: ["/usr/bin/tini", "-s", "--", "/remote-dev/cnlab-sshd"]
+      args:
+        - serve
+        - --listen=0.0.0.0:2222
+        - --user=cnlabuser
+        - --authorized-keys=/remote-dev/authorized_keys
+        - --forward=loopback
+      env:
+        - { name: HOME, value: /home/jovyan }
+        - { name: GODEBUG, value: multipathtcp=0 }
+        - { name: GLIBC_TUNABLES, value: "glibc.cpu.hwcaps=-AVX512F,-AVX512VL,-AVX512BW,-AVX512DQ,-AVX512CD" }
+        - { name: ATEN_CPU_CAPABILITY, value: avx2 }
+        - { name: ONEDNN_MAX_CPU_ISA, value: AVX2 }
+        - { name: MKL_ENABLE_INSTRUCTIONS, value: AVX2 }
+        - { name: OPENBLAS_CORETYPE, value: Haswell }
+        - { name: NPY_DISABLE_CPU_FEATURES, value: "AVX512F AVX512CD AVX512_SKX" }
+      ports:
+        - { name: ssh, containerPort: 2222 }
+      volumeMounts:
+        - { name: remote-dev, mountPath: /remote-dev }
+        - { name: workspace, mountPath: /home/jovyan/work }
+      resources:
+        requests:
+          cpu: "1"
+          memory: 4Gi
+        limits:
+          # Same HAMi slice as pod-gpu.yaml, not a whole card.
+          nvidia.com/gpu: 1
+          nvidia.com/gpumem: 8192
+          nvidia.com/gpucores: 30
+          cpu: "2"
+          memory: 8Gi

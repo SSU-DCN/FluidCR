@@ -5,19 +5,24 @@ Manifest để chạy thử [cnlab-sshd](../cnlab-sshd/) trong namespace `anhvt-
 | File | Image | GPU |
 |---|---|---|
 | [pod.yaml](pod.yaml) | `python:3.11-slim` | không |
-| [pod-gpu.yaml](pod-gpu.yaml) | `kernel-huggingface-gpu:3.2.3-cu128` | HAMi, 8GB / 30% SM |
+| [pod-gpu-v2.yaml](pod-gpu-v2.yaml) | `kernel-huggingface-gpu:3.2.3-cu128` | HAMi, 8GB / 30% SM |
+| [restore-pod-gpu-v2.yaml](restore-pod-gpu-v2.yaml) | same, restored from a checkpoint tar | HAMi, any slice |
 
-`pod-gpu.yaml` dùng đúng image và cách chia GPU của
-[vscode-split-hami.yaml](../FluidCR/examples/vscode-server/hami/origin-vscode-terminal/vscode-split-hami.yaml),
+`pod-gpu-v2.yaml` dùng đúng image và cách chia GPU của
+[vscode-split-hami.yaml](../vscode-server/hami/origin-vscode-terminal/vscode-split-hami.yaml),
 chạy dưới jovyan (1000:100) thay vì UID tuỳ ý. Nó dùng chung Secret với
 `pod.yaml`, nên apply `pod.yaml` trước (hoặc tự tạo Secret).
+
+The first version of the GPU manifests (`pod-gpu.yaml`, `restore-pod-gpu.yaml`,
+and the FluidCR-free twin `pod-gpu-plain.yaml`) is kept in [v1/](v1/). The only
+difference is the process tree, see [Process tree: v1 and v2](#process-tree-v1-and-v2).
 
 ## Dựng từ đầu
 
 Mọi lệnh chạy từ thư mục này:
 
 ```bash
-cd /home/ubuntu/anhvt/code/cnlab-sshd-k8s
+cd /home/ubuntu/anhvt/code/FluidCR/examples/normal-terminal
 ```
 
 ### 1. Tạo key (một lần duy nhất)
@@ -54,11 +59,11 @@ kubectl create secret generic cnlab-sshd-test-keys -n anhvt-cr \
 ```
 
 ```bash
-kubectl apply -f pod-gpu.yaml
+kubectl apply -f pod-gpu-v2.yaml
 kubectl wait --for=condition=Ready pod/cnlab-sshd-gpu -n anhvt-cr --timeout=300s
 ```
 
-**Đừng chạy `--dry-run=server` với `pod-gpu.yaml`** — xem mục HAMi ở cuối.
+**Đừng chạy `--dry-run=server` với `pod-gpu-v2.yaml`** — xem mục HAMi ở cuối.
 
 ## SSH vào
 
@@ -73,18 +78,25 @@ Terminal khác — dùng **đường dẫn tuyệt đối** tới key, nếu kh�
 `Identity file not accessible` rồi `Permission denied (publickey)`:
 
 ```bash
-ssh -i /home/ubuntu/anhvt/code/cnlab-sshd-k8s/cnlab-k8s-key \
+ssh -i /home/ubuntu/anhvt/code/FluidCR/examples/normal-terminal/cnlab-k8s-key \
     -o StrictHostKeyChecking=no -o IdentitiesOnly=yes \
     -p 12223 cnlabuser@127.0.0.1
 ```
+
+Without port-forward, [svc-gpu.yaml](svc-gpu.yaml) exposes the GPU pod as
+NodePort 30222 on every node: `ssh ... -p 30222 cnlabuser@<node IP>`.
+
+To get the same FluidCR shell through `kubectl exec` instead of SSH, use
+[fluidcr-shell/exec-shell](fluidcr-shell/exec-shell); see
+[Shell over `kubectl exec`](#shell-over-kubectl-exec).
 
 `cnlabuser` là tên cố định trong `--user`, không liên quan user hệ thống.
 
 SFTP / SCP (nhớ `-P` hoa, không phải `-p`):
 
 ```bash
-sftp -i /home/ubuntu/anhvt/code/cnlab-sshd-k8s/cnlab-k8s-key -P 12223 cnlabuser@127.0.0.1
-scp  -i /home/ubuntu/anhvt/code/cnlab-sshd-k8s/cnlab-k8s-key -P 12223 file cnlabuser@127.0.0.1:/tmp/
+sftp -i /home/ubuntu/anhvt/code/FluidCR/examples/normal-terminal/cnlab-k8s-key -P 12223 cnlabuser@127.0.0.1
+scp  -i /home/ubuntu/anhvt/code/FluidCR/examples/normal-terminal/cnlab-k8s-key -P 12223 file cnlabuser@127.0.0.1:/tmp/
 ```
 
 ## Kiểm tra nhanh sau khi vào
@@ -118,11 +130,13 @@ kubectl exec -n anhvt-cr $P -c kernel -- /remote-dev/cnlab-sshd set-keys \
 ./checkpoint-pod-terminal.sh                      # in ra đường dẫn tar
 kubectl delete pod cnlab-sshd-gpu -n anhvt-cr     # bắt buộc, xem comment trong file
 # dán tar vào annotation checkpoint-restore.crio.io/kernel rồi:
-kubectl create -f restore-pod-gpu.yaml
+kubectl create -f restore-pod-gpu-v2.yaml
 ```
 
 Từng bước và các cạm bẫy của bước restore nằm ở phần comment đầu
-[restore-pod-gpu.yaml](restore-pod-gpu.yaml).
+[restore-pod-gpu-v2.yaml](restore-pod-gpu-v2.yaml). The full FluidCR round trip,
+including a restore on another node, is in
+[Checkpoint / restore trọn vòng](#checkpoint--restore-trọn-vòng).
 
 ### Checkpoint pod đã restore sẽ fail nếu còn ai đang SSH
 
@@ -219,9 +233,9 @@ Terminal vào trainer thì đi bằng `kubectl exec`, socket nằm ở conmon ph
 chứ không nằm trong container, nên CRIU không thấy inet socket nào. Ở đó có hay
 không có `tcp-close` cũng như nhau.
 
-Pod này ngược lại: PID 1 **chính là** SSH server, giữ cả socket LISTEN lẫn một
-socket ESTABLISHED cho mỗi client, ngay trong cây process bị dump. Không tách ra
-container khác được.
+This pod is the opposite: the SSH server is part of the dumped process tree
+(PID 1 itself in v1, a child of PID 1 in v2), holding the LISTEN socket and one
+ESTABLISHED socket per client. It cannot be moved to another container.
 
 ### Zombie trong image
 
@@ -287,15 +301,21 @@ không phải cnlab-sshd làm mất — `kubectl exec` cũng rỗng y hệt.
 
 ## Lưu ý về cluster
 
-`nodeSelector` ghim vào `gpu-1` là **bắt buộc**, không phải tuỳ chọn. Tính đến
-2026-10-20, `storage-gpu-0` vẫn báo `Ready=True` nhưng heartbeat cuối là
-2026-09-27 — kubelet ở đó đã chết, còn node object thì stale. Pod nào bị
-scheduler đẩy sang đó sẽ kẹt `Pending` mãi, không có container status nào, và
-lúc xoá phải dùng `--force --grace-period=0`. `gpu-3` thì `Ready=Unknown` từ
-cùng ngày.
+Keep the `nodeSelector`; never let the scheduler pick the node. As of
+2026-10-28 two nodes publish a HAMi ResourceSlice and both checkpoint and
+restore this pod:
+
+| Node | GPU | CPU | Role |
+|---|---|---|---|
+| `gpu-1` | Tesla V100-PCIE-32GB | AVX-512 | `pod-gpu-v2.yaml` starts here; restore target |
+| `gpu-3` | RTX 5090 | no AVX-512 | restore target (the AVX2 caps in the manifest make this work) |
+
+`storage-gpu-0` has no HAMi ResourceSlice. On 2026-10-20 it also reported
+`Ready=True` with a kubelet that had stopped heartbeating; a pod sent there
+stays `Pending` forever and needs `--force --grace-period=0` to delete.
 
 **HAMi webhook ghi thật khi dry-run.** `kubectl apply --dry-run=server -f
-pod-gpu.yaml` làm webhook `mutate.hami.io` tạo luôn một `ResourceClaim` và bỏ
+pod-gpu-v2.yaml` làm webhook `mutate.hami.io` tạo luôn một `ResourceClaim` và bỏ
 lại. Lần apply thật sau đó bị từ chối:
 
 ```
@@ -308,15 +328,16 @@ lẽ ra không được ghi gì — đáng báo cho người quản HAMi.
 
 ## Chưa giống pod kernel thật
 
-Pod này chỉ chạy mỗi `cnlab-sshd`. Kernel pod thật của platform có PID 1 là
-`tini`, rồi `bootstrap-kernel.sh` chạy song song `ttyd` (port 7681) và
-`cnlab-sshd` ở `/opt/remote-dev/ssh/bin/`, cộng thêm `launch_ipykernel.py`.
-Khác biệt đó quan trọng với `drain`/CRIU: process chạy nền từ session SSH
-(`sleep 300 &`, `tmux`, `screen`) chết theo session và không ai bám lại được.
-Bản thân cái pty thì không làm checkpoint fail — đã đo, xem
-[Cạm bẫy đã gặp](#cạm-bẫy-đã-gặp). Cách xử lý nằm ở
-[FluidCR trong pod này](#fluidcr-trong-pod-này): job chạy detached dưới PID 1
-với stdio trên file log.
+The platform's real kernel pod has `tini` as PID 1, and `bootstrap-kernel.sh`
+runs `ttyd` (port 7681), `cnlab-sshd` from `/opt/remote-dev/ssh/bin/` and
+`launch_ipykernel.py` next to each other under it. Since v2 this pod has the
+same shape (tini, with cnlab-sshd as one of its children), but runs only
+cnlab-sshd. What matters for `drain`/CRIU is unchanged: processes started in
+the background from an SSH session (`sleep 300 &`, `tmux`, `screen`) die with
+the session and nobody can attach to them again. The pty itself does not fail
+a checkpoint, see [Cạm bẫy đã gặp](#cạm-bẫy-đã-gặp). The fix is in
+[FluidCR trong pod này](#fluidcr-trong-pod-này): jobs run detached under PID 1
+with their stdio in a log file.
 
 ## FluidCR trong pod này
 
@@ -332,6 +353,7 @@ session SSH chứ không phải terminal của code-server.
 | [fluidcr-shell/fluidcr.bashrc](fluidcr-shell/fluidcr.bashrc) | rcfile của mọi session SSH interactive: `python x.py` chạy qua `fluidcr-launcher` dưới PID 1 |
 | [fluidcr-shell/session-shell](fluidcr-shell/session-shell) | Shell truyền cho cnlab-sshd qua `--shell`; tự attach vào job chưa ai theo |
 | [fluidcr-shell/install.sh](fluidcr-shell/install.sh) | Đẩy hai file trên thành ConfigMap `cnlab-fluidcr-shell` |
+| [fluidcr-shell/exec-shell](fluidcr-shell/exec-shell) | Runs on the kubectl machine: the same session shell over `kubectl exec`, hung up when the client ends |
 
 ConfigMap chỉ mount vào **init container**, init copy sang `/remote-dev`.
 Container `kernel` — container bị dump — vì vậy không có thêm bind mount nào.
@@ -351,16 +373,22 @@ sudo chown -R 1000:100 "$D"
 ### Dựng pod và kiểm tra
 
 ```bash
-kubectl apply -f pod-gpu.yaml
+kubectl apply -f pod-gpu-v2.yaml
 kubectl wait --for=condition=Ready pod/cnlab-sshd-gpu -n anhvt-cr --timeout=300s
 
 kubectl logs -n anhvt-cr cnlab-sshd-gpu -c kernel --tail=20
 # -> [startup] installing /home/jovyan/work/dist/fluidcr-0.3.7-py3-none-any.whl
 #    Successfully installed fluidcr-0.3.7
+#    cnlab-sshd: ... listening on [::]:2222 (user "cnlabuser", forwarding loopback)
 
 kubectl exec -n anhvt-cr cnlab-sshd-gpu -c kernel -- ls -l /remote-dev
 # -> cnlab-sshd, authorized_keys, fluidcr.bashrc, session-shell
 ```
+
+The installation steps are the same for v1 and v2: the ConfigMap, the init
+container and the files in `/remote-dev` did not change. Re-run
+`./fluidcr-shell/install.sh` only after editing `fluidcr.bashrc` or
+`session-shell`; `exec-shell` is not part of the ConfigMap.
 
 Mở port-forward rồi SSH vào như mục [SSH vào](#ssh-vào), sau đó:
 
@@ -393,8 +421,9 @@ kubectl exec -n anhvt-cr cnlab-sshd-gpu -c kernel -- ps -eo pid,ppid,sid,args --
 ```
 
 ```
-  1     0    1  /usr/bin/tini -s -- /remote-dev/cnlab-sshd serve ...
+  1     0    1  /usr/bin/tini -s -- sleep infinity
  51     1    1  /remote-dev/cnlab-sshd serve ...
+ 52     1   52  sleep infinity
 223    51  223  bash --rcfile /remote-dev/fluidcr.bashrc -i      <- session SSH
 263     1  263  bash -c ... fluidcr-launcher ...                 <- PPID 1, SID riêng
 265   263  263  fluidcr-launcher --debug python -u train.py
@@ -403,10 +432,65 @@ kubectl exec -n anhvt-cr cnlab-sshd-gpu -c kernel -- ps -eo pid,ppid,sid,args --
 272   270  223  tail -c +1 -f --pid=263 /home/jovyan/logs/train.log
 ```
 
+### Process tree: v1 and v2
+
+Both versions start the same way: `sh -c` installs the wheel, then `exec`s
+`tini -s`, which stays PID 1 and reaps every orphan. They differ in the one
+child tini watches; when that child exits, tini exits and the container ends.
+
+| | v1 | v2 |
+|---|---|---|
+| exec line | `tini -s -- cnlab-sshd serve ...` | `cnlab-sshd serve ... &` then `tini -s -- sleep infinity` |
+| tini watches | cnlab-sshd | `sleep infinity`, which never exits |
+| cnlab-sshd exits | container ends, the job is killed | SSH is lost, the job keeps running |
+| same layout as | - | the `trainer` container of vscode-split-hami.yaml, the platform kernel pod, `z-terminal-vitu.yaml` |
+
+Measured on v2: `kill` of cnlab-sshd left the pod Running and the job
+training, and tini reaped the server. Everything else (SSH sessions, the job
+subtree, checkpoint/restore) behaves as in v1. Two side effects: on pod
+deletion cnlab-sshd gets SIGKILL when tini exits instead of SIGTERM, and a
+dead cnlab-sshd is not restarted, so the pod stays Ready without SSH.
+
+### Shell over `kubectl exec`
+
+`kubectl exec -it <pod> -- bash` does not load `fluidcr.bashrc`: `python
+train.py` there runs on the exec session's pty, not under FluidCR. Opening
+`/remote-dev/session-shell` instead loads it, but leaves one gap: CRI-O keeps
+an exec session running after its client is gone (closed terminal, dropped
+connection), and never hangs it up. That session keeps following the job and
+holding the follow lock, so no later SSH or exec session can attach.
+
+[fluidcr-shell/exec-shell](fluidcr-shell/exec-shell) closes the gap. Run it
+where kubectl runs, not in the pod:
+
+```bash
+./fluidcr-shell/exec-shell                       # pod cnlab-sshd-gpu in anhvt-cr
+NS=anhvt-cr CONTAINER=kernel ./fluidcr-shell/exec-shell <pod>
+```
+
+It opens `/remote-dev/session-shell` through `kubectl exec -it`, tagged with a
+session token. Once the client ends, for whatever reason, it sends SIGHUP to
+that session's top process only, which is what cnlab-sshd does when an SSH
+connection drops: the session lets go of the job and the job keeps running.
+Inside the session everything is as over SSH: `python x.py` runs through
+`fluidcr-launcher`, a job nobody follows is attached first, `fluidcr-stop`
+stops it.
+
+An exec session is not a descendant of the container's PID 1, so CRIU neither
+dumps nor restores it. Measured: a checkpoint taken while a session was open
+restored without it, and the follow lock it held was free in the restored
+pod. Limitation: if `exec-shell` itself is killed with SIGKILL it cannot hang
+the session up, and the session stays until the next restore.
+
+After a restore an exec session is also the right place to touch the GPU from:
+it carries the restored pod's HAMi limits, while SSH sessions inherit those of
+the first pod in the chain (see
+[Resume through `kubectl exec`](#resume-through-kubectl-exec-never-from-an-ssh-session)).
+
 ### Ngắt kết nối và bám lại
 
 Đóng session SSH, hoặc rớt mạng, đều không làm job chết. Nó chỉ mất người theo
-dõi:
+dõi (the same holds for a session opened with `exec-shell`):
 
 ```bash
 kubectl exec -n anhvt-cr cnlab-sshd-gpu -c kernel -- \
@@ -440,14 +524,35 @@ kubectl -n anhvt-cr exec cnlab-sshd-gpu -c kernel -- sh -c \
   'for p in $(ls /proc | grep -E "^[0-9]+$"); do
      ls -l /proc/$p/fd 2>/dev/null | grep -q vgpu && echo "pid $p giu fd vgpu"; done; echo scan done'
 
-# 3. Dump.
-./checkpoint-pod-terminal.sh          # in ra đường dẫn tar
+# 3. Dump, through the kubelet of the node the pod is on.
+./checkpoint-pod-terminal.sh          # in ra đường dẫn tar trên node đó
 
-# 4. Dán tar vào annotation trong restore-pod-gpu.yaml, rồi:
+# 4. Dán tar vào annotation trong restore-pod-gpu-v2.yaml. Set
+#    kubernetes.io/hostname to the target node, and gpumem / gpucores to the
+#    slice the restored job should get (they may differ from the checkpoint's).
 kubectl delete pod cnlab-sshd-gpu -n anhvt-cr
-kubectl create -f restore-pod-gpu.yaml
+kubectl create -f restore-pod-gpu-v2.yaml
 kubectl wait --for=condition=Ready pod/cnlab-sshd-gpu -n anhvt-cr --timeout=300s
 ```
+
+**Restoring on another node.** The tar is a local file of the node that took
+the dump. Copy it to the same path on the target node, owned by root, before
+step 4, and check that both copies match:
+
+```bash
+T=/var/lib/kubelet/checkpoints/checkpoint-cnlab-sshd-gpu_anhvt-cr-kernel-<timestamp>.tar
+# gpu-1 -> gpu-3 (run on gpu-1)
+sudo cat "$T" | ssh ubuntu@192.168.40.209 "cat > /tmp/ckpt.tar"
+ssh -t ubuntu@192.168.40.209 "sudo mv /tmp/ckpt.tar $T && sudo chmod 600 $T"
+# gpu-3 -> gpu-1 (run on gpu-1)
+ssh ubuntu@192.168.40.209 "sudo cat $T" | sudo tee "$T" > /dev/null
+sudo sha256sum "$T"; ssh ubuntu@192.168.40.209 "sudo sha256sum $T"
+```
+
+Every node involved needs the patched CRI-O and `tcp-close` in
+`/etc/criu/default.conf` (see the section above). A tar restored on another
+node and checkpointed again is a second-generation one (`restored: true` in its
+`config.dump`); it restores the same way.
 
 Xác nhận đây là restore thật, không phải pod khởi động mới:
 
@@ -457,15 +562,27 @@ kubectl exec -n anhvt-cr cnlab-sshd-gpu -c kernel -- /remote-dev/cnlab-sshd stat
 # started_at phải SỚM HƠN creationTimestamp; host_key_fingerprint giữ nguyên
 ```
 
-Rồi chạy bước symlink và seed của HAMi theo
-[../vscode-server/hami/README.md](../vscode-server/hami/README.md) để pod UID
-mới trỏ về shared region của checkpoint — **đừng gõ `nvidia-smi` trước bước
-seed** — xong mới resume:
+`cnlab-sshd status` may report `sshd is not running (status is 20s old)` for
+the first two seconds after a restore: the restored `state.json` still carries
+the time of the dump, and the daemon rewrites it every 2 s. Retry, it is not a
+failure.
+
+Then resume, through `kubectl exec`, before anything in the pod touches the
+GPU:
 
 ```bash
 kubectl -n anhvt-cr exec cnlab-sshd-gpu -c kernel -- fluidcr-ctrl resume --all
 kubectl -n anhvt-cr exec cnlab-sshd-gpu -c kernel -- tail -3 /home/jovyan/logs/train.log
+kubectl -n anhvt-cr exec cnlab-sshd-gpu -c kernel -- \
+  nvidia-smi --query-gpu=name,memory.total --format=csv,noheader   # the new gpumem
 ```
+
+On gpu-1 and gpu-3 (patched CRI-O, see the `crio-hami-exec-env-fix` notes) with
+wheel 0.3.7, `fluidcr-ctrl resume` first creates HAMi's shared region with the
+limits of the restored pod's claim, so the respawned worker gets the new slice.
+The manual symlink and seed steps of
+[../vscode-server/hami/README.md](../vscode-server/hami/README.md) are only
+needed on a node with an older CRI-O build.
 
 Launcher respawn worker từ state trong memfd và job chạy tiếp từ đúng step đã
 park. Session SSH mở sau đó tự bám vào job — đây là thứ tương đương với việc
@@ -480,7 +597,7 @@ reads them from there for the rest of the pod's life.
 
 | Started from | `CUDA_DEVICE_MEMORY_LIMIT_0` |
 |---|---|
-| `kubectl exec` | the claim of the restored pod (`gpumem` in `restore-pod-gpu.yaml`) |
+| `kubectl exec` (and `exec-shell`) | the claim of the restored pod (`gpumem` in `restore-pod-gpu-v2.yaml`) |
 | SSH session | the claim of the first pod in the chain |
 
 cnlab-sshd is part of the process tree CRIU brings back, so every session it
@@ -520,6 +637,30 @@ with `env | grep CUDA_DEVICE_MEMORY_LIMIT_0` typed over SSH.
 | Resume | worker respawn từ 484.4 MB, train tiếp |
 | SSH vào pod vừa restore | tự attach, replay 88 dòng rồi stream live |
 
+### Measured with v2 on gpu-1 and gpu-3, 2026-10-28
+
+Job started through `exec-shell`, then five checkpoint/restore cycles, each
+with park, dump, tar copy when the node changes, restore with a new slice, and
+`fluidcr-ctrl resume --all` over `kubectl exec`:
+
+| Gen | Path | gpumem / cores | Region after resume | nvidia-smi | Alloc probe | Resumed at |
+|---|---|---|---|---|---|---|
+| 0 | fresh on gpu-1 V100 | 8192 / 30 | - | - | - | parked at 960 |
+| 1 | gpu-1 -> gpu-3 RTX 5090 | 12288 / 50 | 12288 / 50 | 12288 MiB | 7.50 GiB | step 970 |
+| 2 | gpu-3 -> gpu-3 | 20480 / 40 | 20480 / 40 | 20480 MiB | 15.50 GiB | step 1780 |
+| 3 | gpu-3 -> gpu-1 | 6144 / 30 | 6144 / 30 | 6144 MiB | 2.00 GiB | step 2382 |
+| 4 | gpu-1 -> gpu-1 | 16384 / 60 | 16384 / 60 | 16384 MiB | 12.00 GiB | step 2540 |
+| 5 | gpu-1 -> gpu-3 | 8192 / 30 | 8192 / 30 | 8192 MiB | 3.50 GiB | step 2765 |
+
+The probe is what a new process could still allocate next to the worker
+(about 3.7 GiB), so probe plus worker matches each new limit. Every restore
+brought the v2 tree back with the same PIDs and the cnlab-sshd `started_at` of
+gen 0, one HAMi region each time (absent before resume), equal tar checksums on
+both nodes and no SIGILL. After gen 5, both `exec-shell` and SSH through the
+NodePort on gpu-3 attached to the job. Earlier the same day, three restores on
+gpu-1 alone (8192 -> 12288 -> 6144 -> 16384, the job started over SSH) gave the
+same results, with an alloc probe hitting OOM exactly at the 16 GiB limit.
+
 ### Cạm bẫy đã gặp
 
 **Dump lúc worker CUDA đang chạy thì không restore được.** Dump báo thành công,
@@ -545,6 +686,10 @@ container này, khác bản code-server nơi master thuộc conmon trên host. V
 lý do tách stdio của job ra khỏi pty không phải để dump chạy được, mà để job
 sống sót qua việc mất kết nối và để session sau còn log đọc lại.
 
-**`TERM=dumb` làm pty-req bị từ chối.** Khi script hoá phần SSH nhớ đặt
-`TERM=xterm`: `validTerm()` của cnlab-sshd từ chối `dumb` và client in
-`PTY allocation request failed on channel 0`, nhìn rất giống lỗi phía server.
+**`PTY allocation request failed on channel 0` from scripted SSH.** Seen with
+`TERM=dumb` on 2026-10-21, and again on 2026-10-28 for the first two `ssh -tt`
+attempts to a freshly started pod. It is not a plain TERM check: on 2026-10-28
+the same cnlab-sshd binary accepted `TERM=dumb` on the host and in the pod,
+with and without `--shell`, and `validTerm()` in the cnlab-sshd source accepts
+it too. Cause still unknown. Setting `TERM=xterm-256color` in scripts has
+always worked.

@@ -1,0 +1,928 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  annotations:
+    cnlab.io/profile: gp-compute-baf1e614f5811037eb4c
+  creationTimestamp: "2026-10-27T12:36:41Z"
+  generateName: ws-dd68eda0-compute-
+  generation: 1
+  labels:
+    app: cnlab-workspace
+    apps.kubernetes.io/pod-index: "0"
+    cnlab.io/kind: terminal
+    cnlab.io/role: compute
+    cnlab.io/workspace: ws-dd68eda0
+    controller-revision-hash: ws-dd68eda0-compute-58548dc869
+    hami.io/dra: "true"
+    hub.jupyter.org/username: user1
+    statefulset.kubernetes.io/pod-name: ws-dd68eda0-compute-0
+  name: ws-dd68eda0-compute-0
+  namespace: jhub-ns
+  ownerReferences:
+  - apiVersion: apps/v1
+    blockOwnerDeletion: true
+    controller: true
+    kind: StatefulSet
+    name: ws-dd68eda0-compute
+    uid: 6cce5f23-379b-4120-83ff-cceed4542d41
+  resourceVersion: "4235240"
+  uid: 052a083f-1346-4133-8a08-616731020aa4
+spec:
+  automountServiceAccountToken: false
+  containers:
+  - command:
+    - sh
+    - -c
+    - |-
+      if [ "${FLUIDCR_WORKSPACE_ENABLED:-0}" = 1 ]; then
+          export PATH="/opt/fluidcr/bin:$HOME/.local/bin:$PATH"
+          mkdir -p /tmp/.cnlab/checkpoints /tmp/.cnlab/fluidcr-workers /tmp/.cnlab/jobs
+          wheel=$(ls "$HOME"/work/dist/fluidcr-*.whl 2>/dev/null | sort | tail -1)
+          if [ -n "$wheel" ] && [ ! -x /opt/fluidcr/bin/fluidcr-launcher ] && command -v python3 >/dev/null 2>&1; then
+              python3 -m pip install --no-index --no-deps --force-reinstall "$wheel" \
+                  || echo "FluidCR: could not install $wheel; GPU process checkpoints are unavailable." >&2
+          fi
+          for tool in bash setsid flock tail tini fluidcr-launcher fluidcr-ctrl; do
+              command -v "$tool" >/dev/null 2>&1 || echo "FluidCR: $tool is unavailable; ordinary compute remains usable, but managed checkpoints require the FluidCR runtime." >&2
+          done
+          cat > /tmp/.cnlab/fluidcr.bashrc.tmp <<'EOF'
+      [ -f /etc/bash.bashrc ] && . /etc/bash.bashrc
+      [ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc"
+      export PATH="/opt/fluidcr/bin:$HOME/.local/bin:$PATH"
+      _cnlab_state=/tmp/.cnlab/jobs/train
+
+
+
+
+
+
+      _cnlab_follow() {
+          local pid="$1"
+          local replay="${2:-0}"
+          local state="$_cnlab_state"
+          local rc=0
+          local follow_rc=0
+          local follower=""
+          local watcher=""
+          local interrupted=0
+          local detached=0
+
+
+          # Validate the launcher PID.
+          case "$pid" in
+              ''|*[!0-9]*)
+                  echo "FluidCR: invalid training PID '$pid'" >&2
+                  return 1
+                  ;;
+          esac
+
+
+          # Validate the number of lines to replay.
+          case "$replay" in
+              ''|*[!0-9]*)
+                  replay=0
+                  ;;
+          esac
+
+
+          if [ ! -f "$state.log" ]; then
+              echo "FluidCR: training log not found: $state.log" >&2
+              return 1
+          fi
+
+
+          # Prevent multiple simultaneous log attachments.
+          exec 9>"$state.follow.lock" || return 1
+
+
+          if ! flock -n 9; then
+              exec 9>&-
+              echo "FluidCR: another terminal is already following this job." >&2
+              return 75
+          fi
+
+
+          # Install signal handlers in the foreground shell.
+          #
+          # SIGINT: Ctrl+C requests cancellation.
+          # SIGHUP: Terminal disconnect detaches without cancellation.
+          # SIGTERM: Stop following without cancelling the training job.
+          #
+          # Actual training termination is handled by _cnlab_run().
+          trap 'interrupted=1' INT
+          trap 'detached=1' HUP TERM
+
+
+          # Stream logs from the detached training process.
+          #
+          # replay=0   -> only new logs
+          # replay=200 -> last 200 lines, then new logs
+          #
+          # The follow ends when the job has recorded its exit status (or the launcher is gone), NOT when the launcher PID
+          # disappears: a launcher that is finished but not yet reaped (a zombie, kept by a PID 1 that does not reap) still
+          # answers kill -0 and `tail --pid` would then follow forever, leaving the terminal stuck after the training.
+          tail -n "$replay" \
+              --follow=name \
+              --retry \
+              "$state.log" &
+
+
+          follower=$!
+
+
+          # Stops the follower once the job is over, from a helper process so that the foreground shell can keep using
+          # the plain `wait` below: a trapped Ctrl+C then interrupts `wait` at once. (A polling loop with `sleep` in the
+          # foreground loses the Ctrl+C: the shell leaves the function and the training keeps printing over the prompt.)
+          (
+              while [ ! -s "$state.rc" ] && kill -0 "$pid" 2>/dev/null; do
+                  sleep 0.2
+              done
+              sleep 0.3
+              kill "$follower" 2>/dev/null
+          ) >/dev/null 2>&1 &
+          watcher=$!
+
+
+          # Wait for the log follower.
+          # A trapped signal interrupts Bash's wait builtin.
+          wait "$follower"
+          follow_rc=$?
+
+
+          kill "$watcher" 2>/dev/null
+          wait "$watcher" 2>/dev/null
+
+
+          # A follower stopped because the job ended is not a failure.
+          if [ -s "$state.rc" ] && [ "$interrupted" -eq 0 ] && [ "$detached" -eq 0 ]; then
+              follow_rc=0
+          fi
+
+
+          # Stop only the log follower if it is still running.
+          if kill -0 "$follower" 2>/dev/null; then
+              kill "$follower" 2>/dev/null || true
+          fi
+
+
+          wait "$follower" 2>/dev/null || true
+
+
+          # Release the follow lock.
+          exec 9>&-
+
+
+          # Restore default signal handling.
+          trap - INT HUP TERM
+
+
+          # Ctrl+C: request cancellation from _cnlab_run().
+          if [ "$interrupted" -eq 1 ]; then
+              echo
+              echo "FluidCR: Ctrl+C received. Requesting training cancellation..."
+              return 130
+          fi
+
+
+          # Terminal disconnection: training continues.
+          if [ "$detached" -eq 1 ]; then
+              return 0
+          fi
+
+
+          # Unexpected failure of the log follower.
+          if [ "$follow_rc" -ne 0 ]; then
+              echo "FluidCR: log follower exited with status $follow_rc." >&2
+              return "$follow_rc"
+          fi
+
+
+          # Return the actual training exit status.
+          if [ -s "$state.rc" ]; then
+              rc=$(cat "$state.rc" 2>/dev/null)
+
+
+              case "$rc" in
+                  ''|*[!0-9]*)
+                      echo "FluidCR: invalid training exit status '$rc'." >&2
+                      return 1
+                      ;;
+              esac
+
+
+              return "$rc"
+          fi
+
+
+          # The launcher exited without recording its status.
+          if ! kill -0 "$pid" 2>/dev/null; then
+              echo "FluidCR: training launcher exited without a recorded status." >&2
+              return 1
+          fi
+
+
+          return 0
+      }
+
+
+
+
+
+
+
+
+
+
+      _cnlab_run() {
+          local pid="" pgid="" rc=0
+          local attempts=0 tool
+          local interrupted=0
+          local state="$_cnlab_state"
+
+
+          # Validate required FluidCR components.
+          for tool in fluidcr-launcher setsid flock tail tini fluidcr-ctrl; do
+              if ! command -v "$tool" >/dev/null 2>&1; then
+                  echo "FluidCR: $tool is unavailable." >&2
+                  echo "Running normally without managed checkpoint support." >&2
+                  command "$@"
+                  return $?
+              fi
+          done
+
+
+          if [ "$#" -eq 0 ]; then
+              echo "FluidCR: no training command provided." >&2
+              return 2
+          fi
+
+
+          mkdir -p /tmp/.cnlab/jobs || return 1
+
+
+          # Serialize job launches.
+          exec 8>"$state.launch.lock" || return 1
+
+
+          if ! flock -n 8; then
+              exec 8>&-
+              echo "FluidCR: another terminal is starting a job." >&2
+              return 75
+          fi
+
+
+          # Check for an existing launcher (a job that already recorded its exit status is over, even while its launcher
+          # is still ending the processes the job left behind).
+          if [ -s "$state.pid" ] && [ ! -s "$state.rc" ]; then
+              pid=$(cat "$state.pid" 2>/dev/null)
+
+
+              case "$pid" in
+                  ''|*[!0-9]*)
+                      echo "FluidCR: ignoring invalid PID '$pid'." >&2
+                      pid=""
+                      ;;
+              esac
+
+
+              if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+                  echo "FluidCR: training already running (PID $pid)." >&2
+                  echo "Use fluidcr-attach to view the logs." >&2
+                  echo "Press Ctrl+C while attached to request cancellation." >&2
+                  exec 8>&-
+                  return 75
+              fi
+          fi
+
+
+          # Reset files only when no existing job is running.
+          rm -f "$state.pid" "$state.rc"
+
+
+          : > "$state.log" || {
+              exec 8>&-
+              echo "FluidCR: cannot initialize training log." >&2
+              return 1
+          }
+
+
+          # Start a detached session.
+          #
+          # BASHPID identifies the inner shell. Since setsid creates
+          # a new session, this shell is expected to be its group leader.
+          #
+          # The launcher and worker must remain in this process group
+          # for process-group cancellation to reach them.
+          setsid -f bash -c '
+              state="$0"
+
+
+              printf "%s\n" "$BASHPID" > "$state.pid"
+
+
+              # Ignore terminal hangups.
+              trap "" HUP
+
+
+              # Record cancellation when the wrapper receives TERM.
+              trap '\''
+                  printf "%s\n" 130 > "$state.rc"
+                  echo "FluidCR: training cancellation received."
+                  exit 130
+              '\'' TERM INT
+
+
+              export PYTHONUNBUFFERED=1
+
+
+              fluidcr-launcher --debug "$@"
+              rc=$?
+
+
+              printf "%s\n" "$rc" > "$state.rc"
+
+
+              # The job is over: end what it left running in its process group (data-loader workers, helper processes).
+              # Left behind they keep burning the pod CPU and make the terminal sluggish. TERM first, KILL after a short
+              # grace; this wrapper ignores both (it is in the group) and goes down with the KILL, its status already written.
+              trap "" TERM INT HUP
+              kill -TERM -- "-$$" 2>/dev/null
+              sleep 2
+              kill -KILL -- "-$$" 2>/dev/null
+              exit "$rc"
+          ' "$state" "$@" 8>&- </dev/null >"$state.log" 2>&1
+
+
+          rc=$?
+
+
+          if [ "$rc" -ne 0 ]; then
+              exec 8>&-
+              echo "FluidCR: failed to launch training (exit $rc)." >&2
+              tail -n 30 "$state.log" >&2
+              return "$rc"
+          fi
+
+
+          # Wait for the launcher to publish its PID.
+          while [ ! -s "$state.pid" ]; do
+              attempts=$((attempts + 1))
+
+
+              if [ "$attempts" -ge 100 ]; then
+                  echo "FluidCR: launcher did not publish its PID." >&2
+                  tail -n 30 "$state.log" >&2
+                  exec 8>&-
+                  return 1
+              fi
+
+
+              sleep 0.1
+          done
+
+
+          pid=$(cat "$state.pid" 2>/dev/null)
+
+
+          case "$pid" in
+              ''|*[!0-9]*)
+                  echo "FluidCR: invalid launcher PID '$pid'." >&2
+                  exec 8>&-
+                  return 1
+                  ;;
+          esac
+
+
+          # The launcher must own its process group.
+          pgid=$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')
+
+
+          if [ "$pgid" != "$pid" ]; then
+              if [ -s "$state.rc" ] && ! kill -0 "$pid" 2>/dev/null; then
+                  rc=$(cat "$state.rc")
+                  echo "FluidCR: training finished (exit $rc)."
+                  tail -n 200 "$state.log"
+                  exec 8>&-
+                  return "$rc"
+              fi
+
+
+              echo "FluidCR: launcher process-group verification failed." >&2
+              echo "PID=$pid PGID=${pgid:-unknown}" >&2
+              exec 8>&-
+              return 1
+          fi
+
+
+          # Handle a job that finishes immediately.
+          if ! kill -0 "$pid" 2>/dev/null; then
+              if [ -s "$state.rc" ]; then
+                  rc=$(cat "$state.rc")
+
+
+                  case "$rc" in
+                      ''|*[!0-9]*) rc=1 ;;
+                  esac
+
+
+                  echo "FluidCR: training finished (exit $rc)."
+                  tail -n 200 "$state.log"
+                  exec 8>&-
+                  return "$rc"
+              fi
+
+
+              echo "FluidCR: launcher exited unexpectedly." >&2
+              tail -n 50 "$state.log" >&2
+              exec 8>&-
+              return 1
+          fi
+
+
+          # Release launch lock before following logs.
+          exec 8>&-
+
+
+          echo "FluidCR: training started (PID $pid)."
+          echo "Ctrl+C cancels training."
+          echo "Closing the terminal preserves training."
+
+
+          # Foreground SIGINT handler.
+          #
+          # _cnlab_follow() returns 130 when Ctrl+C is received.
+          # Only this function is responsible for signalling the
+          # detached training process group.
+          trap 'interrupted=1' INT
+
+
+          # Replay initial logs, then follow new output.
+          _cnlab_follow "$pid" 200
+          rc=$?
+
+
+          trap - INT
+
+
+          # Ctrl+C requests cancellation.
+          if [ "$interrupted" -eq 1 ] || [ "$rc" -eq 130 ]; then
+              echo
+              echo "FluidCR: cancelling training (PID $pid)..."
+
+
+              # Recheck the launcher and its process group.
+              pgid=$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')
+
+
+              if [ "$pgid" != "$pid" ]; then
+                  if [ -s "$state.rc" ] && ! kill -0 "$pid" 2>/dev/null; then
+                      echo "FluidCR: training already exited."
+                      return 130
+                  fi
+
+
+                  echo "FluidCR: cannot safely identify training process group." >&2
+                  echo "PID=$pid PGID=${pgid:-unknown}" >&2
+                  return 1
+              fi
+
+
+              # Send SIGTERM to the launcher and worker group.
+              kill -TERM -- "-$pgid" 2>/dev/null || true
+
+
+              # Allow the processes to shut down.
+              attempts=0
+
+
+              while kill -0 "$pid" 2>/dev/null; do
+                  attempts=$((attempts + 1))
+
+
+                  if [ "$attempts" -ge 50 ]; then
+                      break
+                  fi
+
+
+                  sleep 0.1
+              done
+
+
+              if kill -0 "$pid" 2>/dev/null; then
+                  echo "FluidCR: termination requested; launcher is still present." >&2
+              else
+                  echo "FluidCR: training cancelled."
+              fi
+
+
+              return 130
+          fi
+
+
+          # Training finished normally or follower detached.
+          return "$rc"
+      }
+
+
+
+
+
+
+      python() {
+          local arg
+          for arg in "$@"; do
+              case "$arg" in
+                  -c|-m) command python "$@"; return ;;
+                  *.py) _cnlab_run python "$@"; return ;;
+              esac
+          done
+          command python "$@"
+      }
+      python3() {
+          local arg
+          for arg in "$@"; do
+              case "$arg" in
+                  -c|-m) command python3 "$@"; return ;;
+                  *.py) _cnlab_run python3 "$@"; return ;;
+              esac
+          done
+          command python3 "$@"
+      }
+      fluidcr-attach() {
+          if [ -s "$_cnlab_state.pid" ] && [ ! -s "$_cnlab_state.rc" ] && kill -0 "$(cat "$_cnlab_state.pid")" 2>/dev/null; then
+              _cnlab_follow "$(cat "$_cnlab_state.pid")"
+          elif [ -s "$_cnlab_state.rc" ]; then
+              tail -n 200 "$_cnlab_state.log"
+              return "$(cat "$_cnlab_state.rc")"
+          else
+              echo "FluidCR: no training job to attach to." >&2
+              return 1
+          fi
+      }
+      if [ -s "$_cnlab_state.pid" ] && [ ! -s "$_cnlab_state.rc" ]; then fluidcr-attach; fi
+      EOF
+          # Validate FluidCR before publishing the managed shell.
+          for tool in bash setsid flock tail tini fluidcr-launcher fluidcr-ctrl; do
+              if ! command -v "$tool" >/dev/null 2>&1; then
+                  echo "FluidCR initialization failed: $tool is unavailable" >&2
+                  exit 1
+              fi
+          done
+
+
+          echo "FluidCR runtime validated successfully"
+          mv /tmp/.cnlab/fluidcr.bashrc.tmp /tmp/.cnlab/fluidcr.bashrc
+      fi
+      mkdir -p "$HOME/work"; if [ "${KERNEL_SSH_ENABLED:-0}" = 1 ] && [ -x "/opt/remote-dev/ssh/bin/cnlab-sshd" ]; then mkdir -p /tmp/.cnlab-sshd; "/opt/remote-dev/ssh/bin/cnlab-sshd" serve >/dev/null 2>&1 & fi; if [ "${FLUIDCR_WORKSPACE_ENABLED:-0}" = 1 ] && command -v tini >/dev/null 2>&1; then exec tini -s -- sleep infinity; fi; trap "exit 0" TERM INT; while :; do sleep 3600 & wait $!; done
+    env:
+    - name: HOME
+      value: /home/jovyan
+    - name: SHELL
+      value: /bin/bash
+    - name: WS_ID
+      value: ws-dd68eda0
+    - name: PYTHONUNBUFFERED
+      value: "1"
+    - name: FLUIDCR_WORKSPACE_ENABLED
+      value: "1"
+    - name: FLUIDCR_CHECKPOINT_DIR
+      value: /tmp/.cnlab/checkpoints
+    - name: FLUIDCR_REGISTRY_DIR
+      value: /tmp/.cnlab/fluidcr-workers
+    - name: GLIBC_TUNABLES
+      value: glibc.cpu.hwcaps=-AVX512F,-AVX512VL,-AVX512BW,-AVX512DQ,-AVX512CD
+    - name: ATEN_CPU_CAPABILITY
+      value: avx2
+    - name: ONEDNN_MAX_CPU_ISA
+      value: AVX2
+    - name: MKL_ENABLE_INSTRUCTIONS
+      value: AVX2
+    - name: OPENBLAS_CORETYPE
+      value: Haswell
+    - name: NPY_DISABLE_CPU_FEATURES
+      value: AVX512F AVX512CD AVX512_SKX
+    - name: KERNEL_SSH_ENABLED
+      value: "1"
+    - name: KERNEL_SSH_PORT
+      value: "2222"
+    - name: KERNEL_SSH_USERNAME
+      value: jovyan
+    - name: KERNEL_SSH_OWNER
+      value: user1
+    - name: KERNEL_SSH_AUTH
+      value: both
+    - name: KERNEL_SSH_FORWARD
+      value: external
+    - name: CNLAB_SSHD_LISTEN
+      value: 0.0.0.0:2222
+    - name: CNLAB_SSHD_USER
+      value: jovyan
+    - name: CNLAB_SSHD_FORWARD
+      value: external
+    - name: CNLAB_SSHD_AUTHORIZED_KEYS
+      value: /opt/remote-dev/ssh/authorized_keys
+    - name: CNLAB_SSHD_LOG_FILE
+      value: /tmp/.cnlab-sshd/sshd.log
+    - name: CNLAB_SSHD_AUTH
+      value: both
+    - name: CNLAB_SSHD_PASSWORD_FILE
+      value: /opt/remote-dev/ssh/password
+    - name: PYTHONPATH
+      value: /opt/fluidcr
+    image: docker.io/vitu1/kernel-pytorch-gpu:3.2.3-cu121
+    imagePullPolicy: IfNotPresent
+    name: compute
+    ports:
+    - containerPort: 2222
+      name: ssh
+      protocol: TCP
+    readinessProbe:
+      exec:
+        command:
+        - test
+        - -r
+        - /tmp/.cnlab/fluidcr.bashrc
+      failureThreshold: 3
+      periodSeconds: 2
+      successThreshold: 1
+      timeoutSeconds: 1
+    resources:
+      claims:
+      - name: jhub-ns-ws-dd68eda0-compute-0-compute
+      limits:
+        cpu: "8"
+        memory: 2Gi
+      requests:
+        cpu: "8"
+        memory: 2Gi
+    securityContext:
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop:
+        - ALL
+    terminationMessagePath: /dev/termination-log
+    terminationMessagePolicy: File
+    volumeMounts:
+    - mountPath: /home/jovyan
+      name: home
+    - mountPath: /opt/remote-dev
+      name: remote-dev
+    - mountPath: /opt/fluidcr
+      name: fluidcr-runtime
+      readOnly: true
+    workingDir: /home/jovyan/work
+  dnsPolicy: ClusterFirst
+  enableServiceLinks: true
+  hostname: ws-dd68eda0-compute-0
+  imagePullSecrets:
+  - name: harbor-registry-pull
+  initContainers:
+  - command:
+    - sh
+    - -c
+    - |
+      set -e
+      DIR=/opt/remote-dev/ssh
+      mkdir -p "$DIR/bin"
+      cp /usr/local/bin/cnlab-sshd "$DIR/bin/cnlab-sshd.new"
+      chmod 755 "$DIR/bin/cnlab-sshd.new"
+      mv -f "$DIR/bin/cnlab-sshd.new" "$DIR/bin/cnlab-sshd"
+      KEYS="${SSH_AUTHORIZED_KEYS#b64:}"
+      if [ -n "$KEYS" ]; then printf '%s' "$KEYS" | base64 -d > "$DIR/authorized_keys.new"; else : > "$DIR/authorized_keys.new"; fi
+      mv -f "$DIR/authorized_keys.new" "$DIR/authorized_keys"
+      rm -f "$DIR/password"
+      chmod 700 "$DIR"
+      chmod 600 "$DIR/authorized_keys"
+    env:
+    - name: SSH_AUTHORIZED_KEYS
+    image: ghcr.io/vitu-mafeni/cnlab-sshd:1.0.0
+    imagePullPolicy: IfNotPresent
+    name: provision-sshd
+    resources:
+      limits:
+        cpu: 500m
+        memory: 256Mi
+      requests:
+        cpu: 50m
+        memory: 64Mi
+    securityContext:
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop:
+        - ALL
+    terminationMessagePath: /dev/termination-log
+    terminationMessagePolicy: File
+    volumeMounts:
+    - mountPath: /opt/remote-dev
+      name: remote-dev
+  - command:
+    - sh
+    - -ec
+    - "\n                cp -R /opt/fluidcr/. /payload/\n                test -x /payload/bin/fluidcr-launcher\n
+      \               test -x /payload/bin/fluidcr-ctrl\n                echo \"FluidCR
+      binaries staged successfully\"\n                "
+    image: ghcr.io/vitu-mafeni/fluidcr-payload:0.3.4
+    imagePullPolicy: IfNotPresent
+    name: provision-fluidcr
+    resources:
+      limits:
+        cpu: 500m
+        memory: 256Mi
+      requests:
+        cpu: 50m
+        memory: 64Mi
+    securityContext:
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop:
+        - ALL
+    terminationMessagePath: /dev/termination-log
+    terminationMessagePolicy: File
+    volumeMounts:
+    - mountPath: /payload
+      name: fluidcr-runtime
+  nodeName: dcn-gpu-0
+  preemptionPolicy: PreemptLowerPriority
+  priority: 0
+  resourceClaims:
+  - name: jhub-ns-ws-dd68eda0-compute-0-compute
+    resourceClaimName: jhub-ns-ws-dd68eda0-compute-0-compute
+  restartPolicy: Always
+  schedulerName: default-scheduler
+  securityContext:
+    fsGroup: 100
+    fsGroupChangePolicy: OnRootMismatch
+    runAsGroup: 100
+    runAsNonRoot: true
+    runAsUser: 1000
+    seccompProfile:
+      type: RuntimeDefault
+  serviceAccount: default
+  serviceAccountName: default
+  subdomain: ws-dd68eda0-compute
+  terminationGracePeriodSeconds: 15
+  tolerations:
+  - effect: NoSchedule
+    key: nvidia.com/gpu
+    operator: Exists
+  - effect: NoExecute
+    key: node.kubernetes.io/not-ready
+    operator: Exists
+    tolerationSeconds: 300
+  - effect: NoExecute
+    key: node.kubernetes.io/unreachable
+    operator: Exists
+    tolerationSeconds: 300
+  volumes:
+  - name: home
+    persistentVolumeClaim:
+      claimName: claim-user1
+  - emptyDir: {}
+    name: remote-dev
+  - emptyDir: {}
+    name: fluidcr-runtime
+status:
+  conditions:
+  - lastProbeTime: null
+    lastTransitionTime: "2026-10-27T12:36:57Z"
+    observedGeneration: 1
+    status: "True"
+    type: PodReadyToStartContainers
+  - lastProbeTime: null
+    lastTransitionTime: "2026-10-27T12:36:59Z"
+    observedGeneration: 1
+    status: "True"
+    type: Initialized
+  - lastProbeTime: null
+    lastTransitionTime: "2026-10-27T12:37:02Z"
+    observedGeneration: 1
+    status: "True"
+    type: Ready
+  - lastProbeTime: null
+    lastTransitionTime: "2026-10-27T12:37:02Z"
+    observedGeneration: 1
+    status: "True"
+    type: ContainersReady
+  - lastProbeTime: null
+    lastTransitionTime: "2026-10-27T12:36:41Z"
+    observedGeneration: 1
+    status: "True"
+    type: PodScheduled
+  containerStatuses:
+  - allocatedResources:
+      cpu: "8"
+      memory: 2Gi
+    containerID: cri-o://53dd1f47dc3fc20ed4722655317d1f8f7e4c3a86000c361503886e1d46cd228b
+    image: docker.io/vitu1/kernel-pytorch-gpu:3.2.3-cu121
+    imageID: docker.io/vitu1/kernel-pytorch-gpu@sha256:6dd7fa8b38bdcacf22815298e7ed61b728c0a86b2bc12409cd6957206b70f94c
+    lastState: {}
+    name: compute
+    ready: true
+    resources:
+      claims:
+      - name: jhub-ns-ws-dd68eda0-compute-0-compute
+      limits:
+        cpu: "8"
+        memory: 2Gi
+      requests:
+        cpu: "8"
+        memory: 2Gi
+    restartCount: 0
+    started: true
+    state:
+      running:
+        startedAt: "2026-10-27T12:37:01Z"
+    user:
+      linux:
+        gid: 100
+        supplementalGroups:
+        - 100
+        uid: 1000
+    volumeMounts:
+    - mountPath: /home/jovyan
+      name: home
+    - mountPath: /opt/remote-dev
+      name: remote-dev
+    - mountPath: /opt/fluidcr
+      name: fluidcr-runtime
+      readOnly: true
+      recursiveReadOnly: Disabled
+  hostIP: 10.9.0.14
+  hostIPs:
+  - ip: 10.9.0.14
+  initContainerStatuses:
+  - allocatedResources:
+      cpu: 50m
+      memory: 64Mi
+    containerID: cri-o://3ae8bd4d430a322bc96c7d67e4651450ea7fa95126e155fde6b4f01f94c33c47
+    image: ghcr.io/vitu-mafeni/cnlab-sshd:1.0.0
+    imageID: ghcr.io/vitu-mafeni/cnlab-sshd@sha256:388bd7c4b488f5071460f8037e0d5de2645376a334a557c59801879674d3588e
+    lastState: {}
+    name: provision-sshd
+    ready: true
+    resources:
+      limits:
+        cpu: 500m
+        memory: 256Mi
+      requests:
+        cpu: 50m
+        memory: 64Mi
+    restartCount: 0
+    started: false
+    state:
+      terminated:
+        containerID: cri-o://3ae8bd4d430a322bc96c7d67e4651450ea7fa95126e155fde6b4f01f94c33c47
+        exitCode: 0
+        finishedAt: "2026-10-27T12:36:57Z"
+        reason: Completed
+        startedAt: "2026-10-27T12:36:57Z"
+    user:
+      linux:
+        gid: 100
+        supplementalGroups:
+        - 100
+        uid: 1000
+    volumeMounts:
+    - mountPath: /opt/remote-dev
+      name: remote-dev
+  - allocatedResources:
+      cpu: 50m
+      memory: 64Mi
+    containerID: cri-o://c0aeb865fb911dd5b73dbeadd4876b434467591a659867148176f743be8472db
+    image: ghcr.io/vitu-mafeni/fluidcr-payload:0.3.4
+    imageID: ghcr.io/vitu-mafeni/fluidcr-payload@sha256:f81251e7586f344c384ecca5475db7b7d27ee1aab2e43dcb2d5717f1eafc3e1c
+    lastState: {}
+    name: provision-fluidcr
+    ready: true
+    resources:
+      limits:
+        cpu: 500m
+        memory: 256Mi
+      requests:
+        cpu: 50m
+        memory: 64Mi
+    restartCount: 0
+    started: false
+    state:
+      terminated:
+        containerID: cri-o://c0aeb865fb911dd5b73dbeadd4876b434467591a659867148176f743be8472db
+        exitCode: 0
+        finishedAt: "2026-10-27T12:36:58Z"
+        reason: Completed
+        startedAt: "2026-10-27T12:36:58Z"
+    user:
+      linux:
+        gid: 100
+        supplementalGroups:
+        - 100
+        uid: 1000
+    volumeMounts:
+    - mountPath: /payload
+      name: fluidcr-runtime
+  observedGeneration: 1
+  phase: Running
+  podIP: 10.244.1.164
+  podIPs:
+  - ip: 10.244.1.164
+  qosClass: Burstable
+  startTime: "2026-10-27T12:36:41Z"

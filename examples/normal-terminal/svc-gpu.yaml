@@ -1,6 +1,6 @@
 # NodePort cho cnlab-sshd-gpu, thay cho `kubectl port-forward`.
 #
-# Service chon pod qua label `app: cnlab-sshd-gpu` (co san trong pod-gpu.yaml)
+# Service chon pod qua label `app: cnlab-sshd-gpu` (in pod-gpu-v2.yaml and restore-pod-gpu-v2.yaml)
 # nen no tu bam vao pod moi moi lan ban xoa va tao lai pod khi test checkpoint.
 # Khong co tien trinh nao phai giu, khong sua gi tren node.
 #

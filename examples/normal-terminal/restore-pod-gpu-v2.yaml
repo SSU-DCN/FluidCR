@@ -1,0 +1,240 @@
+# Restores container `kernel` of pod-gpu-v2.yaml from a checkpoint tar taken
+# by checkpoint-pod-terminal.sh. v1 is kept in v1/restore-pod-gpu.yaml.
+#
+# A copy of pod-gpu-v2.yaml plus the checkpoint-restore.crio.io/<container>
+# annotation. Everything else must match the original, because CRIU rebuilds
+# the old process tree as it was: a missing bind mount or a different UID
+# fails the restore. That includes the /home/jovyan/work mount, even though the
+# startup script does not run again on the restore path. The one field that
+# may differ is the HAMi slice (nvidia.com/gpumem / gpucores): the restored job
+# takes the new limits as long as the steps below are followed.
+#
+# BEFORE the checkpoint, park the FluidCR job. A live CUDA worker holds an fd
+# on the HAMi shared region under the CURRENT pod UID, and the restored pod has
+# a different one, so CRIU fails with
+#   Can't open file usr/local/vgpu/containers/<old pod UID>_kernel/<uuid>.cache
+#   Unable to open fd=4 ... Restoring FAILED  (type RESTORE errno 0)
+# Parking ends the worker, leaving only the launcher waiting at its lock with
+# the state held in a memfd that travels inside the memory image:
+#
+#   kubectl -n anhvt-cr exec cnlab-sshd-gpu -c kernel -- fluidcr-ctrl checkpoint --rank all
+#   kubectl -n anhvt-cr exec cnlab-sshd-gpu -c kernel -- tail -1 /home/jovyan/logs/train.log
+#   # -> [Launcher] Lock at /home/jovyan/checkpoints/<pid>/lock. Waiting for controller...
+#
+# AFTER the restore, resume through kubectl exec, before anything else in the
+# container touches the GPU:
+#
+#   kubectl -n anhvt-cr exec cnlab-sshd-gpu -c kernel -- fluidcr-ctrl resume --all
+#
+# On a node running the patched CRI-O, `fluidcr-ctrl resume` (wheel 0.3.7 and
+# later) first creates the HAMi shared region with the limits of THIS pod's
+# claim, so the respawned worker runs under the new gpumem. A `nvidia-smi` in
+# an SSH session started before that would create it with the checkpoint's
+# limits instead. Nodes on an older CRI-O still need the symlink steps of
+# ../vscode-server/hami/README.md first.
+#
+# The launcher respawns the worker from the in-memory state and the job carries
+# on from the step it was parked at. An SSH session opened afterwards attaches
+# to it by itself; see fluidcr-shell/session-shell.
+#
+# Usage:
+#   1. Put the tar path printed by ./checkpoint-pod-terminal.sh in the
+#      annotation below. Keep the double quotes: the RFC3339 timestamp has
+#      colons in it.
+#   2. Delete the old pod. Required, and not only because of the name: while
+#      the old pod exists, `kubectl apply` does a 3-way merge and DROPS the
+#      restore annotation. The pod still comes up, so nothing looks wrong, but
+#      it is a fresh container rather than a restore.
+#        kubectl delete pod cnlab-sshd-gpu -n anhvt-cr
+#   3. Use `create`, not `apply`:
+#        kubectl create -f restore-pod-gpu-v2.yaml
+#      Check that the annotation actually reached the pod:
+#        kubectl get pod cnlab-sshd-gpu -n anhvt-cr \
+#          -o jsonpath='{.metadata.annotations.checkpoint-restore\.crio\.io/kernel}'
+#
+# How to tell a real restore from a fresh start: `started_at` in
+# `cnlab-sshd status` is when the old process started, earlier than the pod's
+# `creationTimestamp`. The host key fingerprint is kept too, so SSH reports no
+# mismatch; a fresh pod generates a different key.
+#
+# The tar is a local file on the node that took the dump, so the restore must
+# land on that node, or the tar has to be copied to the target node first.
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: cnlab-sshd-gpu
+  namespace: anhvt-cr
+  labels:
+    # Same label, so svc-gpu.yaml picks up the restored pod.
+    app: cnlab-sshd-gpu
+  annotations:
+    checkpoint-restore.crio.io/kernel: "/var/lib/kubelet/checkpoints/checkpoint-cnlab-sshd-gpu_anhvt-cr-kernel-<timestamp>.tar"
+    cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+spec:
+  restartPolicy: Never
+
+  nodeSelector:
+    kubernetes.io/hostname: gpu-1
+
+  securityContext:
+    runAsUser: 1000
+    runAsGroup: 100
+    fsGroup: 100
+
+  volumes:
+    - name: remote-dev
+      emptyDir: {}
+    - name: keys
+      secret:
+        secretName: cnlab-sshd-test-keys
+    - name: workspace
+      persistentVolumeClaim:
+        claimName: cnlab-workspace
+    # Only the init container mounts it; see the comment there.
+    - name: fluidcr-shell
+      configMap:
+        name: cnlab-fluidcr-shell
+
+  # This init container is NOT redundant. /remote-dev is an emptyDir, empty
+  # again in the new pod, while the running cnlab-sshd binary is mmapped from
+  # /remote-dev/cnlab-sshd. CRIU records the size of every mmapped file and
+  # refuses to restore when it is missing or its size changed, so the same
+  # content has to be put back before the container is restored.
+  initContainers:
+    - name: provision-sshd
+      image: ghcr.io/vitu-mafeni/cnlab-sshd:latest
+      imagePullPolicy: IfNotPresent
+      command: ["/bin/sh", "-c"]
+      args:
+        - |
+          set -eu
+          cp /usr/local/bin/cnlab-sshd /remote-dev/cnlab-sshd
+          chmod 0755 /remote-dev/cnlab-sshd
+          # Session shell and its rcfile, from the cnlab-fluidcr-shell
+          # ConfigMap (see fluidcr-shell/install.sh). Copied here rather than
+          # mounted into the kernel container: that container is the one being
+          # checkpointed, and every bind mount it has must be reproduced
+          # exactly at restore time, while /remote-dev is an emptyDir this
+          # init container refills identically on every start, restores
+          # included.
+          cp /etc/fluidcr/fluidcr.bashrc /remote-dev/fluidcr.bashrc
+          cp /etc/fluidcr/session-shell /remote-dev/session-shell
+          chmod 0644 /remote-dev/fluidcr.bashrc
+          chmod 0755 /remote-dev/session-shell
+          /remote-dev/cnlab-sshd set-keys \
+            --file /remote-dev/authorized_keys \
+            --b64 "$(cat /etc/cnlab/authorized_keys_b64)"
+          ls -l /remote-dev
+      volumeMounts:
+        - { name: remote-dev, mountPath: /remote-dev }
+        - { name: keys, mountPath: /etc/cnlab, readOnly: true }
+        - { name: fluidcr-shell, mountPath: /etc/fluidcr, readOnly: true }
+
+  containers:
+    - name: kernel
+      image: 192.168.40.246:30080/anhvt/kernel-huggingface-gpu:3.2.3-cu128
+      imagePullPolicy: IfNotPresent
+      # CRI-O ignores command/args on restore (the process tree comes from
+      # the tar), so the wheel install below does not run again: the old
+      # container's site-packages come back in rootfs-diff.tar. Kept identical
+      # to pod-gpu-v2.yaml so this pod runs as a normal one without the
+      # annotation.
+      command: ["sh", "-c"]
+      args:
+        - |
+          # Offline wheel install, the same step the trainer container of
+          # ../vscode-server/hami/origin-vscode-terminal/vscode-split-hami.yaml
+          # runs: site-packages lives in the container's writable layer, so the
+          # install is gone on every pod recreate and has to be redone here.
+          # A restored container brings its own site-packages back inside
+          # rootfs-diff.tar, and this script does not run again on that path.
+          WHEEL=$(ls /home/jovyan/work/dist/fluidcr-*.whl 2>/dev/null | tail -1)
+          if [ -n "$WHEEL" ]; then
+            echo "[startup] installing $WHEEL"
+            pip install --no-index --no-deps --force-reinstall "$WHEEL" \
+              || echo "[startup] WARN: pip install failed, keeping existing install"
+          fi
+
+          # Checkpoint bookkeeping and the job log stay on the writable layer
+          # rather than on the PVC.
+          #
+          # Checkpoint dir: the state itself never lands here anyway, since the
+          # worker writes it into a memfd the launcher holds open across the
+          # lock (fluidcr/launcher.py), so CRIU carries it inside the memory
+          # image and only `lock` plus `latest.pt.meta.json` touch this
+          # directory. Keeping it pod-local stops `fluidcr-ctrl resume --all`
+          # from removing locks belonging to launchers in other pods on the
+          # same PVC.
+          #
+          # Log dir: CRIU records the size of every regular file an open fd
+          # points at, and refuses to restore when it no longer matches ("has
+          # bad size N (expect M)"). A log on the PVC is not part of the image,
+          # so resuming the job after a dump grows it and silently invalidates
+          # that checkpoint. On the writable layer the log travels inside
+          # rootfs-diff.tar and always matches.
+          mkdir -p /home/jovyan/checkpoints /home/jovyan/logs
+
+          # cnlab-sshd starts in the background first. Once this shell execs
+          # tini below, tini keeps the same PID and inherits cnlab-sshd as a
+          # child, so the server ends up a sibling of every training job
+          # rather than the process the container's lifetime hangs on.
+          #
+          # --shell points every session at /remote-dev/session-shell, which
+          # loads fluidcr-shell/fluidcr.bashrc. That is what makes `python
+          # train.py` typed over SSH run detached under PID 1 through
+          # fluidcr-launcher instead of on the session's pty, which CRIU
+          # cannot dump. cnlab-sshd falls back to a plain bash if the file is
+          # missing, so the pod still works without the ConfigMap.
+          /remote-dev/cnlab-sshd \
+            serve \
+            --listen=0.0.0.0:2222 \
+            --user=cnlabuser \
+            --authorized-keys=/remote-dev/authorized_keys \
+            --forward=loopback \
+            --shell=/remote-dev/session-shell &
+
+          # tini is PID 1 and watches only `sleep infinity`, which never
+          # exits, so the container lives until the pod is deleted. tini -s
+          # reaps every orphan: cnlab-sshd only wait()s for the processes it
+          # spawned itself, so the children of a dead SSH session reparent to
+          # PID 1, and without a reaper they would stay <defunct> forever,
+          # travel into the checkpoint, and can deadlock the restore in
+          # CR_STATE_RESTORE_SIGCHLD (see the trainer container in
+          # ../vscode-server/hami/origin-vscode-terminal/vscode-split-hami.yaml).
+          exec /usr/bin/tini -s -- sleep infinity
+      env:
+        - { name: HOME, value: /home/jovyan }
+        - { name: GODEBUG, value: multipathtcp=0 }
+        - { name: FLUIDCR_CHECKPOINT_DIR, value: /home/jovyan/checkpoints }
+        - { name: FLUIDCR_REGISTRY_DIR, value: /tmp/fluidcr-workers }
+        # gpu-1 has AVX-512, gpu-3 does not. glibc and PyTorch pick their CPU
+        # code paths when a process starts, and those choices travel inside
+        # the checkpoint, so a job started on gpu-1 without these dies on
+        # SIGILL right after a restore on gpu-3. Cap every library at AVX2 so
+        # the checkpoint restores on either node. Same set as the trainer in
+        # ../vscode-server/hami/origin-vscode-terminal/vscode-split-hami.yaml.
+        - { name: GLIBC_TUNABLES, value: "glibc.cpu.hwcaps=-AVX512F,-AVX512VL,-AVX512BW,-AVX512DQ,-AVX512CD" }
+        - { name: ATEN_CPU_CAPABILITY, value: avx2 }
+        - { name: ONEDNN_MAX_CPU_ISA, value: AVX2 }
+        - { name: MKL_ENABLE_INSTRUCTIONS, value: AVX2 }
+        - { name: OPENBLAS_CORETYPE, value: Haswell }
+        - { name: NPY_DISABLE_CPU_FEATURES, value: "AVX512F AVX512CD AVX512_SKX" }
+      ports:
+        - { name: ssh, containerPort: 2222 }
+      volumeMounts:
+        - { name: remote-dev, mountPath: /remote-dev }
+        - { name: workspace, mountPath: /home/jovyan/work }
+      # May differ from the slice the checkpoint was taken with. It takes
+      # effect only through the `fluidcr-ctrl resume` step in the header;
+      # anything that touches the GPU before it locks the old limit in.
+      resources:
+        requests:
+          cpu: "1"
+          memory: 4Gi
+        limits:
+          nvidia.com/gpu: 1
+          nvidia.com/gpumem: 12288
+          nvidia.com/gpucores: 30
+          cpu: "2"
+          memory: 8Gi

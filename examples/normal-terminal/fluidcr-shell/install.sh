@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Publishes this directory as the ConfigMap the init container of
-# pod-gpu.yaml / restore-pod-gpu.yaml reads. Re-run after editing either file;
+# pod-gpu-v2.yaml / restore-pod-gpu-v2.yaml reads (and their v1/ versions).
+# Re-run after editing either file;
 # the pod picks the new copy up the next time it starts.
 set -euo pipefail
 

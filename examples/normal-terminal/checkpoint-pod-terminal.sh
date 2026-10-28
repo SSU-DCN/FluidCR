@@ -4,6 +4,6 @@
 # checkpoint-sa lives in namespace default.
 NS=${NS:-anhvt-cr}
 POD=${POD:-cnlab-sshd-gpu}
-NODE_IP=$(kubectl get pod "$POD" -n "$NS" -o jsonpath='{.status.hostIP}')
+NODE_IP=192.168.40.209
 TOKEN=$(kubectl create token checkpoint-sa -n default --duration=1h)
 curl -sk -XPOST -H "Authorization: Bearer $TOKEN" "https://$NODE_IP:10250/checkpoint/$NS/$POD/kernel?timeout=600" -d '{}'

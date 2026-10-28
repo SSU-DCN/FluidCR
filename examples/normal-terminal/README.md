@@ -86,8 +86,15 @@ ssh -i /home/ubuntu/anhvt/code/FluidCR/examples/normal-terminal/cnlab-k8s-key \
 Without port-forward, [svc-gpu.yaml](svc-gpu.yaml) exposes the GPU pod as
 NodePort 30222 on every node: `ssh ... -p 30222 cnlabuser@<node IP>`.
 
-To get the same FluidCR shell through `kubectl exec` instead of SSH, use
-[fluidcr-shell/exec-shell](fluidcr-shell/exec-shell); see
+To get the same FluidCR shell through `kubectl exec` instead of SSH, open
+`/remote-dev/session-shell` rather than `bash`:
+
+```bash
+kubectl exec -n anhvt-cr -it cnlab-sshd-gpu -- /remote-dev/session-shell
+```
+
+or use [fluidcr-shell/exec-shell](fluidcr-shell/exec-shell), which also hangs
+the session up when the client ends; see
 [Shell over `kubectl exec`](#shell-over-kubectl-exec).
 
 `cnlabuser` là tên cố định trong `--user`, không liên quan user hệ thống.
@@ -453,15 +460,36 @@ dead cnlab-sshd is not restarted, so the pod stays Ready without SSH.
 
 ### Shell over `kubectl exec`
 
-`kubectl exec -it <pod> -- bash` does not load `fluidcr.bashrc`: `python
-train.py` there runs on the exec session's pty, not under FluidCR. Opening
-`/remote-dev/session-shell` instead loads it, but leaves one gap: CRI-O keeps
-an exec session running after its client is gone (closed terminal, dropped
-connection), and never hangs it up. That session keeps following the job and
-holding the follow lock, so no later SSH or exec session can attach.
+`kubectl exec -it <pod> -- bash` does not load `fluidcr.bashrc`: the bash
+reads only the image's `~/.bashrc`, so `python train.py` there runs on the
+exec session's pty, not under FluidCR. Re-running `install.sh` does not change
+that. Open the session shell instead, the same one cnlab-sshd runs for SSH:
 
-[fluidcr-shell/exec-shell](fluidcr-shell/exec-shell) closes the gap. Run it
-where kubectl runs, not in the pod:
+```bash
+kubectl exec -n anhvt-cr -it cnlab-sshd-gpu -- /remote-dev/session-shell
+```
+
+This loads `fluidcr.bashrc`, but leaves one gap: CRI-O keeps an exec session
+running after its client is gone (closed terminal, dropped connection), and
+never hangs it up. That session keeps following the job and holding the follow
+lock, so no later SSH or exec session can attach. Leave it with `exit` (or
+Ctrl-D) rather than closing the terminal. To free a session left behind, list
+the processes with PPID 0 and send SIGHUP to the one running
+`bash --rcfile /remote-dev/fluidcr.bashrc -i` (never to PID 1, that is tini):
+
+```bash
+kubectl exec -n anhvt-cr cnlab-sshd-gpu -c kernel -- ps -eo pid,ppid,etime,args | awk 'NR==1 || $2==0'
+#   PID PPID ELAPSED COMMAND
+#     1    0   07:14 /usr/bin/tini -s -- sleep infinity
+#    97    0   06:16 /bin/bash
+#   198    0   01:43 bash --rcfile /remote-dev/fluidcr.bashrc -i
+kubectl exec -n anhvt-cr cnlab-sshd-gpu -c kernel -- kill -HUP 198
+```
+
+The session lets go of the job, which keeps running.
+
+[fluidcr-shell/exec-shell](fluidcr-shell/exec-shell) closes the gap on its
+own. Run it where kubectl runs, not in the pod:
 
 ```bash
 ./fluidcr-shell/exec-shell                       # pod cnlab-sshd-gpu in anhvt-cr

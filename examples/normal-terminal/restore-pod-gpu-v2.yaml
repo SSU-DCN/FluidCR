@@ -69,7 +69,7 @@ metadata:
     # Same label, so svc-gpu.yaml picks up the restored pod.
     app: cnlab-sshd-gpu
   annotations:
-    checkpoint-restore.crio.io/kernel: "/var/lib/kubelet/checkpoints/checkpoint-cnlab-sshd-gpu_anhvt-cr-kernel-<timestamp>.tar"
+    checkpoint-restore.crio.io/kernel: "/var/lib/kubelet/checkpoints/checkpoint-cnlab-sshd-gpu_anhvt-cr-kernel-2026-10-28T14:02:31+09:00.tar"
     cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
 spec:
   restartPolicy: Never
@@ -234,7 +234,7 @@ spec:
           memory: 4Gi
         limits:
           nvidia.com/gpu: 1
-          nvidia.com/gpumem: 12288
+          nvidia.com/gpumem: 6288
           nvidia.com/gpucores: 30
           cpu: "2"
           memory: 8Gi

@@ -1,0 +1,19 @@
+# NodePort for the lab sidecar's JupyterLab, so no port-forward is needed:
+#   kubectl apply -f service.yaml
+#   http://<node-ip>:30889/lab
+# JupyterLab runs without a token (lab/jupyter_server_config.py): anyone who
+# can reach the node port can run code in the kernel.
+apiVersion: v1
+kind: Service
+metadata:
+  name: notebook-gpu
+  namespace: anhvt-cr
+spec:
+  type: NodePort
+  selector:
+    app: notebook-gpu
+  ports:
+  - name: http
+    port: 8888
+    targetPort: http
+    nodePort: 30889

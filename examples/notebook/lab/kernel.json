@@ -1,0 +1,9 @@
+{
+  "argv": ["true"],
+  "display_name": "Kernel in container k",
+  "language": "python",
+  "interrupt_mode": "signal",
+  "metadata": {
+    "kernel_provisioner": {"provisioner_name": "attach-provisioner"}
+  }
+}

@@ -1,0 +1,27 @@
+# Workspace for notebook-gpu, mounted at /home/jovyan/work. Holds the FluidCR
+# wheel the kernel container installs at startup and the notebook's files.
+#
+# Own claim, not ../normal-terminal's cnlab-workspace, so the two pods do not
+# overwrite each other's files.
+#
+# A fresh claim is an empty directory on NFS. nfs-csi places it at
+# /nfs/checkpoints/<ns>-<pvc>-<pv-uid> on the NFS server node, so copy the
+# wheel in before starting the pod:
+#
+#   kubectl apply -f workspace-pvc.yaml
+#   D=$(ls -d /nfs/checkpoints/anhvt-cr-notebook-workspace-*)
+#   mkdir -p "$D/dist" && cp ../../dist/fluidcr-*.whl "$D/dist/"
+#   sudo chown -R 1000:100 "$D"
+#
+# Kept in its own file so `kubectl delete -f notebook.yaml` leaves the claim.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: notebook-workspace
+  namespace: anhvt-cr
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: nfs-csi
+  resources:
+    requests:
+      storage: 10Gi

@@ -595,6 +595,14 @@ def _sigusr1_handler(signum: int, frame: Any) -> None:
     # next collective hangs, and this watchdog still forces the exit code.
     _start_watchdog_thread()
 
+    # Jupyter kernel run as the Worker (FLUIDCR_NOTEBOOK=1): the checkpoint is
+    # the whole user namespace, saved whether or not torch was imported.
+    from fluidcr import notebook as _notebook
+
+    if _notebook.attached():
+        _notebook.checkpoint_and_exit()
+        return
+
     backend = get_active()
     if backend is None:
         log("SIGUSR1 received but no ML framework imported -- nothing to save.")
@@ -622,3 +630,8 @@ if hasattr(signal, "SIGUSR1"):
 
 for _backend in get_backends():
     install_hook(_backend.target_module, _backend.apply_patches)
+
+# Jupyter kernel as the Worker; a no-op unless FLUIDCR_NOTEBOOK is set.
+from fluidcr import notebook as _notebook_mode  # noqa: E402
+
+_notebook_mode.install()

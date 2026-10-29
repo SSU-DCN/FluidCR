@@ -22,7 +22,9 @@ from jupyter_client.provisioning import KernelProvisionerBase
 CONN_FILE = os.environ.get("ATTACH_CONN_FILE", "/var/run/attach/kernel.json")
 PRIVATE_KEY = os.environ.get("ATTACH_PRIVATE_KEY", "/etc/notebook-lab-key/private.pem")
 LISTEN = os.environ.get("ATTACH_LISTEN", "127.0.0.1:8877")
-LAUNCH_TIMEOUT = int(os.environ.get("ATTACH_LAUNCH_TIMEOUT", "60"))
+# Long enough for a FluidCR checkpoint round: the kernel exits, the launcher
+# parks until resume, and only the respawned kernel reports again.
+LAUNCH_TIMEOUT = int(os.environ.get("ATTACH_LAUNCH_TIMEOUT", "900"))
 
 
 def _log(msg: str) -> None:
@@ -127,16 +129,28 @@ class AttachProvisioner(KernelProvisionerBase):
         kwargs["cmd"] = list(self.kernel_spec.argv)
         return kwargs
 
+    async def _live_info(self) -> Optional[Dict[str, Any]]:
+        """CONN_FILE, if the kernel it describes still answers on its comm port.
+
+        After a checkpoint the file still names the kernel that exited; the
+        respawned kernel overwrites it once it is up.
+        """
+        try:
+            with open(CONN_FILE) as f:
+                self.info = json.load(f)
+        except (OSError, ValueError):
+            return None
+        return self.info if await self._comm({"signum": 0}) else None
+
     async def launch_kernel(self, cmd: List[str], **kwargs: Any) -> Dict[str, Any]:
         for _ in range(LAUNCH_TIMEOUT):
-            if os.path.exists(CONN_FILE):
+            info = await self._live_info()
+            if info is not None:
                 break
             await asyncio.sleep(1)
         else:
-            raise RuntimeError(f"no kernel has reported to {LISTEN} yet")
-        with open(CONN_FILE) as f:
-            info = json.load(f)
-        self.info = info
+            self.info = None
+            raise RuntimeError(f"no live kernel has reported to {LISTEN} yet")
         self.connection_info = {
             "transport": info["transport"],
             "ip": "127.0.0.1",

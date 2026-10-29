@@ -7,6 +7,7 @@ only the epoch range() call, avoiding false positives.
 """
 
 import ast
+import linecache
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -199,13 +200,15 @@ def _is_plain_range_loop(node: ast.AST) -> bool:
     )
 
 
-def _range_loop_spans(path: Path) -> tuple:
+def _range_loop_spans(path: Path, source: Optional[str] = None) -> tuple:
     key = str(path)
     spans = _range_loop_cache.get(key)
     if spans is None:
         spans = ()
         try:
-            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+            if source is None:
+                source = path.read_text(encoding="utf-8", errors="replace")
+            tree = ast.parse(source)
             spans = tuple(
                 (n.lineno, getattr(n, "end_lineno", None) or n.lineno, n.iter.lineno)
                 for n in ast.walk(tree)
@@ -226,10 +229,16 @@ def enclosing_range_site(filename: str, lineno: int) -> Optional[Tuple[str, int]
         path = Path(filename).resolve()
     except (OSError, ValueError):
         return None
+    source = None
     if not path.exists():
-        return None
+        # Code with no file behind it, e.g. a Jupyter cell: IPython registers
+        # the cell source in linecache under the cell's pseudo filename.
+        lines = linecache.getlines(filename)
+        if not lines:
+            return None
+        source = "".join(lines)
     best = None
-    for start, end, call_line in _range_loop_spans(path):
+    for start, end, call_line in _range_loop_spans(path, source):
         if start < lineno <= end and (best is None or start > best[0]):
             best = (start, call_line)
     return (str(path), best[1]) if best else None

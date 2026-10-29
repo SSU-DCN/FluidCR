@@ -62,6 +62,16 @@ _STDLIB_DIR = os.path.dirname(os.__file__).replace("\\", "/") + "/"
 # For Hugging Face Trainer: optimizer steps -> batches (step_count * gradient_accumulation_steps).
 _gradient_accumulation_steps: int = 1
 
+# Index into (_tracked_models, _tracked_optimizers) from which save and load
+# match objects by position. A script tracks everything from the start; the
+# notebook mode moves it to the start of the running cell, since earlier cells
+# leave their own models and optimizers alive in the same process.
+_scope_start: tuple = (0, 0)
+
+# Checkpoint payload to load on the next optimizer creation instead of reading
+# the handover (set by the notebook mode for the cell it re-runs).
+_pending_checkpoint: Optional[Dict[str, Any]] = None
+
 # ---------------------------------------------------------------------------
 # Utility helpers
 # ---------------------------------------------------------------------------
@@ -98,7 +108,7 @@ def _root_models() -> List[Any]:
 
     Filters out sub-modules and stateless singletons (``nn.ReLU``, etc.).
     """
-    all_models = _live_refs(_tracked_models)
+    all_models = _live_refs(_tracked_models[_scope_start[0]:])
     if not all_models:
         return []
 
@@ -327,12 +337,14 @@ def _restore_rng_states(rng: Dict[str, Any]) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _save_checkpoint(path: str) -> None:
-    """Serialize all tracked state to *path*."""
-    import torch
+def _scoped_optimizers() -> List[Any]:
+    return _live_refs(_tracked_optimizers[_scope_start[1]:])
 
+
+def _checkpoint_payload() -> Dict[str, Any]:
+    """All tracked training state, as written to the checkpoint."""
     models = _root_models()
-    optimizers = _live_refs(_tracked_optimizers)
+    optimizers = _scoped_optimizers()
 
     step_counts = [getattr(opt, "_fluidcr_step", 0) for opt in optimizers]
     global_step = step_counts[0] if step_counts else 0
@@ -377,6 +389,16 @@ def _save_checkpoint(path: str) -> None:
             "cls": type(opt).__qualname__,
             "state_dict": opt.state_dict(),
         })
+    return payload
+
+
+def _save_checkpoint(path: str) -> None:
+    """Serialize all tracked state to *path*."""
+    import torch
+
+    payload = _checkpoint_payload()
+    step_counts = payload["step_counts"]
+    global_step = step_counts[0] if step_counts else 0
 
     ckpt_dir = os.path.dirname(path)
     if ckpt_dir:
@@ -492,8 +514,13 @@ def _try_load_checkpoint() -> None:
         if inherited_fd(RESUME_FD_ENV) is not None
         else CHECKPOINT_PATH
     )
+    global _pending_checkpoint
     try:
-        ckpt = _read_checkpoint()
+        if _pending_checkpoint is not None:
+            ckpt, _pending_checkpoint = _pending_checkpoint, None
+            origin = "the notebook snapshot"
+        else:
+            ckpt = _read_checkpoint()
     except Exception as exc:
         warn(f"failed to read checkpoint: {exc}")
         return
@@ -522,7 +549,7 @@ def _try_load_checkpoint() -> None:
             warn(f"checkpoint has model[{idx}] but only {len(models)} root model(s) tracked")
 
     # Restore optimizers ----------------------------------------------------
-    optimizers = _live_refs(_tracked_optimizers)
+    optimizers = _scoped_optimizers()
     for entry in ckpt.get("optimizers", []):
         idx = entry["idx"]
         if idx < len(optimizers):
@@ -734,6 +761,38 @@ def _release_gpu() -> None:
 # ---------------------------------------------------------------------------
 
 
+def _install_step_counter(opt: Any) -> None:
+    """Per-instance step() wrapper that counts optimizer steps in ``_fluidcr_step``."""
+    _orig_step = opt.step
+
+    # Must remain a bound method: PyTorch LRScheduler (LambdaLR, etc.) uses
+    # optimizer.step.__func__ when wrapping step; assigning a plain function
+    # breaks with AttributeError on newer torch.
+    def _counted_step(o: Any, *a: Any, **kw: Any) -> Any:
+        result = _orig_step(*a, **kw)
+        o._fluidcr_step += 1
+        # Coordinated-checkpoint rendezvous: a lockstep point across all
+        # ranks where the backward all-reduce is done and no training
+        # collective is in flight (no-op unless FLUIDCR_DISTRIBUTED=1).
+        _maybe_coordinated_checkpoint(o)
+        return result
+
+    opt.step = types.MethodType(_counted_step, opt)
+
+
+def adopt_optimizer(opt: Any) -> None:
+    """Track an optimizer that was unpickled rather than constructed.
+
+    ``Optimizer.__setstate__`` does not run the patched ``__init__``, so the
+    step counter and the tracking reference have to be put back by hand. The
+    count itself survives in ``_fluidcr_step`` when the pickler stored it.
+    """
+    _tracked_optimizers.append(weakref.ref(opt))
+    if not hasattr(opt, "_fluidcr_step"):
+        opt._fluidcr_step = 0
+    _install_step_counter(opt)
+
+
 def _apply_patches(_module: Any) -> None:
     """Wrap ``nn.Module.__init__`` and ``optim.Optimizer.__init__``."""
     global _patched
@@ -817,23 +876,8 @@ def _apply_patches(_module: Any) -> None:
         _original_optimizer_init(self, *args, **kwargs)
         _tracked_optimizers.append(weakref.ref(self))
 
-        # Per-instance step() wrapper for step counting
         self._fluidcr_step = 0  # type: ignore[attr-defined]
-        _orig_step = self.step
-
-        # Must remain a bound method: PyTorch LRScheduler (LambdaLR, etc.) uses
-        # optimizer.step.__func__ when wrapping step; assigning a plain function
-        # breaks with AttributeError on newer torch.
-        def _counted_step(opt: optim.Optimizer, *a: Any, **kw: Any) -> Any:
-            result = _orig_step(*a, **kw)
-            opt._fluidcr_step += 1  # type: ignore[attr-defined]
-            # Coordinated-checkpoint rendezvous: a lockstep point across all
-            # ranks where the backward all-reduce is done and no training
-            # collective is in flight (no-op unless FLUIDCR_DISTRIBUTED=1).
-            _maybe_coordinated_checkpoint(opt)
-            return result
-
-        self.step = types.MethodType(_counted_step, self)  # type: ignore[assignment]
+        _install_step_counter(self)
 
         # Auto-resume on first optimizer creation
         _try_load_checkpoint()

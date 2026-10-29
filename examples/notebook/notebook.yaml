@@ -1,9 +1,11 @@
-# Standalone version of z-notebook-vitu.yaml without Enterprise Gateway.
-# The kernel container keeps the original entrypoint and launcher, so its
-# process tree is the same as an EG-launched kernel:
-#   tini -> bash bootstrap-kernel.sh -> launch_ipykernel.py -> server_listener
+# Standalone version of z-notebook-vitu.yaml without Enterprise Gateway, with
+# the kernel checkpointable by FluidCR. The kernel keeps the original
+# launch_ipykernel.py, run under fluidcr-launcher instead of
+# bootstrap-kernel.sh:
+#   tini -> fluidcr-launcher -> launch_ipykernel.py -> server_listener
 # The lab sidecar takes EG's place: it receives the connection info and
-# serves JupyterLab attached to that kernel. See README.md.
+# serves JupyterLab attached to that kernel. See README.md, and cr.sh for
+# checkpoint/restore.
 #
 #   lab/install.sh
 #   kubectl apply -f notebook.yaml
@@ -110,9 +112,17 @@ spec:
       fi
       mkdir -p /home/jovyan/checkpoints /home/jovyan/logs
 
-      # Same PID 1 and command line as the image entrypoint, so the process
-      # tree matches an EG-launched kernel.
-      exec /usr/bin/tini -g -- /bin/bash -o pipefail -c /usr/local/bin/bootstrap-kernel.sh
+      # The kernel runs as the FluidCR Worker in notebook mode
+      # (FLUIDCR_NOTEBOOK=1, fluidcr/notebook.py): on checkpoint it saves its
+      # namespace into the launcher's memfd and exits, which is what drops its
+      # CUDA context; the launcher parks and respawns the kernel on resume.
+      # Same launch_ipykernel.py command line as bootstrap-kernel.sh.
+      #   tini -> fluidcr-launcher -> launch_ipykernel.py (kernel) -> server_listener
+      exec /usr/bin/tini -g -- fluidcr-launcher --debug python \
+        /usr/local/bin/kernel-launchers/python/scripts/launch_ipykernel.py \
+        --kernel-id "$KERNEL_ID" --port-range "$PORT_RANGE" \
+        --response-address "$RESPONSE_ADDRESS" --public-key "$PUBLIC_KEY" \
+        --spark-context-initialization-mode "$KERNEL_SPARK_CONTEXT_INIT_MODE"
     env:
     - name: KERNEL_ID
       value: cb2591c7-188a-449e-b26e-895bb1eb15a2
@@ -143,6 +153,13 @@ spec:
     # already caps GPU memory.
     - name: IPYTHONDIR
       value: /opt/custom_kernels/ipython_config
+    - name: FLUIDCR_NOTEBOOK
+      value: "1"
+    # The restored kernel waits for the user to run the interrupted cell again,
+    # so its output shows in the notebook. An automatic re-run has no request
+    # from the browser behind it, so its output only reaches the container log.
+    - name: FLUIDCR_NOTEBOOK_RERUN
+      value: "0"
     - name: FLUIDCR_CHECKPOINT_DIR
       value: /home/jovyan/checkpoints
     - name: FLUIDCR_REGISTRY_DIR

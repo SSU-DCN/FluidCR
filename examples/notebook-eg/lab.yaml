@@ -1,0 +1,116 @@
+# Stand-in for the platform side of z-notebook-vitu.yaml (JupyterLab plus
+# Enterprise Gateway), in its own pod as in the original:
+#
+#   browser -> notebook-eg-gateway (JupyterLab + response receiver, this file)
+#              -> kernel pod k-cb2591c7-... (notebook.yaml)
+#
+# The kernel launcher sends its connection info to notebook-eg-gateway:8877,
+# as it would to EG's response port; JupyterLab then connects to the kernel
+# pod's IP (lab/attach_kernel.py). Start this before the kernel pod: the
+# launcher's first send has no retry.
+#
+#   sh lab/install.sh
+#   kubectl apply -f lab.yaml
+#   http://<node-ip>:30894/lab
+#
+# JupyterLab runs without a token (lab/jupyter_server_config.py): anyone who
+# can reach the node port can run code in the kernel.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: notebook-eg-gateway
+  namespace: anhvt-cr
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: notebook-eg-gateway
+  template:
+    metadata:
+      labels:
+        app: notebook-eg-gateway
+      annotations:
+        sidecar.istio.io/inject: "false"
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: gpu-1
+      securityContext:
+        fsGroup: 100
+        runAsGroup: 100
+        runAsUser: 1000
+      containers:
+      - name: lab
+        image: 192.168.40.246:30080/anhvt/kernel-pytorch-gpu:3.2.3-cu128
+        imagePullPolicy: IfNotPresent
+        command: ["sh", "/etc/notebook-lab/start.sh"]
+        ports:
+        - name: http
+          containerPort: 8888
+        - name: response
+          containerPort: 8877
+        readinessProbe:
+          tcpSocket:
+            port: response
+          periodSeconds: 2
+        resources:
+          requests:
+            cpu: 200m
+            memory: 512Mi
+          limits:
+            cpu: "1"
+            memory: 2Gi
+        volumeMounts:
+        - name: lab
+          mountPath: /etc/notebook-lab
+          readOnly: true
+        - name: lab-key
+          mountPath: /etc/notebook-lab-key
+          readOnly: true
+        - name: attach-state
+          mountPath: /var/run/attach
+        # Notebook files. Same claim the kernel pod installs the wheel from.
+        - name: workspace
+          mountPath: /home/jovyan/work
+      volumes:
+      - name: lab
+        configMap:
+          name: notebook-eg-lab
+      - name: lab-key
+        secret:
+          secretName: notebook-eg-key
+      - name: attach-state
+        emptyDir: {}
+      - name: workspace
+        persistentVolumeClaim:
+          claimName: notebook-workspace
+---
+# Response port, the RESPONSE_ADDRESS of the kernel pod.
+apiVersion: v1
+kind: Service
+metadata:
+  name: notebook-eg-gateway
+  namespace: anhvt-cr
+spec:
+  selector:
+    app: notebook-eg-gateway
+  ports:
+  - name: response
+    port: 8877
+    targetPort: response
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: notebook-eg-lab
+  namespace: anhvt-cr
+spec:
+  type: NodePort
+  selector:
+    app: notebook-eg-gateway
+  ports:
+  - name: http
+    port: 8888
+    targetPort: http
+    nodePort: 30894

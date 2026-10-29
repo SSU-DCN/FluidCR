@@ -1,0 +1,274 @@
+# Restore of notebook.yaml from a kubelet checkpoint of container k. Only the
+# checkpoint-restore.crio.io/k annotation differs from notebook.yaml.
+#
+#   # 1. park the kernel (the cell shows "Kernel exiting for checkpoint")
+#   kubectl -n anhvt-cr exec k-cb2591c7-188a-449e-b26e-895bb1eb15a2 -c k -- fluidcr-ctrl checkpoint --rank all
+#   # 2. kubelet checkpoint of container k; prints the tar path on the node
+#   TOKEN=$(kubectl create token checkpoint-sa -n default --duration=1h)
+#   curl -sk -XPOST -H "Authorization: Bearer $TOKEN" \
+#     "https://<node-ip>:10250/checkpoint/anhvt-cr/k-cb2591c7-188a-449e-b26e-895bb1eb15a2/k?timeout=600" -d '{}'
+#   # 3. put that path in the annotation below, then
+#   kubectl -n anhvt-cr delete pod k-cb2591c7-188a-449e-b26e-895bb1eb15a2
+#   kubectl create -f restore-notebook.yaml
+#   kubectl -n anhvt-cr exec k-cb2591c7-188a-449e-b26e-895bb1eb15a2 -c k -- fluidcr-ctrl resume --all
+#   # 4. run the paused cell again, unchanged
+#
+# The gateway pod (lab.yaml) stays up throughout; the resumed kernel reports
+# its new address to it. For another node, copy the tar there and change the
+# nodeSelector.
+apiVersion: v1
+kind: Pod
+metadata:
+  annotations:
+    cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+    gpu-memory: ""
+    sidecar.istio.io/inject: "false"
+    checkpoint-restore.crio.io/k: "/var/lib/kubelet/checkpoints/checkpoint-k-cb2591c7-188a-449e-b26e-895bb1eb15a2_anhvt-cr-k-2026-10-29T17:30:50+09:00.tar"
+  labels:
+    app: enterprise-gateway
+    component: kernel
+    hub.jupyter.org/username: user1
+    kernel_id: cb2591c7-188a-449e-b26e-895bb1eb15a2
+    platform.cnlab.io/workload-type: notebook
+    source: kernel-pod.yaml
+  name: k-cb2591c7-188a-449e-b26e-895bb1eb15a2
+  namespace: anhvt-cr
+spec:
+  containers:
+  - command: ["sh", "-c"]
+    args:
+    - |
+      # Offline wheel install into the container's writable layer, as in
+      # ../notebook/notebook.yaml.
+      WHEEL=$(ls /home/jovyan/work/dist/fluidcr-*.whl 2>/dev/null | tail -1)
+      if [ -n "$WHEEL" ]; then
+        echo "[startup] installing $WHEEL"
+        pip install --no-index --no-deps --force-reinstall "$WHEEL" \
+          || echo "[startup] WARN: pip install failed, keeping existing install"
+      fi
+      mkdir -p /home/jovyan/checkpoints /home/jovyan/logs
+
+      # Same launch_ipykernel.py command line as bootstrap-kernel.sh, with
+      # fluidcr-launcher in between (it cannot wrap bash bootstrap-kernel.sh).
+      exec /usr/bin/tini -g -- fluidcr-launcher --debug python \
+        /usr/local/bin/kernel-launchers/python/scripts/launch_ipykernel.py \
+        --kernel-id "$KERNEL_ID" --port-range "$PORT_RANGE" \
+        --response-address "$RESPONSE_ADDRESS" --public-key "$PUBLIC_KEY" \
+        --spark-context-initialization-mode "$KERNEL_SPARK_CONTEXT_INIT_MODE"
+    env:
+    - name: KERNEL_VSCODE_SERVICE_ACCOUNT
+    - name: KERNEL_VSCODE_EXT_URL
+    - name: KERNEL_GPU_MEM
+      value: "6144"
+    - name: KERNEL_USERNAME_LABEL
+      value: user1
+    - name: KERNEL_VSCODE_OWNER
+    - name: KERNEL_WHITELIST
+      value: pytorch-gpu-quarter,python3
+    - name: KERNEL_SERVICE_ACCOUNT_NAME
+      value: default
+    - name: KERNEL_SSH_ENABLED
+      value: "0"
+    - name: KERNEL_SSH_OWNER
+    - name: KERNEL_VSCODE_ENABLED
+      value: "0"
+    - name: KERNEL_DISPLAY_NAME
+      value: PyTorch GPU (Quarter — 25%)
+    - name: KERNEL_FRAMEWORK
+      value: pytorch
+    - name: KERNEL_FLUIDCR_PAYLOAD_IMAGE
+      value: ghcr.io/vitu-mafeni/fluidcr-payload:0.3.5
+    - name: KERNEL_SSH_IMAGE
+      value: ghcr.io/vitu-mafeni/cnlab-sshd:1.0.0
+    - name: KERNEL_VSCODE_SERVER
+    - name: KERNEL_USERNAME
+      value: k
+    - name: KERNEL_FOLDER_MOUNTS
+      value: '[]'
+    - name: KERNEL_SSH_AUTHORIZED_KEYS
+    - name: KERNEL_TERMINAL_ENABLED
+      value: "0"
+    - name: KERNEL_GPU_CORES
+      value: "25"
+    - name: KERNEL_LAUNCH_TIMEOUT
+      value: "298"
+    - name: KERNEL_GPU_MEM_PERCENTAGE
+      value: "25"
+    - name: KERNEL_CPUS
+      value: "2"
+    - name: KERNEL_MEMORY
+      value: 8Gi
+    - name: KERNEL_CPUS_LIMIT
+      value: "4"
+    - name: KERNEL_MEMORY_LIMIT
+      value: 16Gi
+    - name: KERNEL_GATEWAY
+      value: "1"
+    - name: KERNEL_POD_NAME
+      value: k-cb2591c7-188a-449e-b26e-895bb1eb15a2
+    - name: KERNEL_NAMESPACE
+      value: anhvt-cr
+    - name: KERNEL_IMAGE
+      value: 192.168.40.246:30080/anhvt/kernel-pytorch-gpu:3.2.3-cu128
+    - name: KERNEL_EXECUTOR_IMAGE
+      value: 192.168.40.246:30080/anhvt/kernel-pytorch-gpu:3.2.3-cu128
+    - name: KERNEL_UID
+      value: "1000"
+    - name: KERNEL_GID
+      value: "100"
+    - name: KERNEL_ID
+      value: cb2591c7-188a-449e-b26e-895bb1eb15a2
+    - name: KERNEL_LANGUAGE
+      value: python
+    - name: PORT_RANGE
+      value: 0..0
+    # Public half of Secret notebook-eg-key; the gateway pod holds the
+    # private half (lab/install.sh).
+    - name: PUBLIC_KEY
+      valueFrom:
+        secretKeyRef:
+          name: notebook-eg-key
+          key: public.b64
+    # The gateway pod's response port (lab.yaml), where EG's would be.
+    - name: RESPONSE_ADDRESS
+      value: notebook-eg-gateway:8877
+    - name: KERNEL_SPARK_CONTEXT_INIT_MODE
+      value: none
+    - name: KERNEL_NAME
+      value: kernels
+    # FluidCR, as in ../notebook/notebook.yaml.
+    # Loads profile_default staged by stage-gpu-enforcer, for
+    # HistoryManager.enabled = False: the kernel then does not keep
+    # ~/.ipython/profile_default/history.sqlite open. KERNEL_GPU_MEMORY stays
+    # unset: with it, 00-enforce-limits.py imports torch and initializes CUDA
+    # in the kernel on the first cell. HAMi's gpumem limit caps GPU memory.
+    - name: IPYTHONDIR
+      value: /opt/custom_kernels/ipython_config
+    - name: FLUIDCR_NOTEBOOK
+      value: "1"
+    - name: FLUIDCR_NOTEBOOK_RERUN
+      value: "0"
+    - name: FLUIDCR_CHECKPOINT_DIR
+      value: /home/jovyan/checkpoints
+    - name: FLUIDCR_REGISTRY_DIR
+      value: /tmp/fluidcr-workers
+    # Cap CPU ISA at AVX2 so a checkpoint taken on gpu-1 restores on gpu-3.
+    - name: GLIBC_TUNABLES
+      value: glibc.cpu.hwcaps=-AVX512F,-AVX512VL,-AVX512BW,-AVX512DQ,-AVX512CD
+    - name: ATEN_CPU_CAPABILITY
+      value: avx2
+    - name: ONEDNN_MAX_CPU_ISA
+      value: AVX2
+    - name: MKL_ENABLE_INSTRUCTIONS
+      value: AVX2
+    - name: OPENBLAS_CORETYPE
+      value: Haswell
+    - name: NPY_DISABLE_CPU_FEATURES
+      value: AVX512F AVX512CD AVX512_SKX
+    image: 192.168.40.246:30080/anhvt/kernel-pytorch-gpu:3.2.3-cu128
+    imagePullPolicy: IfNotPresent
+    name: k
+    resources:
+      limits:
+        cpu: "4"
+        ephemeral-storage: 20Gi
+        memory: 16Gi
+        nvidia.com/gpu: 1
+        nvidia.com/gpumem: 6144
+        nvidia.com/gpucores: 25
+      requests:
+        cpu: "2"
+        ephemeral-storage: 10Gi
+        memory: 8Gi
+    terminationMessagePath: /dev/termination-log
+    terminationMessagePolicy: File
+    volumeMounts:
+    - mountPath: /opt/custom_kernels
+      name: custom-startup-scripts
+    - mountPath: /usr/local/bin/kernel-launchers/python/scripts/launch_ipykernel.py
+      name: kernel-launcher-override
+      subPath: launch_ipykernel.py
+    # Carries dist/fluidcr-*.whl (../notebook/workspace-pvc.yaml).
+    - mountPath: /home/jovyan/work
+      name: workspace
+  dnsPolicy: ClusterFirst
+  enableServiceLinks: true
+  initContainers:
+  - args:
+    - |
+      set -e
+      d=/opt/custom_kernels/ipython_config/profile_default
+      mkdir -p "$d/startup"
+      printf '%s' 'H4sIAAAAAAAC/51VW2/iOhB+z68Y0YeEFc2y3fN0JB7YNrCr5SYIRVVVWSFMwGqwc2wHln9/xjHXwupoD6qKsefyzfeNx3xdSGVAao+7ld4dl9tECS6W2suUXMOP0c6spID94RIN40W15Xl38CWECRpo57ncQlfJrVkBF9okwuQ7CCZJhpAleT5P0ve6d4gcZjw3qA4/gxpfCqmw1oA0MbiUateaalQzd96AtVyUObZqSymXOYaFkkbOy6xW96QOUWy4kuLVjzusMxw/Rqw7mrJ2rzecse54OIu/+2/QAt+oEv2PDtGg/a0XseEgehoM2HAUT5xx88rycTRi/R8D1ht2WS96jnrO8KsPloeHEJ4w4wLBrBC6ZaIW0JNLnnoLzIChyKRKkS2LkuV8zY0O6n97QJ876BJ/qRQZX5YqMZx4tfuVFfltKMkJSUj0B/7PaDyIelWZ/ag/HL/49conU8kat1K9/96nM273o9lw/NNvgE+6+PWQlEMVuAjVP56BkOaEwAG1H4WmVIIwD6Q71rT1T4na4MI7g72eEwIuTHCMUff21d7f30McDSbDcYcEgkk8bsdR98Xu7y1mCP3pJD40XCIWR3oQ4g5h2zZgjkSoI7ukTiGLBYIqhQ4PJZzI4AJefYNCS5VRsYfK3051GbU7/aj8Xe6TEyQaTHZhQ1pqKtNkoYMX5lwbVqx2mqdJzha44SnqwCeZ9voco2eV82XKSkCp7IlFfNvAMRSvuAb6s9WnihubD2rPXJmSFk9V4hroIufmZgSH9wJ71atJ7nwfz7sxWOOaLqRr29ZB3/rNwKd4msZE7mLumWAXPR5QfQ14dXtv19G866qfUfFsd3VAWdhtKS7zXymBv1IsDETVF0GyEuMl5UWi9Xnjjl5iGjDfr7v2ut9oRNKNX/1Js1n7j31SbYZpuUhCrlmySXiezHM8TI8L8qUh9VvnLnZY79mnmVmgMpx4aNbDypY5ZeEzBF+aD399+vRwrQNVlVLMNRfB8Wp/dqkaNPyb9RswjultE1BSm5v41/t8zMasesAuGtD835J8pccn6nXgKSJBpo/xfnsqFC6pAWgsGHtTVlK+g5bA6b0T9CrZMUGrFCGgFPYSZVxpGsKY5w7LhUS8IALOnr3ghPcOxlTSxs2hrBRVWVA9m3anUMjwF6alQbAdeRYyxA0Ko8PyiDXwz8ypbW68GS7xf5DkCLLIjhygo8BIWzp8i+iVjD7UDfvE2jvW/pu6T9j/CPkeddsYxedkFykllUtUIf4XuWaB95EIAAA=' | base64 -d | gunzip > "$d/startup/00-enforce-limits.py"
+      echo '7ef56633805a6bc135bdd65d3daa45f57f8938f16246a0a6970fc811466ede04  '"$d/startup/00-enforce-limits.py" | sha256sum -c -
+      chmod 755 "$d/startup/00-enforce-limits.py"
+      printf 'c.HistoryManager.enabled = False\n' > "$d/ipython_config.py"
+    command:
+    - sh
+    - -c
+    image: 192.168.40.246:30080/anhvt/curl:8.11.1
+    imagePullPolicy: IfNotPresent
+    name: stage-gpu-enforcer
+    resources: {}
+    terminationMessagePath: /dev/termination-log
+    terminationMessagePolicy: File
+    volumeMounts:
+    - mountPath: /opt/custom_kernels
+      name: custom-startup-scripts
+  - args:
+    - |
+      set -e
+      mkdir -p /kernel-launcher-override
+      printf '%s' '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' | base64 -d | gunzip > /kernel-launcher-override/launch_ipykernel.py
+      echo '00418bc52334ea895d705d333985e7b3497ce64fd8dea4e858f0f081110ddfbf  /kernel-launcher-override/launch_ipykernel.py' | sha256sum -c -
+      chmod 755 /kernel-launcher-override/launch_ipykernel.py
+    command:
+    - sh
+    - -c
+    image: 192.168.40.246:30080/anhvt/curl:8.11.1
+    imagePullPolicy: IfNotPresent
+    name: stage-kernel-launcher
+    resources: {}
+    terminationMessagePath: /dev/termination-log
+    terminationMessagePolicy: File
+    volumeMounts:
+    - mountPath: /kernel-launcher-override
+      name: kernel-launcher-override
+  nodeSelector:
+    kubernetes.io/hostname: gpu-1
+  preemptionPolicy: PreemptLowerPriority
+  priority: 0
+  restartPolicy: Never
+  schedulerName: default-scheduler
+  securityContext:
+    fsGroup: 100
+    runAsGroup: 100
+    runAsUser: 1000
+  serviceAccountName: default
+  terminationGracePeriodSeconds: 30
+  tolerations:
+  - effect: NoSchedule
+    key: nvidia.com/gpu
+    operator: Exists
+  - effect: NoSchedule
+    key: node-role.kubernetes.io/control-plane
+    operator: Exists
+  - effect: NoSchedule
+    key: node-role.kubernetes.io/master
+    operator: Exists
+  - effect: NoExecute
+    key: node.kubernetes.io/not-ready
+    operator: Exists
+    tolerationSeconds: 300
+  - effect: NoExecute
+    key: node.kubernetes.io/unreachable
+    operator: Exists
+    tolerationSeconds: 300
+  volumes:
+  - emptyDir: {}
+    name: custom-startup-scripts
+  - emptyDir: {}
+    name: kernel-launcher-override
+  - name: workspace
+    persistentVolumeClaim:
+      claimName: notebook-workspace

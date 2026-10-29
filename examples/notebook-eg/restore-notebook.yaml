@@ -23,7 +23,7 @@ metadata:
     cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
     gpu-memory: ""
     sidecar.istio.io/inject: "false"
-    checkpoint-restore.crio.io/k: "/var/lib/kubelet/checkpoints/checkpoint-k-cb2591c7-188a-449e-b26e-895bb1eb15a2_anhvt-cr-k-2026-10-29T17:30:50+09:00.tar"
+    checkpoint-restore.crio.io/k: "/var/lib/kubelet/checkpoints/checkpoint-k-cb2591c7-188a-449e-b26e-895bb1eb15a2_anhvt-cr-k-2026-10-29T18:00:32+09:00.tar"
   labels:
     app: enterprise-gateway
     component: kernel
@@ -174,7 +174,7 @@ spec:
         ephemeral-storage: 20Gi
         memory: 16Gi
         nvidia.com/gpu: 1
-        nvidia.com/gpumem: 6144
+        nvidia.com/gpumem: 16392
         nvidia.com/gpucores: 25
       requests:
         cpu: "2"

@@ -27,6 +27,11 @@ EXIT_CODE: int = int(os.environ.get("FLUIDCR_EXIT_CODE", "99"))
 SAVE_FD_ENV: str = "FLUIDCR_SAVE_FD"
 RESUME_FD_ENV: str = "FLUIDCR_RESUME_FD"
 
+# Written next to the lock by a Worker that declines a checkpoint and keeps
+# running (JSON with a "reason"), so `fluidcr-ctrl checkpoint --wait` can report
+# why no lock is coming instead of waiting out its timeout.
+REFUSED_FILE: str = "refused"
+
 # Logging verbosity: DEBUG, INFO (default), QUIET
 LOG_LEVEL: str = os.environ.get("FLUIDCR_LOG_LEVEL", "INFO").upper()
 

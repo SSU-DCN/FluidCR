@@ -165,9 +165,18 @@ Trong lúc một cell đang train:
 
 ```bash
 # Park: kernel lưu namespace vào bộ nhớ launcher rồi thoát
-kubectl -n $NS exec $K -c k -- fluidcr-ctrl checkpoint --rank all
-# PID 60: checkpoint-signalled
+kubectl -n $NS exec $K -c k -- fluidcr-ctrl checkpoint --rank all --wait
+# PID 60: checkpoint-ready
+# Safe to take the container checkpoint.
 ```
+
+`--wait` returns once the launcher is parked and checks that no process in `k`
+still holds the GPU. If the kernel declines (another GPU process, not enough
+memory for the snapshot, a failed save), it keeps running, `--wait` prints
+`Do NOT take the container checkpoint` with the reason and exits 1; do not
+dump. See "Declined checkpoints" in [../notebook/README.md](../notebook/README.md).
+[checkpoint-pod-jupyter-notebook-eg.sh](checkpoint-pod-jupyter-notebook-eg.sh)
+runs this step and the kubelet call below, and dumps only on success.
 
 Cell đang chạy in ra:
 

@@ -1,12 +1,9 @@
 # Restore of notebook.yaml from a kubelet checkpoint of container k. Only the
 # checkpoint-restore.crio.io/k annotation differs from notebook.yaml.
 #
-#   # 1. park the kernel (the cell shows "Kernel exiting for checkpoint")
-#   kubectl -n anhvt-cr exec k-cb2591c7-188a-449e-b26e-895bb1eb15a2 -c k -- fluidcr-ctrl checkpoint --rank all
-#   # 2. kubelet checkpoint of container k; prints the tar path on the node
-#   TOKEN=$(kubectl create token checkpoint-sa -n default --duration=1h)
-#   curl -sk -XPOST -H "Authorization: Bearer $TOKEN" \
-#     "https://<node-ip>:10250/checkpoint/anhvt-cr/k-cb2591c7-188a-449e-b26e-895bb1eb15a2/k?timeout=600" -d '{}'
+#   # 1+2. park the kernel, then the kubelet checkpoint of container k; prints
+#   # the tar path on the node, or why the kernel declined (nothing dumped)
+#   ./checkpoint-pod-jupyter-notebook-eg.sh
 #   # 3. put that path in the annotation below, then
 #   kubectl -n anhvt-cr delete pod k-cb2591c7-188a-449e-b26e-895bb1eb15a2
 #   kubectl create -f restore-notebook.yaml

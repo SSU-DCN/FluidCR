@@ -26,7 +26,8 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Dict, List, Optional, Tuple
 
-from fluidcr._config import EXIT_CODE, log, warn
+from fluidcr import _gpu
+from fluidcr._config import EXIT_CODE, REFUSED_FILE, log, warn
 from fluidcr.hami import seed_shared_region
 
 # Base directory for checkpoints (mirrors launcher.py behaviour).
@@ -160,6 +161,23 @@ def _pid_uses_gpu(pid: int) -> bool:
     return False
 
 
+def _is_notebook_worker(pid: int) -> bool:
+    """True when *pid* is a Jupyter kernel run in FluidCR notebook mode.
+
+    Such a kernel is checkpointed for its namespace whether or not it ever
+    touched the GPU, so it is never skipped as a worker holding no GPU.
+    """
+    try:
+        with open(os.path.join("/proc", str(pid), "environ"), "rb") as fh:
+            entries = fh.read().split(b"\0")
+    except OSError:
+        return False
+    for entry in entries:
+        if entry.startswith(b"FLUIDCR_NOTEBOOK="):
+            return entry.split(b"=", 1)[1].strip().lower() in {b"1", b"true", b"yes"}
+    return False
+
+
 # ---------------------------------------------------------------------------
 # Checkpoint / resume primitives
 # ---------------------------------------------------------------------------
@@ -189,6 +207,7 @@ def _wait_for_parent_locks(parent_pids: List[int]) -> Dict[int, str]:
 
     Returns a mapping of parent PID -> status string:
         - "lock-ready"            : lock file observed
+        - "refused: <reason>"     : the worker declined and keeps running
         - "launcher-exited"       : parent process disappeared without a lock
         - "timeout-waiting-lock"  : timeout reached without lock or exit
     """
@@ -202,6 +221,12 @@ def _wait_for_parent_locks(parent_pids: List[int]) -> Dict[int, str]:
             lock_path = _lock_path_for_ppid(ppid)
             if os.path.exists(lock_path):
                 statuses[ppid] = "lock-ready"
+                finished.append(ppid)
+                continue
+
+            reason = _read_refusal(ppid)
+            if reason is not None:
+                statuses[ppid] = f"refused: {reason}"
                 finished.append(ppid)
                 continue
 
@@ -236,6 +261,31 @@ def _lock_path_for_ppid(ppid: int) -> str:
     return os.path.join(_BASE_DIR, str(ppid), "lock")
 
 
+def _refusal_path_for_ppid(ppid: int) -> str:
+    """Where a worker of *ppid* explains a declined checkpoint (next to the lock)."""
+    return os.path.join(os.path.dirname(_lock_path_for_ppid(ppid)), REFUSED_FILE)
+
+
+def _read_refusal(ppid: int) -> Optional[str]:
+    try:
+        with open(_refusal_path_for_ppid(ppid)) as fh:
+            return str(json.load(fh).get("reason", "no reason given"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, AttributeError):
+        return "unreadable refusal note"
+
+
+def _clear_refusal(ppid: Optional[int]) -> None:
+    """Drop the note of an earlier round, so only this round's refusal is read."""
+    if ppid is None:
+        return
+    try:
+        os.remove(_refusal_path_for_ppid(ppid))
+    except OSError:
+        pass
+
+
 def checkpoint_pids(
     pids: List[int],
     worker_to_launcher: Optional[Dict[int, int]] = None,
@@ -258,6 +308,7 @@ def checkpoint_pids(
 
     results: Dict[int, str] = {}
     for pid in pids:
+        _clear_refusal((worker_to_launcher or {}).get(pid) or _launcher_pid_for_worker(pid))
         try:
             os.kill(pid, signal.SIGUSR1)
             results[pid] = "signalled"
@@ -328,16 +379,57 @@ def checkpoint_ranks(targets) -> Dict[int, str]:
     write_manifest(targets)
     workers = registered_worker_pids()
     results: Dict[int, str] = {}
-    for _launcher_pid, worker_pid in workers.items():
-        if not _pid_uses_gpu(worker_pid):
+    for launcher_pid, worker_pid in workers.items():
+        if not _pid_uses_gpu(worker_pid) and not _is_notebook_worker(worker_pid):
             results[worker_pid] = "skipped-no-gpu"
             continue
+        _clear_refusal(launcher_pid)
         try:
             os.kill(worker_pid, signal.SIGUSR1)
             results[worker_pid] = "checkpoint-signalled"
         except ProcessLookupError:
             results[worker_pid] = "gone"
     return results
+
+
+def await_signalled(workers: Dict[int, int], results: Dict[int, str]) -> Dict[int, str]:
+    """Wait for every worker ``checkpoint_ranks`` signalled to park or decline.
+
+    *workers* is the ``{launcher_pid: worker_pid}`` registry read before the
+    signal: a worker that exits for its checkpoint unregisters itself.
+    """
+    signalled = {
+        launcher: worker
+        for launcher, worker in workers.items()
+        if results.get(worker) == "checkpoint-signalled"
+    }
+    if not signalled:
+        return results
+    statuses = _wait_for_parent_locks(sorted(signalled))
+    merged = dict(results)
+    for launcher, worker in signalled.items():
+        status = statuses.get(launcher, "timeout-waiting-lock")
+        merged[worker] = "checkpoint-ready" if status == "lock-ready" else f"signalled ({status})"
+    return merged
+
+
+def safe_to_dump(results: Dict[int, str]) -> Tuple[bool, List[str]]:
+    """Whether a container checkpoint may be taken now, with a line per problem.
+
+    Every signalled worker must be parked at its lock, and no dumped process
+    may still hold the GPU: such a dump would not restore.
+    """
+    problems = [
+        f"PID {pid}: {status}"
+        for pid, status in sorted(results.items())
+        if status != "checkpoint-ready"
+    ]
+    if not results:
+        problems.append("no worker to checkpoint")
+    holders = _gpu.gpu_holders()
+    if holders:
+        problems.append(f"GPU still held by {_gpu.describe(holders)}")
+    return not problems, problems
 
 
 def pending_lock_paths() -> List[str]:
@@ -390,7 +482,7 @@ def resume_ppids(ppids: List[int]) -> Dict[int, str]:
 
 
 def resume_all_pending() -> Dict[str, str]:
-    """Remove every pending lock, pause-lock, and the migration manifest.
+    """Remove every pending lock, pause-lock, refusal note, and the migration manifest.
 
     Globs under BOTH the ctrl base dir and the shared checkpoint base
     (``distributed._base_dir()``) so survivor ``pause-lock`` files -- which live
@@ -416,7 +508,7 @@ def resume_all_pending() -> Dict[str, str]:
 
     paths: List[str] = []
     for base in bases:
-        for name in ("lock", "pause-lock"):
+        for name in ("lock", "pause-lock", REFUSED_FILE):
             paths.extend(sorted(glob.glob(os.path.join(base, "*", name))))
     paths.append(manifest_path())
 
@@ -461,6 +553,18 @@ def _pending_paths(name: str) -> List[str]:
     for base in _status_base_dirs():
         paths.extend(glob.glob(os.path.join(base, "*", name)))
     return sorted(set(paths))
+
+
+def _refusals() -> Dict[str, str]:
+    """``{refusal note path: reason}`` for every note currently present."""
+    found: Dict[str, str] = {}
+    for path in _pending_paths(REFUSED_FILE):
+        try:
+            with open(path) as fh:
+                found[path] = str(json.load(fh).get("reason", "no reason given"))
+        except (OSError, ValueError, AttributeError):
+            found[path] = "unreadable refusal note"
+    return found
 
 
 def _age_seconds(path: str) -> Optional[float]:
@@ -567,6 +671,11 @@ def status_snapshot() -> Dict:
         "own_pause_lock": bool(own_dir)
         and os.path.exists(os.path.join(own_dir, "pause-lock")),
         "gpu_workers_alive": gpu_workers_alive,
+        # Every dumped process holding the GPU, registered or not: a container
+        # checkpoint restores only when this is empty.
+        "gpu_holders": [{"pid": pid, "cmd": cmd} for pid, cmd in _gpu.gpu_holders()],
+        # Workers that declined the last checkpoint and kept running.
+        "checkpoint_refused": _refusals(),
         "workers": workers,
         "locks": _pending_paths("lock"),
         "pause_locks": _pending_paths("pause-lock"),
@@ -741,6 +850,14 @@ def _build_parser() -> argparse.ArgumentParser:
         "list like '1,2,3' for partial migration (those ranks free their GPU; "
         "the rest keep VRAM and continue).",
     )
+    p_checkpoint.add_argument(
+        "--wait",
+        action="store_true",
+        help="Block until every signalled worker is parked at its lock, then "
+        "check that no process in the container still holds the GPU. Exits "
+        "non-zero, with the reason, when a container checkpoint must not be "
+        "taken. Only with --pid or --rank all.",
+    )
 
     # resume ------------------------------------------------------------------
     p_resume = subparsers.add_parser(
@@ -799,12 +916,17 @@ def main_cli(argv: Optional[List[str]] = None) -> int:
                 targets = _parse_rank_spec(args.rank)
             except ValueError as exc:
                 parser.error(f"checkpoint: {exc}")
+            if args.wait and targets != "all":
+                parser.error("checkpoint: --wait works with --pid or --rank all only")
             if targets != "all" and 0 in targets:
                 print(
                     "WARNING: rank 0 hosts the rendezvous store; on resume, resume "
                     "rank 0 FIRST (or rely on TCPStore connect-retry)."
                 )
+            workers = registered_worker_pids()
             results = checkpoint_ranks(targets)
+            if args.wait:
+                results = await_signalled(workers, results)
             if not results:
                 workers = registered_worker_pids()
                 print(
@@ -825,7 +947,16 @@ def main_cli(argv: Optional[List[str]] = None) -> int:
             parser.error("checkpoint: one of --pid/--rank is required")
         for pid, status in results.items():
             print(f"PID {pid}: {status}")
-        return 0
+        if not args.wait:
+            return 0
+        ok, problems = safe_to_dump(results)
+        if ok:
+            print("Safe to take the container checkpoint.")
+            return 0
+        print("Do NOT take the container checkpoint:")
+        for line in problems:
+            print(f"  {line}")
+        return 1
 
     if args.command == "resume":
         if args.ppids and args.all:

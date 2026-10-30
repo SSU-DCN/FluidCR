@@ -13,10 +13,9 @@
 # JupyterLab then reports "Kernel Restarting ... appears to have died"; that is
 # expected.
 #
-#   kubectl -n anhvt-cr exec notebook-gpu -c k -- fluidcr-ctrl checkpoint --rank all
-#   kubectl -n anhvt-cr logs notebook-gpu -c k | grep Lock
-#   # -> [Launcher] Lock at /home/jovyan/checkpoints/<pid>/lock. Waiting for controller...
 #   ./checkpoint-pod-jupyter-notebook.sh
+#   # parks the kernel with `fluidcr-ctrl checkpoint --rank all --wait` and
+#   # dumps only when that reports "Safe to take the container checkpoint."
 #
 # AFTER the restore, resume, then reload JupyterLab and run the interrupted
 # cell again, unchanged: it carries on from the saved epoch/step, with its

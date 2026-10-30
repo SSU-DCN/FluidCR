@@ -331,3 +331,170 @@ def test_second_generation_keeps_restored_variables(monkeypatch, handover):
     notebook.attach(gen2)
     assert gen2.user_ns["a"] == 1 and gen2.user_ns["c"] == 3
     assert torch.equal(gen2.user_ns["w"], torch.ones(2))
+
+
+# ---------------------------------------------------------------------------
+# Declining a checkpoint: the kernel keeps running whenever exiting would lose
+# the session or the container would not restore.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def lock_dir(monkeypatch, tmp_path):
+    """The Launcher's per-instance directory, where the refusal note goes."""
+    directory = tmp_path / "58"
+    monkeypatch.setattr(notebook, "CHECKPOINT_PATH", str(directory / "latest.pt"))
+    monkeypatch.setattr(notebook._gpu, "gpu_holders", lambda exclude=(), table=None: [])
+    exits = []
+    monkeypatch.setattr(notebook.os, "_exit", exits.append)
+    cancelled = []
+    monkeypatch.setattr(fluidcr, "cancel_checkpoint_watchdog", lambda: cancelled.append(True))
+    return types.SimpleNamespace(path=directory, exits=exits, cancelled=cancelled)
+
+
+def _refusal(lock_dir):
+    import json
+
+    return json.loads((lock_dir.path / "refused").read_text())["reason"]
+
+
+def test_checkpoint_saves_and_exits_when_safe(handover, lock_dir):
+    shell = Shell()
+    notebook.attach(shell)
+    shell.user_ns.update(a=1, w=torch.ones(4))
+
+    notebook.checkpoint_and_exit()
+
+    assert lock_dir.exits == [notebook.EXIT_CODE]
+    assert lock_dir.cancelled == [True]
+    assert os.fstat(handover).st_size > 0
+    assert not (lock_dir.path / "refused").exists()
+
+
+def test_checkpoint_declined_while_another_process_holds_the_gpu(monkeypatch, handover, lock_dir):
+    shell = Shell()
+    notebook.attach(shell)
+    shell.user_ns["a"] = 1
+    monkeypatch.setattr(notebook._gpu, "gpu_holders",
+                        lambda exclude=(), table=None: [(4242, "python train.py")])
+
+    notebook.checkpoint_and_exit()
+
+    assert lock_dir.exits == []
+    assert "PID 4242 (python train.py)" in _refusal(lock_dir)
+    assert os.fstat(handover).st_size == 0
+
+
+def test_checkpoint_declined_when_the_snapshot_would_not_fit(monkeypatch, handover, lock_dir):
+    shell = Shell()
+    notebook.attach(shell)
+    shell.user_ns["big"] = torch.zeros(1 << 20)
+    monkeypatch.setattr(notebook, "_memory_headroom", lambda: 64 * 1024 * 1024)
+
+    notebook.checkpoint_and_exit()
+
+    assert lock_dir.exits == []
+    assert "memory limit" in _refusal(lock_dir)
+    assert os.fstat(handover).st_size == 0
+    assert notebook.attached()
+
+
+def test_write_stops_and_discards_when_memory_runs_out(monkeypatch, handover, lock_dir):
+    shell = Shell()
+    notebook.attach(shell)
+    shell.user_ns["big"] = torch.zeros(1 << 20)
+    readings = iter([10 ** 12])  # the up-front estimate passes, the write guard does not
+    monkeypatch.setattr(notebook, "_memory_headroom", lambda: next(readings, 0))
+
+    notebook.checkpoint_and_exit()
+
+    assert lock_dir.exits == []
+    assert "ran short of memory" in _refusal(lock_dir)
+    assert os.fstat(handover).st_size == 0
+
+
+def test_a_new_checkpoint_clears_the_previous_refusal(monkeypatch, handover, lock_dir):
+    shell = Shell()
+    notebook.attach(shell)
+    lock_dir.path.mkdir()
+    (lock_dir.path / "refused").write_text('{"reason": "old"}')
+
+    notebook.checkpoint_and_exit()
+
+    assert lock_dir.exits == [notebook.EXIT_CODE]
+    assert not (lock_dir.path / "refused").exists()
+
+
+def test_stop_children_reaches_grandchildren(monkeypatch):
+    import subprocess
+    import time
+
+    root = subprocess.Popen(["bash", "-c", "sleep 300 & sleep 300; wait"])
+    try:
+        for _ in range(100):
+            if len(notebook._gpu.descendants(root.pid)) >= 2:
+                break
+            time.sleep(0.02)
+        grandchildren = notebook._gpu.descendants(root.pid)
+        assert len(grandchildren) >= 2
+        monkeypatch.setattr(notebook.os, "getpid", lambda: root.pid)
+        notebook._stop_children()
+        monkeypatch.undo()
+        assert [p for p in grandchildren if not notebook._is_zombie(p)] == []
+    finally:
+        root.kill()
+        root.wait()
+
+
+def test_bulk_sizes_counts_a_shared_storage_once():
+    np = pytest.importorskip("numpy")
+    t = torch.zeros(1024)
+    sizes = notebook._bulk_sizes({"t": t, "view": t[:10], "arr": np.zeros(100), "raw": b"xyz"})
+    assert sizes == (803, 4096, 0)
+
+
+def test_probe_leaves_tensor_data_out():
+    big = torch.zeros(1 << 20)
+    ok, failed = notebook._picklable({"big": big, "g": _gen()}, notebook._pickle_module())
+    assert set(ok) == {"big"} and set(failed) == {"g"}
+
+    class Count(notebook._NullSink):
+        n = 0
+
+        def write(self, data):
+            Count.n += len(data)
+            return len(data)
+
+    notebook._probe_pickler(notebook._pickle_module())(Count(), protocol=5).dump(big)
+    assert Count.n < 4096
+
+
+# The child only closes descriptors and exits, so torch's threads cannot deadlock it.
+@pytest.mark.filterwarnings("ignore:This process .* is multi-threaded:DeprecationWarning")
+def test_forked_child_drops_the_snapshot_descriptors(monkeypatch):
+    """EG forks its server_listener before the kernel loads the snapshot."""
+    resume = os.memfd_create("fluidcr-test-resume")
+    save = os.memfd_create("fluidcr-test-save")
+    monkeypatch.setenv(RESUME_FD_ENV, str(resume))
+    monkeypatch.setenv(SAVE_FD_ENV, str(save))
+    read, write = os.pipe()
+    pid = os.fork()
+    if pid == 0:  # pragma: no cover - runs in the child
+        notebook._drop_handover_in_child()
+        closed = all(_closed(fd) for fd in (resume, save))
+        gone = RESUME_FD_ENV not in os.environ and SAVE_FD_ENV not in os.environ
+        os.write(write, b"1" if closed and gone else b"0")
+        os._exit(0)
+    os.waitpid(pid, 0)
+    assert os.read(read, 1) == b"1"
+    os.fstat(resume)  # the parent keeps its own
+    for fd in (resume, save, read, write):
+        os.close(fd)
+
+
+def _closed(fd):
+    try:
+        os.fstat(fd)
+    except OSError:
+        return True
+    return False

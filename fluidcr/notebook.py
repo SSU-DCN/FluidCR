@@ -21,6 +21,12 @@ by position among the objects created in that cell.
 Variables that cannot be pickled (generators, open files, live DataLoader
 iterators, ...) are left out and reported after the restore.
 
+The kernel declines the checkpoint and keeps running, leaving the reason in a
+``refused`` note next to the lock, when exiting would lose the session or the
+container would not restore: a process it did not start holds the GPU, the
+snapshot might not fit in the container's memory, or the save fails. On exit
+it kills everything it started, grandchildren included.
+
 Nothing here runs unless ``FLUIDCR_NOTEBOOK`` is set and an ipykernel starts,
 so scripts and every other workload keep the regular Worker behaviour.
 """
@@ -28,17 +34,22 @@ so scripts and every other workload keep the regular Worker behaviour.
 import contextlib
 import functools
 import importlib
+import json
 import os
 import pickle
 import re
 import signal
 import sys
+import time
 import types
 from typing import Any, Dict, List, Optional, Tuple
 
+from fluidcr import _gpu
 from fluidcr._config import (
     CHECKPOINT_PATH,
     EXIT_CODE,
+    REFUSED_FILE,
+    RESUME_FD_ENV,
     SAVE_FD_ENV,
     inherited_fd,
     open_checkpoint,
@@ -91,11 +102,36 @@ def attached() -> bool:
 
 def install() -> None:
     """Hook ipykernel's startup when notebook mode is enabled."""
+    global _fork_hook_installed
     if not ENABLED:
         return
     from fluidcr._hook import install_hook
 
     install_hook("ipykernel.kernelapp", _patch_kernelapp)
+    if not _fork_hook_installed and hasattr(os, "register_at_fork"):
+        os.register_at_fork(after_in_child=_drop_handover_in_child)
+        _fork_hook_installed = True
+
+
+_fork_hook_installed = False
+
+
+def _drop_handover_in_child() -> None:
+    """A process forked from the kernel never reads or writes the snapshot.
+
+    EG's launcher forks its server_listener before the kernel loads the
+    snapshot, and the listener lives as long as the kernel: the descriptor it
+    inherited would keep the whole previous snapshot in the container's memory
+    after the kernel released its own.
+    """
+    for name in (RESUME_FD_ENV, SAVE_FD_ENV):
+        fd = inherited_fd(name)
+        os.environ.pop(name, None)
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def _patch_kernelapp(module: Any) -> None:
@@ -288,6 +324,176 @@ class _NullSink:
         pass
 
 
+class NotEnoughMemory(Exception):
+    """The snapshot would not fit next to the kernel in the container's memory."""
+
+
+# The snapshot goes into the Launcher's memfd, which is shmem charged to the
+# container's cgroup, and Kubernetes sets memory.oom.group: running out does
+# not end the kernel alone but the whole container, launcher and session
+# included. So a snapshot that might not fit is declined up front, and the
+# write stops before the memfd outgrows what is left.
+MEMORY_CHECK: bool = os.environ.get("FLUIDCR_NOTEBOOK_MEMORY_CHECK", "1").strip().lower() in {"1", "true", "yes"}
+MEMORY_MARGIN: int = int(os.environ.get("FLUIDCR_NOTEBOOK_MEMORY_MARGIN_MB", "256")) * 1024 * 1024
+
+_CGROUP = "/sys/fs/cgroup"
+# memory.stat entries the kernel cannot reclaim to make room; page cache can be.
+_UNRECLAIMABLE = ("anon", "shmem", "kernel_stack", "pagetables", "percpu", "sock", "slab_unreclaimable")
+# Stop walking a namespace this large; the write guard still applies.
+_ESTIMATE_BUDGET = 2_000_000
+# torch.save pickles arrays into a BytesIO, takes its value as bytes, then writes
+# that into the memfd: up to three copies exist at once.
+_ARRAY_COPIES = 3
+# Write guard: re-read the cgroup every this many bytes.
+_GUARD_STRIDE = 64 * 1024 * 1024
+
+
+def _gib(n: int) -> str:
+    return f"{n / 2**30:.1f} GiB"
+
+
+def _memory_headroom() -> Optional[int]:
+    """Bytes this container can still take before the OOM killer ends it.
+
+    The cgroup v2 limit minus what cannot be reclaimed, capped by the node's
+    MemAvailable. None when neither is visible.
+    """
+    limits: List[int] = []
+    try:
+        with open(f"{_CGROUP}/memory.max") as f:
+            raw = f.read().strip()
+        if raw != "max":
+            stat: Dict[str, int] = {}
+            with open(f"{_CGROUP}/memory.stat") as f:
+                for line in f:
+                    key, _, value = line.partition(" ")
+                    stat[key] = int(value)
+            limits.append(int(raw) - sum(stat.get(k, 0) for k in _UNRECLAIMABLE))
+    except (OSError, ValueError):
+        pass
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    limits.append(int(line.split()[1]) * 1024)
+                    break
+    except (OSError, ValueError, IndexError):
+        pass
+    return min(limits) if limits else None
+
+
+def _bulk_sizes(root: Any) -> Optional[Tuple[int, int, int]]:
+    """``(array bytes, tensor storage bytes, largest non-CPU storage)`` under *root*.
+
+    Follows what cloudpickle would pickle: modules, classes and functions
+    defined outside ``__main__`` go by reference, a ``__main__`` function only
+    carries the globals it names. None when the walk exceeds its budget.
+    """
+    import gc
+
+    np = sys.modules.get("numpy")
+    torch = sys.modules.get("torch")
+    seen: set = set()
+    storages: set = set()
+    arrays = total = largest = 0
+    stack = [root]
+    skip = (types.ModuleType, type, types.BuiltinFunctionType, types.FrameType,
+            types.GeneratorType, types.CoroutineType, str, int, float, complex, bool)
+    while stack:
+        obj = stack.pop()
+        if id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        if len(seen) > _ESTIMATE_BUDGET:
+            return None
+        if torch is not None and isinstance(obj, torch.Tensor):
+            try:
+                st = obj.untyped_storage()
+                key = (st.device.type, st.device.index, st.data_ptr())
+                if key not in storages:
+                    storages.add(key)
+                    total += st.nbytes()
+                    if st.device.type != "cpu":
+                        largest = max(largest, st.nbytes())
+            except Exception:
+                pass
+            continue
+        if np is not None and isinstance(obj, np.ndarray) and obj.dtype != object:
+            arrays += obj.nbytes
+            continue
+        if isinstance(obj, (bytes, bytearray)):
+            arrays += len(obj)
+            continue
+        if isinstance(obj, skip):
+            continue
+        if isinstance(obj, types.FunctionType):
+            if obj.__module__ != "__main__":
+                continue
+            names = obj.__code__.co_names
+            stack.extend(obj.__globals__[n] for n in names if n in obj.__globals__)
+            stack.extend(c.cell_contents for c in (obj.__closure__ or ()) if _cell_filled(c))
+            stack.extend(x for x in (obj.__defaults__, obj.__kwdefaults__) if x is not None)
+            continue
+        stack.extend(gc.get_referents(obj))
+    return arrays, total, largest
+
+
+def _cell_filled(cell: Any) -> bool:
+    try:
+        cell.cell_contents
+    except ValueError:
+        return False
+    return True
+
+
+def _check_memory(payload: Dict[str, Any]) -> None:
+    """Raise NotEnoughMemory when writing *payload* could hit the memory limit."""
+    headroom = _memory_headroom()
+    if headroom is None:
+        return
+    sizes = _bulk_sizes(payload)
+    if sizes is None:
+        return
+    arrays, storages, largest = sizes
+    # Storages are written one by one, each non-CPU one copied to the CPU first.
+    need = _ARRAY_COPIES * arrays + storages + largest + MEMORY_MARGIN
+    if need > headroom:
+        raise NotEnoughMemory(
+            f"writing the snapshot needs up to {_gib(need)} of memory and the container has "
+            f"{_gib(headroom)} left before its memory limit. Free memory (del large variables, "
+            "then gc.collect() and torch.cuda.empty_cache()) or give the pod a higher memory "
+            "limit, then checkpoint again"
+        )
+
+
+class _GuardedWriter:
+    """File object for the memfd that stops before it outgrows the container."""
+
+    def __init__(self, fh: Any) -> None:
+        self._fh = fh
+        self._unchecked = _GUARD_STRIDE
+
+    def write(self, data: Any) -> int:
+        size = memoryview(data).nbytes
+        self._unchecked += size
+        if self._unchecked >= _GUARD_STRIDE:
+            self._unchecked = 0
+            headroom = _memory_headroom()
+            if headroom is not None and headroom - size < MEMORY_MARGIN:
+                raise NotEnoughMemory(
+                    f"the container ran short of memory while the snapshot was written "
+                    f"({_gib(headroom)} left). Free memory or give the pod a higher memory "
+                    "limit, then checkpoint again"
+                )
+        return self._fh.write(data)
+
+    def flush(self) -> None:
+        self._fh.flush()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._fh, name)
+
+
 def _pickle_module() -> types.ModuleType:
     # cloudpickle stores functions and classes defined in cells by value; plain
     # pickle would look them up by name in a __main__ that no longer has them.
@@ -327,13 +533,38 @@ def _optimizer_state(cell_steps: Dict[int, int]):
         Optimizer.__getstate__ = original
 
 
+def _probe_pickler(module: types.ModuleType) -> Any:
+    """A Pickler that leaves tensor and array data out.
+
+    Data never decides whether a variable pickles, and pickling a CUDA tensor
+    the plain way copies its storage through the CPU into the stream: probing a
+    namespace would cost as much memory as the snapshot itself.
+    """
+    np = sys.modules.get("numpy")
+    torch = sys.modules.get("torch")
+    bulk: Tuple[type, ...] = ()
+    if torch is not None:
+        bulk += (torch.UntypedStorage, torch.storage.TypedStorage)
+
+    class Probe(module.Pickler):  # type: ignore[misc, valid-type]
+        def persistent_id(self, obj: Any) -> Optional[int]:
+            if isinstance(obj, bulk) or (
+                np is not None and isinstance(obj, np.ndarray) and obj.dtype != object
+            ):
+                return id(obj)
+            return None
+
+    return Probe
+
+
 def _picklable(values: Dict[str, Any], module: types.ModuleType) -> Tuple[Dict[str, Any], Dict[str, str]]:
     """Split *values* into the ones that pickle and the reason each other one fails."""
     ok: Dict[str, Any] = {}
     failed: Dict[str, str] = {}
+    probe = _probe_pickler(module)
     for name, value in values.items():
         try:
-            module.Pickler(_NullSink(), protocol=pickle.HIGHEST_PROTOCOL).dump(value)
+            probe(_NullSink(), protocol=pickle.HIGHEST_PROTOCOL).dump(value)
             ok[name] = value
         except Exception as exc:
             failed[name] = f"{type(value).__name__} -- {type(exc).__name__}: {exc}"[:200]
@@ -366,7 +597,7 @@ def _write(payload: Dict[str, Any], module: types.ModuleType) -> None:
         os.lseek(fd, 0, os.SEEK_SET)
         os.ftruncate(fd, 0)
         with os.fdopen(os.dup(fd), "wb") as fh:
-            _dump(payload, fh, module)
+            _dump(payload, _GuardedWriter(fh) if MEMORY_CHECK else fh, module)
         return
     directory = os.path.dirname(CHECKPOINT_PATH)
     if directory:
@@ -424,9 +655,14 @@ def save() -> Dict[str, str]:
             "rng_states": rng,
         }
 
+    if MEMORY_CHECK and inherited_fd(SAVE_FD_ENV) is not None:
+        _check_memory(payload(values))
+
     with _optimizer_state(cell_steps):
         try:
             _write(payload(values), module)
+        except NotEnoughMemory:
+            raise
         except Exception:
             # One bad variable fails the whole dump: find which, drop them, retry.
             values, failed = _picklable(values, module)
@@ -461,44 +697,153 @@ def _rng_states(pt: Any) -> Dict[str, Any]:
     return rng
 
 
+# How long the processes a cell started get to let go of the GPU after SIGKILL.
+_CHILD_EXIT_TIMEOUT: float = float(os.environ.get("FLUIDCR_NOTEBOOK_CHILD_EXIT_TIMEOUT", "10"))
+
+_checkpointing = False
+
+
+def _is_zombie(pid: int) -> bool:
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            stat = f.read()
+        return stat[stat.rindex(")") + 2] == "Z"
+    except (OSError, ValueError, IndexError):
+        return True
+
+
 def _stop_children() -> None:
-    """Kill the kernel's direct children before it exits.
+    """Kill every process below the kernel before it exits.
 
     The EG launcher forks a server_listener that would outlive the kernel,
-    holding the comm port the respawned kernel's listener needs.
+    holding the comm port the respawned kernel's listener needs. Whatever a
+    cell started (``subprocess``, ``!cmd``, DataLoader workers, and anything
+    *they* started) would be reparented to PID 1 and dumped with the
+    container, and one that holds the GPU makes the dump unrestorable. A
+    Jupyter kernel restart ends the kernel's processes the same way.
     """
     me = os.getpid()
-    for entry in os.listdir("/proc"):
-        if not entry.isdigit():
-            continue
-        try:
-            with open(f"/proc/{entry}/stat") as f:
-                stat = f.read()
-            ppid = int(stat[stat.rindex(")") + 2:].split()[1])
-        except (OSError, ValueError, IndexError):
-            continue
-        if ppid == me:
+    killed: List[int] = []
+    deadline = time.monotonic() + _CHILD_EXIT_TIMEOUT
+    # Repeat until nothing is left below the kernel: a child may fork while the
+    # first round of signals is on its way.
+    while time.monotonic() < deadline:
+        alive = [pid for pid in _gpu.descendants(me) if not _is_zombie(pid)]
+        if not alive:
+            break
+        for pid in alive:
             try:
-                os.kill(int(entry), signal.SIGKILL)
+                os.kill(pid, signal.SIGKILL)
             except OSError:
                 pass
+        killed.extend(alive)
+        time.sleep(0.05)
+    while time.monotonic() < deadline:
+        holding = [pid for pid in killed if _gpu.holds_gpu(pid)]
+        if not holding:
+            return
+        time.sleep(0.1)
+    left = [(pid, _gpu.command_line(pid)) for pid in killed if _gpu.holds_gpu(pid)]
+    if left:
+        _report(f"WARNING -- still holding the GPU after SIGKILL: {_gpu.describe(left)}.")
+
+
+def _refusal_path() -> str:
+    return os.path.join(os.path.dirname(CHECKPOINT_PATH), REFUSED_FILE)
+
+
+def _refuse(reason: str) -> None:
+    """Decline the checkpoint: the kernel keeps running, and the reason is left for fluidcr-ctrl."""
+    _report(f"WARNING -- checkpoint declined, kernel keeps running: {reason}.")
+    try:
+        path = _refusal_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump({"reason": reason, "pid": os.getpid(), "time": time.time()}, f)
+    except OSError:
+        pass
+
+
+def _clear_refusal() -> None:
+    try:
+        os.remove(_refusal_path())
+    except OSError:
+        pass
+
+
+def _discard_partial() -> None:
+    """Drop what a failed save wrote, so it does not sit in the container's memory."""
+    fd = inherited_fd(SAVE_FD_ENV)
+    if fd is not None:
+        try:
+            os.ftruncate(fd, 0)
+        except OSError:
+            pass
+        return
+    try:
+        os.remove(CHECKPOINT_PATH + ".tmp")
+    except OSError:
+        pass
 
 
 def checkpoint_and_exit() -> None:
-    """SIGUSR1 in notebook mode: snapshot the namespace, then end the kernel."""
+    """SIGUSR1 in notebook mode: snapshot the namespace, then end the kernel.
+
+    Declines, leaving the kernel running, whenever ending it would lose the
+    session or produce a container that does not restore.
+    """
+    global _checkpointing
     import fluidcr
 
+    # The watchdog exists to break out of a CUDA call that hangs. Here it would
+    # end the kernel halfway through the snapshot with the checkpoint exit code:
+    # the Launcher parks on an empty or truncated handover and the respawned
+    # kernel comes back with an empty namespace. A slow save is better.
+    fluidcr.cancel_checkpoint_watchdog()
+    if _checkpointing:
+        _report("SIGUSR1 received while the namespace is being saved; ignored.")
+        return
+    _checkpointing = True
+    try:
+        _checkpoint_and_exit()
+    finally:
+        _checkpointing = False
+
+
+def _checkpoint_and_exit() -> None:
     where = "idle" if _running_cell is None else "while a cell was running"
     _report(f"SIGUSR1 received ({where}). Saving the notebook namespace...")
+    _clear_refusal()
+
+    # Processes this kernel did not start, e.g. `os.system("... &")` or a
+    # `kubectl exec` job under PID 1, are dumped with the container and would
+    # keep holding the GPU after the kernel exits.
+    table = _gpu.process_table()
+    me = os.getpid()
+    own = _gpu.descendants(me, table)
+    foreign = _gpu.gpu_holders(exclude=[me, *own], table=table)
+    if foreign:
+        _refuse(f"other processes in this container hold the GPU: {_gpu.describe(foreign)}. "
+                "A container checkpoint taken while they run does not restore. "
+                "Stop them, then checkpoint again")
+        return
+
     try:
         skipped = save()
+    except NotEnoughMemory as exc:
+        _discard_partial()
+        _refuse(str(exc))
+        return
     except Exception as exc:
         # No snapshot means exiting would lose the session: keep the kernel.
-        fluidcr.cancel_checkpoint_watchdog()
-        _report(f"WARNING -- notebook snapshot failed, kernel keeps running: {exc}")
+        _discard_partial()
+        _refuse(f"notebook snapshot failed: {exc}")
         return
     if skipped:
         _report(f"These variables cannot be saved: {_labels(skipped)}. They will be missing after restore.")
+    stopping = [(pid, _gpu.command_line(pid)) for pid in own if _gpu.holds_gpu(pid)]
+    if stopping:
+        _report(f"Stopping processes this kernel started that use the GPU: {_gpu.describe(stopping)}.")
     _report(f"Notebook namespace saved ({_snapshot_size() / 1e6:.1f} MB). "
             "Kernel exiting for checkpoint; it comes back on resume.")
     _flush_output()

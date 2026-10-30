@@ -185,6 +185,150 @@ Lưu ý khi dùng:
   (`ATTACH_LAUNCH_TIMEOUT`) cho kernel mới báo về. Trong lúc đó JupyterLab hiện
   kernel đang restart/connecting; nếu nó bỏ cuộc thì reload trang.
 
+## Notebook vs terminal checkpoint
+
+How this example and [../notebook-eg](../notebook-eg/) differ from
+[../normal-terminal](../normal-terminal/), and why.
+
+### JupyterLab and the kernel
+
+Two processes with different jobs. JupyterLab is the UI and the router, it
+never runs user code. The kernel runs the code and holds the state.
+
+| | JupyterLab | Kernel |
+|---|---|---|
+| Process | `jupyter lab`, web server and browser UI | `launch_ipykernel.py` (ipykernel) |
+| Holds | `.ipynb` files (cell code, output as text), UI state | the namespace: variables, functions, classes, models, CUDA tensors |
+| Uses the GPU | no | yes |
+| Talks to | browser (HTTP/websocket), kernel (ZMQ) | JupyterLab only, over 5 ZMQ ports |
+| When it dies | UI is gone, notebook files stay on disk | every variable is gone, while cells and old outputs still show |
+
+Locally `jupyter lab` spawns the kernel as its child. On the platform,
+Enterprise Gateway puts the kernel in its own pod. Both examples keep that
+split, and only the kernel's container `k` is checkpointed:
+
+- here: JupyterLab in the sidecar `lab`, same pod;
+- notebook-eg: JupyterLab in the `notebook-eg-gateway` pod.
+
+The JupyterLab side is three pieces from [lab/](lab/): `jupyter lab` on 8888,
+`AttachProvisioner` loaded by it (connects to the kernel in `CONN_FILE`
+instead of spawning one, waits up to `ATTACH_LAUNCH_TIMEOUT`), and the
+receiver on 8877 (decrypts the connection info the kernel sends and writes
+`CONN_FILE`).
+
+### Same mechanism, different Worker
+
+All three examples use the same FluidCR round: tini as PID 1,
+`fluidcr-launcher` under it, the Worker under the launcher. `fluidcr-ctrl
+checkpoint` sends SIGUSR1, the Worker saves into the launcher's memfd and
+exits 99, the launcher creates the lock and parks. Then kubelet checkpoint,
+restore from the tar, `fluidcr-ctrl resume`. Parking first is required
+everywhere: a dump taken while the Worker holds CUDA does not restore.
+
+| | normal-terminal | notebook | notebook-eg |
+|---|---|---|---|
+| Worker | `python train.py`, a job detached from the session | the ipykernel | the ipykernel |
+| Saved state | model, optimizer, RNG, epoch/step | the whole namespace (cloudpickle), CUDA tensors as bytes, position of the running cell | same as notebook |
+| Dumped processes | tini, cnlab-sshd with its sockets, SSH sessions, launcher | tini, launcher | tini, launcher |
+| User front end | SSH into cnlab-sshd, inside the dumped tree | JupyterLab in sidecar `lab`, outside the dumped container | JupyterLab in another pod |
+| Reconnect after restore | SSH again, `session-shell` attaches to the job log | new kernel reports new ports to `127.0.0.1:8877`, provisioner reconnects | same, to `notebook-eg-gateway:8877`, receiver records the new pod IP |
+| Training continues | right after resume | when the user runs the interrupted cell again | same as notebook |
+
+### Why the notebook works this way
+
+- **The Worker is the session, not a job.** A script can run again from the
+  top and FluidCR reloads model, optimizer and step. What a user builds
+  across cells lives only in the kernel's memory, so the checkpoint has to
+  be the whole namespace.
+- **The kernel still has to exit.** A CUDA context cannot be released from a
+  live process (after `cuDevicePrimaryCtxReset` it still holds
+  `/dev/nvidia*` and the HAMi shrreg fd, and torch cannot use CUDA again).
+  The kernel pickles the namespace with CUDA tensors as bytes, then exits.
+  The respawned kernel loads it onto whatever GPU it has, so the tar is not
+  tied to the source GPU model or driver.
+- **The new kernel has new ports**, and with notebook-eg a new pod IP. It
+  sends its connection info again on startup. Something outside the dumped
+  container must stay up to receive it and reconnect, which is why
+  JupyterLab is not in `k`. Its sqlite files also stay out of CRIU.
+- **The interrupted cell does not continue on its own.** Cell output belongs
+  to an execute request from the browser. A kernel-side re-run
+  (`FLUIDCR_NOTEBOOK_RERUN=1`) has no browser behind it, so its output only
+  reaches `kubectl logs`. The user runs the cell again, unchanged, and
+  FluidCR resumes it.
+- **The launcher wraps `launch_ipykernel.py`, not `bootstrap-kernel.sh`.**
+  The Worker receives SIGUSR1; if the Worker were bash, bash would exit and
+  the kernel would keep running.
+
+### Layout
+
+```
+normal-terminal: one container, front end inside the dump
+
+  ssh --> [ container kernel (dumped)                                   ]
+          [ tini -+- cnlab-sshd -- bash session -- tail -f train.log    ]
+          [       `- fluidcr-launcher -- python train.py  (Worker, GPU) ]
+
+notebook: front end in a sidecar
+
+  browser --> [ container lab (not dumped) ] --ZMQ--> [ container k (dumped)           ]
+              [ jupyter lab + provisioner  ]          [ tini -- fluidcr-launcher       ]
+              [ receiver 127.0.0.1:8877    ] <-info-- [   -- kernel (Worker, GPU)      ]
+                                                      [      -- server_listener        ]
+
+notebook-eg: front end in its own pod, like Enterprise Gateway
+
+  browser --> [ pod notebook-eg-gateway    ] --ZMQ--> [ pod k-..., container k (dumped)]
+              [ jupyter lab + provisioner  ]  pod IP  [ tini -- fluidcr-launcher       ]
+              [ receiver 0.0.0.0:8877      ] <-info-- [   -- kernel (Worker, GPU)      ]
+```
+
+### Checkpoint round
+
+Renders on GitHub, or in VS Code with the Markdown Preview Mermaid Support
+extension.
+
+```mermaid
+sequenceDiagram
+    actor U as User
+    participant L as JupyterLab + provisioner
+    participant R as Receiver 8877
+    participant K as Kernel (Worker)
+    participant LA as fluidcr-launcher
+    participant C as kubelet / CRIU
+    actor Op as kubectl
+
+    Note over U,K: Normal work
+    U->>L: run training cell
+    L->>K: execute_request over ZMQ
+
+    Note over K,C: Checkpoint
+    Op->>K: fluidcr-ctrl checkpoint sends SIGUSR1
+    K->>K: pickle namespace, CUDA tensors as bytes
+    K->>LA: write snapshot into memfd
+    K->>K: kill server_listener, exit 99
+    L-->>U: Kernel Restarting, waits up to 900 s
+    LA->>LA: create lock, wait for controller
+    Op->>C: POST /checkpoint/ns/pod/k
+    C->>LA: CRIU dumps container k, only tini and launcher left
+
+    Note over K,C: Restore
+    Op->>C: delete pod, create pod from the tar
+    C->>LA: CRIU restore, lock still present
+
+    Note over L,LA: Resume and reconnect
+    Op->>LA: fluidcr-ctrl resume removes the lock
+    LA->>K: spawn new kernel
+    K->>K: load namespace onto the current GPU
+    K->>R: new connection info, new ports, same KERNEL_ID
+    R->>L: write CONN_FILE, provisioner reads it
+    L->>K: reconnect over ZMQ
+
+    Note over U,K: Continue training
+    U->>L: run the interrupted cell again, unchanged
+    L->>K: execute_request
+    K-->>U: load state_dict, skip finished batches, keep training
+```
+
 ## Checkpoint/restore (notebook mode)
 
 ### Cách hoạt động
@@ -252,6 +396,36 @@ Giới hạn:
 - Không bấm "Restart kernel": lệnh shutdown làm kernel thoát với code 0,
   launcher coi là xong việc và pod kết thúc.
 
+### Declined checkpoints
+
+Since wheel 0.3.9 the kernel declines a checkpoint and keeps running, with its
+namespace and the running cell untouched, when exiting would lose the session
+or the container would not restore. The reason goes to the container log and
+to a `refused` note next to the lock, which `fluidcr-ctrl checkpoint --wait`
+prints and `fluidcr-ctrl status` lists under `checkpoint_refused`.
+
+| Reason | What to do |
+|---|---|
+| `other processes in this container hold the GPU: PID ...` | A GPU process the kernel did not start, e.g. `os.system("python x.py &")`, or one under PID 1 started through `kubectl exec`. Stop it, then checkpoint again. |
+| `writing the snapshot needs up to X GiB of memory and the container has Y GiB left` | Free memory (`del`, `gc.collect()`, `torch.cuda.empty_cache()`) or raise the pod's memory limit. |
+| `the container ran short of memory while the snapshot was written` | Same, caught during the write. |
+| `notebook snapshot failed: ...` | The save raised; nothing was lost. |
+
+The snapshot lives in the launcher's memfd, which counts against the
+container's memory limit, and Kubernetes kills the whole container when it is
+exceeded. Measured on gpu-1 with torch 2.10: saving takes the snapshot size
+once, plus a CPU copy of the largest CUDA tensor while it is written, plus two
+more copies of every NumPy array (torch.save pickles arrays into a buffer
+first). A 2 GiB CUDA tensor needs 4 GiB, a 2 GiB array 6 GiB. Set
+`FLUIDCR_NOTEBOOK_MEMORY_CHECK=0` to turn the check off, or
+`FLUIDCR_NOTEBOOK_MEMORY_MARGIN_MB` (default 256) to change the safety margin.
+
+Processes the kernel started itself (`subprocess`, `!cmd`, DataLoader workers,
+and their children) are killed when it exits for the checkpoint, the way a
+kernel restart ends them, and the cell lists those that held the GPU. The
+SIGUSR1 watchdog is off while the namespace is saved: a slow save finishes
+instead of being cut off.
+
 ### Sau `fluidcr-ctrl resume`
 
 Với `FLUIDCR_NOTEBOOK_RERUN=0`, resume và train tiếp là hai bước tách rời. Job
@@ -314,15 +488,20 @@ Các lệnh chạy trong thư mục này, trên node chạy pod (cần `sudo` đ
 3. Checkpoint khi cell train đang chạy:
 
    ```bash
-   ./cr.sh checkpoint
-   # PID ...: checkpoint-signalled
-   # /home/jovyan/checkpoints/<pid>/lock
+   ./checkpoint-pod-jupyter-notebook.sh
+   # PID ...: checkpoint-ready
+   # Safe to take the container checkpoint.
    # {"items":["/var/lib/kubelet/checkpoints/checkpoint-notebook-gpu_anhvt-cr-k-<time>.tar"]}
    kubectl logs -n anhvt-cr notebook-gpu -c k | grep -E 'SIGUSR1|cannot be saved|held'
    # SIGUSR1 received (while a cell was running) ...
    # These variables cannot be saved: g (generator). They will be missing after restore.
    # Checkpoint held in memory (... MB).
    ```
+
+   The script dumps only after `fluidcr-ctrl checkpoint --wait` reports the
+   kernel parked and no process in `k` holding the GPU. Otherwise it prints
+   `Do NOT take the container checkpoint` with the reason, exits non-zero and
+   dumps nothing; see [Declined checkpoints](#declined-checkpoints).
 
    JupyterLab báo "Kernel Restarting ... appears to have died": đúng như thiết
    kế, kernel đã tự thoát. Bấm Ok; Lab kết nối lại khi kernel mới được spawn

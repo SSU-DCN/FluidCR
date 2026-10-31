@@ -24,6 +24,7 @@ from fluidcr._config import (
     warn,
 )
 from fluidcr.backends import AbstractBackend, register
+from fluidcr import status as _status
 from fluidcr import twophase as _twophase
 
 # ---------------------------------------------------------------------------
@@ -398,6 +399,10 @@ def _try_load_checkpoint() -> None:
         if inherited_fd(RESUME_FD_ENV) is not None
         else CHECKPOINT_PATH
     )
+    from fluidcr import status as _status
+
+    if inherited_fd(RESUME_FD_ENV) is not None or os.path.isfile(CHECKPOINT_PATH):
+        _status.report("restoring", None, f"loading the checkpoint from {origin}")
     try:
         ckpt = _read_checkpoint()
     except Exception as exc:
@@ -477,6 +482,7 @@ def _try_load_checkpoint() -> None:
             warn(f"RNG state restore failed: {exc}")
 
     log(f"Checkpoint resumed from {origin}")
+    _status.report("training", step_counts[0] if step_counts else 0, f"resumed from {origin}")
 
 
 # ---------------------------------------------------------------------------
@@ -739,6 +745,10 @@ def _apply_patches(_module: Any) -> None:
             _maybe_coordinated_checkpoint(opt)
             # Checkpoint-and-continue (periodic or SIGUSR2), same boundary.
             _twophase.after_step(opt, opt._fluidcr_step)  # type: ignore[attr-defined]
+            # Keep the status note's step current (a write every few seconds,
+            # and at once after any other stage); see fluidcr.status.
+            if _twophase._is_first_optimizer(opt):
+                _status.report_training(opt._fluidcr_step)  # type: ignore[attr-defined]
             return result
 
         self.step = types.MethodType(_counted_step, self)  # type: ignore[assignment]

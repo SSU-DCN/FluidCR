@@ -16,10 +16,12 @@ import time
 from typing import Dict, List, Optional
 
 from fluidcr._config import RESUME_FD_ENV, SAVE_FD_ENV
+from fluidcr import status as _status
 from fluidcr.ctrl import (
     ensure_api_server_started,
     lock_file_name,
     register_worker_pid,
+    set_own_checkpoint_path,
     unregister_worker_pid,
 )
 
@@ -294,6 +296,11 @@ def _spawn_worker(
 
     _worker = proc
     register_worker_pid(launcher_pid, proc.pid)
+    # The note the previous Worker left says what it was doing when it exited;
+    # overwrite it so the new Worker is not mistaken for the old one until it
+    # reports a stage of its own.
+    _status.report("starting", None, f"worker {proc.pid} spawned", path=_status.note_path(CHECKPOINT_PATH))
+    _status.set_launcher_stage("running", f"worker {proc.pid}")
     try:
         proc.wait()
     finally:
@@ -314,6 +321,8 @@ def main(command: List[str]) -> int:
     # Ensure the in-container REST control API server is running while at least
     # one Launcher is active. If the port is already in use we assume another
     # instance has started it.
+    set_own_checkpoint_path(CHECKPOINT_PATH)
+    _status.set_launcher_stage("starting")
     ensure_api_server_started()
     _install_termination_handlers()
 
@@ -354,17 +363,20 @@ def main(command: List[str]) -> int:
         if _terminate.is_set():
             _close_quietly(save_fd)
             _log(f"[Launcher] Stopped by signal {_terminate_signal} while the Worker ran.")
+            _status.set_launcher_stage("stopped", f"signal {_terminate_signal} while the worker ran")
             return TERMINATED_EXIT_CODE
 
         if rc == 0:
             _close_quietly(save_fd)
             _log("[Launcher] Training complete.")
+            _status.set_launcher_stage("finished", "worker exited with code 0")
             return 0
 
         if rc != SNAPSHOT_EXIT_CODE:
             # Unexpected failure.
             _close_quietly(save_fd)
             _log(f"[Launcher] Unexpected exit code {rc}. Aborting.")
+            _status.set_launcher_stage("failed", f"worker exited with code {rc}")
             return rc
 
         _log("[Launcher] Worker ready for snapshot.")
@@ -381,13 +393,16 @@ def main(command: List[str]) -> int:
 
         _create_lock()
         _log(f"[Launcher] Lock at {LOCK_PATH}. Waiting for controller...")
+        _status.set_launcher_stage("parked", f"lock at {LOCK_PATH}")
 
         _wait_for_lock_removal()
         if _terminate.is_set():
             _close_quietly(resume_fd)
             _log(f"[Launcher] Stopped by signal {_terminate_signal} while parked.")
+            _status.set_launcher_stage("stopped", f"signal {_terminate_signal} while parked")
             return TERMINATED_EXIT_CODE
         _log("[Launcher] Snapshot complete. Resuming...")
+        _status.set_launcher_stage("resuming", "lock removed")
 
 
 # ---------------------------------------------------------------------------

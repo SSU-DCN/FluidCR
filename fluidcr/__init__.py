@@ -697,7 +697,11 @@ def perform_checkpoint_and_exit(backend: Any = None) -> None:
     if backend is None:
         os._exit(EXIT_CODE)
 
+    from fluidcr import status as _status
+
+    step = _current_step()
     log("Saving checkpoint...")
+    _status.report("saving", step, "writing the migration checkpoint")
     try:
         backend.save_checkpoint(CHECKPOINT_PATH)
         log("Checkpoint saved.")
@@ -707,6 +711,7 @@ def perform_checkpoint_and_exit(backend: Any = None) -> None:
     # Best-effort GPU release in a background thread with a timeout.  The
     # checkpoint is already on disk; cleanup is best-effort only.
     log("Releasing GPU resources...")
+    _status.report("releasing", step, "checkpoint written, tearing the GPU context down")
     _GPU_RELEASE_TIMEOUT = 30
     t = threading.Thread(target=_release_gpu_best_effort, args=(backend,), daemon=True)
     t.start()
@@ -720,11 +725,23 @@ def perform_checkpoint_and_exit(backend: Any = None) -> None:
     _terminate_children()
 
     log("Exiting for migration.")
+    _status.report("exiting", step, "exiting with the checkpoint exit code")
 
     # ``os._exit`` skips atexit hooks (which can deadlock inside a virtual-GPU
     # interceptor when shutting down DataLoader workers or freeing the CUDA
     # caching allocator).  The Launcher only needs the exit code.
     os._exit(EXIT_CODE)
+
+
+def _current_step() -> Optional[int]:
+    """The step count of the first tracked optimizer, or None without one."""
+    try:
+        backend = get_active()
+        if backend is None:
+            return None
+        return int(backend.global_step())
+    except Exception:
+        return None
 
 
 def _sigusr1_handler(signum: int, frame: Any) -> None:
@@ -742,9 +759,12 @@ def _sigusr1_handler(signum: int, frame: Any) -> None:
     # next collective hangs, and this watchdog still forces the exit code.
     _start_watchdog_thread()
 
+    from fluidcr import status as _status
+
     backend = get_active()
     if backend is None:
         log("SIGUSR1 received but no ML framework imported -- nothing to save.")
+        _status.report("exiting", None, "migration signal with no framework loaded")
         os._exit(EXIT_CODE)
 
     if distributed_checkpoint_enabled():
@@ -752,10 +772,12 @@ def _sigusr1_handler(signum: int, frame: Any) -> None:
             "SIGUSR1 received. Distributed mode: deferring to the next "
             "optimizer-step boundary for a coordinated checkpoint."
         )
+        _status.report("requested", _current_step(), "waiting for the step boundary")
         request_checkpoint()
         return
 
     log("SIGUSR1 received.")
+    _status.report("requested", _current_step(), "migration signal received")
     perform_checkpoint_and_exit(backend)
 
 

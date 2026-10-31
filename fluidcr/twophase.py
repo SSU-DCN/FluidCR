@@ -169,11 +169,14 @@ def checkpoint(step: int, reason: str = "request") -> None:
         _sync_checkpoint(step, number)
         return
 
+    from fluidcr import status as _status
+
     # At most one persist in flight: the buffers are about to be overwritten.
     waited = wait_for_persist()
     if waited > 0.005:
         log(f"Two-phase checkpoint #{number}: waited {waited:.3f} s for the previous persist")
 
+    _status.report("snapshot", step, f"two-phase checkpoint #{number} ({reason})")
     t0 = time.perf_counter()
     payload = _snapshot()
     issue = time.perf_counter() - t0
@@ -188,13 +191,16 @@ def checkpoint(step: int, reason: str = "request") -> None:
     )
     global _persist_thread
     _persist_thread = thread
+    _status.report("persist", step, f"writing checkpoint #{number}, {_buffer_bytes / 1e6:.0f} MB, in the background")
     thread.start()
 
 
 def _sync_checkpoint(step: int, number: int) -> None:
     """Baseline: serialise the live tensors on the training thread, then continue."""
+    from fluidcr import status as _status
     from fluidcr.backends import pytorch as _pt
 
+    _status.report("saving", step, f"synchronous checkpoint #{number}, training paused")
     t0 = time.perf_counter()
     payload = _pt._build_payload()
     size = _write_file(payload, CHECKPOINT_PATH, step, payload["step_counts"])
@@ -202,6 +208,7 @@ def _sync_checkpoint(step: int, number: int) -> None:
         f"Synchronous checkpoint #{number} at step {step}: "
         f"{size / 1e6:.1f} MB written to {CHECKPOINT_PATH} in {time.perf_counter() - t0:.3f} s"
     )
+    _status.report("training", step)
 
 
 def _snapshot() -> Dict[str, Any]:
@@ -326,6 +333,8 @@ def _wait_snapshot_copies(where: str) -> float:
 
 
 def _persist(payload: Dict[str, Any], step: int, number: int, event: Any) -> None:
+    from fluidcr import status as _status
+
     t0 = time.perf_counter()
     try:
         if event is not None:
@@ -340,6 +349,19 @@ def _persist(payload: Dict[str, Any], step: int, number: int, event: Any) -> Non
         )
     except Exception as exc:  # never take the training thread down from here
         warn(f"persist of checkpoint #{number} (step {step}) failed: {exc}")
+    finally:
+        # The training thread has moved on since the snapshot; the note it
+        # would write next says "training" anyway, so write it from here as
+        # soon as the file is on disk. The step is the one the thread has
+        # reached, not the one persisted, so a monitor sees the current step.
+        try:
+            from fluidcr.backends import pytorch as _pt
+
+            live = _pt._live_refs(_pt._tracked_optimizers)
+            now_step = getattr(live[0], "_fluidcr_step", step) if live else step
+        except Exception:
+            now_step = step
+        _status.report("training", now_step)
 
 
 def _write_file(payload: Dict[str, Any], path: str, step: int, step_counts: List[int]) -> int:

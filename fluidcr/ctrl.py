@@ -460,6 +460,10 @@ def resume_all_pending() -> Dict[str, str]:
     for base in bases:
         for name in ("lock", "pause-lock"):
             paths.extend(sorted(glob.glob(os.path.join(base, "*", name))))
+            # The Launcher names its lock per pod, ``lock.<hostname>`` (see
+            # ``lock_file_name``); without this pattern a resume found nothing
+            # and the Launcher stayed parked (2026-10-26).
+            paths.extend(sorted(glob.glob(os.path.join(base, "*", name + ".*"))))
     paths.append(manifest_path())
 
     results: Dict[str, str] = {}
@@ -502,6 +506,8 @@ def _pending_paths(name: str) -> List[str]:
     paths: List[str] = []
     for base in _status_base_dirs():
         paths.extend(glob.glob(os.path.join(base, "*", name)))
+        # Per-pod names, ``lock.<hostname>`` (see ``lock_file_name``).
+        paths.extend(glob.glob(os.path.join(base, "*", name + ".*")))
     return sorted(set(paths))
 
 
@@ -519,15 +525,33 @@ def _age_seconds(path: str) -> Optional[float]:
         return None
 
 
+# The checkpoint path of the Launcher this control server runs in. The
+# Launcher sets it at start so that ``status_snapshot`` finds the lock and
+# the worker's status note even in single-pod mode, where the path embeds
+# the launcher's process identifier and no environment variable names it.
+_OWN_CHECKPOINT_PATH: str = ""
+
+
+def set_own_checkpoint_path(path: str) -> None:
+    """Tell the status endpoint where this Launcher's checkpoint and lock live."""
+    global _OWN_CHECKPOINT_PATH
+    _OWN_CHECKPOINT_PATH = path or ""
+
+
+def _own_checkpoint_path() -> str:
+    return _OWN_CHECKPOINT_PATH or os.environ.get("FLUIDCR_CHECKPOINT_PATH", "")
+
+
 def _own_lock_dir() -> str:
     """Directory holding THIS rank's lock / pause-lock, or "" if unknown.
 
     In distributed mode every rank sets ``FLUIDCR_CHECKPOINT_PATH`` to
     ``<pvc>/rankN/latest.pt``, so the rank's own lock files sit next to it. In
-    single-pod mode the lock dir is named after the launcher PID and there is no
-    stable per-pod directory, hence the empty string.
+    single-pod mode the Launcher registers its PID-named path through
+    :func:`set_own_checkpoint_path`; a bare ``fluidcr-ctrl status`` run outside
+    the Launcher has neither and gets the empty string.
     """
-    explicit = os.environ.get("FLUIDCR_CHECKPOINT_PATH", "")
+    explicit = _own_checkpoint_path()
     if explicit:
         return os.path.dirname(explicit)
     return ""
@@ -559,7 +583,14 @@ def status_snapshot() -> Dict:
 
     Only live registrations appear in ``workers``; :func:`registered_worker_pids`
     prunes entries whose launcher or worker has exited.
+
+    ``status`` and ``detail`` are the decoded verdict (``fluidcr.status``): one
+    word from a fixed list and one sentence of evidence. They rest on the
+    ``worker_*`` fields, read from the note the worker writes next to the
+    checkpoint at every stage change, and on ``launcher_stage``, kept by the
+    Launcher this server runs in.
     """
+    from fluidcr import status as _status
     from fluidcr.distributed import (
         manifest_path,
         read_checkpoint_meta,
@@ -591,7 +622,7 @@ def status_snapshot() -> Dict:
 
     own_meta: Optional[Dict] = None
     own_step: Optional[int] = None
-    checkpoint_path = os.environ.get("FLUIDCR_CHECKPOINT_PATH", "")
+    checkpoint_path = _own_checkpoint_path()
     if checkpoint_path:
         own_meta = read_checkpoint_meta(checkpoint_path)
         if own_meta is not None:
@@ -600,12 +631,20 @@ def status_snapshot() -> Dict:
             except (KeyError, TypeError, ValueError):
                 own_step = None
 
-    return {
+    # The lock is named per pod (``lock_file_name``); the bare ``lock`` is the
+    # name older launchers and the distributed tests use, so both are checked.
+    own_lock_path = None
+    if own_dir:
+        for name in (lock_file_name(), "lock"):
+            candidate = os.path.join(own_dir, name)
+            if os.path.exists(candidate):
+                own_lock_path = candidate
+                break
+
+    snapshot = {
         "checkpoint_dir": own_dir,
-        "own_lock": bool(own_dir) and os.path.exists(os.path.join(own_dir, "lock")),
-        "own_lock_age_seconds": _age_seconds(os.path.join(own_dir, "lock"))
-        if own_dir
-        else None,
+        "own_lock": own_lock_path is not None,
+        "own_lock_age_seconds": _age_seconds(own_lock_path) if own_lock_path else None,
         "own_pause_lock": bool(own_dir)
         and os.path.exists(os.path.join(own_dir, "pause-lock")),
         "gpu_workers_alive": gpu_workers_alive,
@@ -618,6 +657,11 @@ def status_snapshot() -> Dict:
         "own_checkpoint_saved_at": (own_meta or {}).get("saved_at"),
         "checkpoint_steps": world_checkpoint_steps(),
     }
+    note = _status.read_note(_status.note_path(checkpoint_path)) if checkpoint_path else None
+    snapshot.update(_status.worker_fields(note))
+    snapshot.update(_status.launcher_stage())
+    snapshot["status"], snapshot["detail"] = _status.decode(snapshot)
+    return snapshot
 
 
 # ---------------------------------------------------------------------------
@@ -813,10 +857,30 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     # status ------------------------------------------------------------------
-    subparsers.add_parser(
+    p_status = subparsers.add_parser(
         "status",
         help="Print this pod's control-API status snapshot as JSON (same "
         "payload as GET /status).",
+    )
+    p_status.add_argument(
+        "--url",
+        default="",
+        help="Ask the running launcher's control API (for example "
+        "http://127.0.0.1:8298) instead of reading the disk directly; the "
+        "launcher knows its own stage, a bare read does not.",
+    )
+    p_status.add_argument(
+        "--short",
+        action="store_true",
+        help="Print one line, '<status>: <detail>', instead of the JSON.",
+    )
+    p_status.add_argument(
+        "--watch",
+        type=float,
+        default=0.0,
+        metavar="SECONDS",
+        help="Repeat every SECONDS, printing a timestamped line whenever the "
+        "status word changes (implies --short).",
     )
 
     # api-server --------------------------------------------------------------
@@ -836,6 +900,49 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     return parser
+
+
+def fetch_status(url: str, timeout: float = 5.0) -> Dict:
+    """``GET <url>/status``; a timeout or refused connection decodes to ``Unknown``.
+
+    The launcher is frozen during a CRIU dump and gone after a pod delete; both
+    look the same from outside, and neither is an error of the monitor.
+    """
+    import urllib.error
+    import urllib.request
+
+    target = url.rstrip("/") + "/status"
+    try:
+        with urllib.request.urlopen(target, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        return {"status": "Unknown", "detail": f"{target} did not answer: {exc}"}
+
+
+def _status_cli(url: str, short: bool, watch: float) -> int:
+    def snapshot() -> Dict:
+        return fetch_status(url) if url else status_snapshot()
+
+    if watch <= 0:
+        snap = snapshot()
+        if short:
+            print(f"{snap.get('status')}: {snap.get('detail')}")
+        else:
+            print(json.dumps(snap, indent=2, sort_keys=True))
+        return 0
+
+    last = None
+    try:
+        while True:
+            snap = snapshot()
+            word = snap.get("status")
+            if word != last:
+                stamp = time.strftime("%H:%M:%S")
+                print(f"{stamp} {word}: {snap.get('detail')}", flush=True)
+                last = word
+            time.sleep(watch)
+    except KeyboardInterrupt:
+        return 0
 
 
 def main_cli(argv: Optional[List[str]] = None) -> int:
@@ -907,8 +1014,7 @@ def main_cli(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.command == "status":
-        print(json.dumps(status_snapshot(), indent=2, sort_keys=True))
-        return 0
+        return _status_cli(args.url, args.short, args.watch)
 
     if args.command == "api-server":
         server, _thread = ensure_api_server_started(args.host, args.port)

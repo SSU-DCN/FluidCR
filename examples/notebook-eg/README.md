@@ -97,6 +97,137 @@ Nó chỉ thay EG ở vai trò bên kết nối vào một kernel có sẵn:
   xong ("has not been registered and will not be processed"), nên với EG gốc
   bước 4 của luồng kết nối chưa chạy được.
 
+## Cơ chế hoạt động
+
+### Các thành phần
+
+| Thành phần | Ở đâu | Vai trò |
+|---|---|---|
+| Trình duyệt | máy người dùng | Giao diện JupyterLab. HTTP (REST) để mở notebook, tạo session; WebSocket `/api/kernels/<id>/channels` để gửi cell và nhận output đẩy về |
+| JupyterLab | pod gateway, cổng 8888 | Chuyển message giữa WebSocket và ZMQ của kernel. `AttachProvisioner` (kernelspec `attached`) đọc connection info từ `/var/run/attach/kernel.json`; không tạo, không xoá pod |
+| Receiver | pod gateway, cổng 8877 | Nhận connection info kernel gửi, giải mã, ghi `kernel.json` kèm IP nguồn |
+| Launcher | pod kernel, `fluidcr-launcher` | Spawn kernel, giữ snapshot (memfd), park chờ lock |
+| Kernel (Worker) | `launch_ipykernel.py` | Chạy code của cell; bind 5 cổng ZMQ |
+| server_listener | process con của kernel | Nghe `comm_port`: `{"signum": N}` thì `kill(kernel, N)` (2 = interrupt, 0 = kiểm tra còn sống), `{"shutdown": 1}` |
+| Controller | `fluidcr-ctrl` qua `kubectl exec` | Gửi SIGUSR1, gỡ lock; không nằm trong cây process bị dump |
+
+`lab/kernel.json` là kernelspec, không phải connection info.
+
+### Connection info và comm_port
+
+- Connection info gồm 5 cổng ZMQ (shell, iopub, stdin, control, hb), key
+  HMAC, `signature_scheme`, pid, pgid, `kernel_id`, `comm_port`. Kernel gửi
+  một lần lúc khởi động, qua một kết nối TCP ngắn tới `RESPONSE_ADDRESS`, mã
+  hoá bằng `PUBLIC_KEY` (RSA + AES). Đây là lần duy nhất kernel chủ động kết
+  nối.
+- Sau đó chiều kết nối ngược lại: kernel bind, Lab (hay EG) connect vào ZMQ
+  và `comm_port` của kernel.
+- `comm_port` có vì kernelspec dùng `interrupt_mode: signal`: kernel ở pod
+  khác nên gateway không gửi signal trực tiếp được.
+
+Một cell `a = 1`: trình duyệt -> WebSocket -> Lab -> ZMQ shell
+(`execute_request`) -> kernel. Output đi ngược lại qua ZMQ iopub -> Lab ->
+WebSocket.
+
+### EG thật
+
+Lab chạy với `--gateway-url` và chỉ chuyển tiếp. EG (`KubernetesProcessProxy`)
+render `kernel-pod.yaml`, tạo pod kernel qua API Kubernetes, chờ connection
+info tối đa `KERNEL_LAUNCH_TIMEOUT`, giữ client ZMQ và key trong bộ nhớ, xoá
+pod khi shutdown hoặc cull. Pod gateway ở đây gộp Lab và phần nhận connection
+info của EG, nhưng không quản lý vòng đời pod kernel.
+
+Chưa test với EG thật: EG xử lý thế nào khi kernel park (có thể restart hoặc
+xoá pod), connection info lần hai từ IP mới (bản 3.2.3 từ chối, xem trên),
+cull trong lúc checkpoint.
+
+### Các lớp trong process kernel
+
+```
+1 Python interpreter        sys.modules, threads, signal handler, env
+2 Jupyter kernel layer      IPKernelApp/IPythonKernel, 5 socket ZMQ, key HMAC
+3 IPython InteractiveShell  execution_count, In/Out, hook pre/post_run_cell
+4 User namespace            shell.user_ns: dict tên -> object, là globals() của cell
+5 CUDA / GPU                context, allocator, /dev/nvidia*, shrreg HAMi (UID pod)
+6 FluidCR In-process Runtime  patch torch, weakref model/optimizer, đếm step, memfd SAVE
+```
+
+Lớp 6 không phải process: là thư viện nạp qua sitecustomize, chạy trên main
+thread của kernel. Code train do interpreter chạy; lớp 6 chỉ theo dõi và lưu.
+
+Lúc checkpoint, thông tin lấy từ đâu:
+
+| Thông tin | Tìm qua | Dữ liệu nằm ở |
+|---|---|---|
+| Biến (`a`, `b`, `dataloader`, ...) | 4 | RAM |
+| Model weights, optimizer state | 6 (weakref) và 4 (`model`, `optimizer`) | 5, copy GPU -> CPU khi `torch.save` |
+| step, epoch, step_in_epoch | 6 | 6 |
+| RNG | torch, `random`, numpy, CUDA | RAM, GPU |
+| Cell đang chạy, `execution_count` | 3 | 3 |
+| (không có) | 2 | Không lưu; tạo mới khi restore |
+
+Lớp 6 tìm được cả model là biến cục bộ (ví dụ trong `main()`), không có trong
+lớp 4. Model có ở cả hai lớp chỉ được ghi một lần: `torch.save` khử trùng lặp
+theo storage.
+
+### Checkpoint
+
+1. `fluidcr-ctrl checkpoint --wait` gửi SIGUSR1 tới kernel. Handler chạy trên
+   main thread giữa hai bytecode, nên train dừng ở trạng thái nhất quán.
+2. Kiểm tra GPU: còn process trong container giữ GPU mà không phải con cháu
+   của kernel thì kernel từ chối và chạy tiếp; không có bước nào sau đó.
+3. Lưu namespace, state_dict model/optimizer và step/epoch của cell đang
+   chạy, RNG, cell đang chạy, `execution_count` bằng một lần `torch.save` vào
+   memfd SAVE do launcher giữ (RAM, không phải đĩa). Không đủ bộ nhớ thì từ
+   chối.
+4. Kill con cháu của kernel, kernel `os._exit(99)`. CUDA context đi theo
+   kernel.
+5. Launcher thấy mã 99: giữ memfd làm snapshot, tạo lock, chờ. `--wait` in
+   "Safe to take the container checkpoint".
+6. Kubelet checkpoint container `k`: CRIU dump tini, launcher và memfd. Kernel
+   không có trong ảnh.
+
+Ví dụ bước kiểm tra GPU:
+
+| Process giữ GPU | Kết quả |
+|---|---|
+| `subprocess.Popen` từ cell, kể cả process cháu | Con cháu của kernel: bị kill sau khi lưu |
+| `os.system("nohup python x.py &")` | Mồ côi, cha là tini: từ chối |
+| `kubectl exec ... -- sh -c "python x.py &"` | Mồ côi dưới tini: từ chối |
+| `kubectl exec -it ... python` đang mở | PPID 0, ngoài cây bị dump: bỏ qua |
+
+### Restore
+
+1. Tạo pod từ `restore-notebook.yaml`: CRIU khôi phục tini, launcher (vẫn
+   park) và memfd. Pod mới có UID mới, IP mới, có thể khác node, khác GPU.
+2. `fluidcr-ctrl resume --all` gỡ lock. Launcher spawn kernel mới (PID mới,
+   CUDA context mới), truyền snapshot cũ (`FLUIDCR_RESUME_FD`) và một memfd
+   SAVE rỗng.
+3. `launch_ipykernel.py` chọn cổng, mở `comm_port`, gửi connection info tới
+   receiver, fork server_listener. Lab nối lại từ đây.
+4. `IPKernelApp.initialize()`: FluidCR đọc snapshot (tensor đưa lên `cuda:0`
+   của GPU hiện tại), import lại module, đổ biến vào `user_ns`, khôi phục RNG
+   và `execution_count`. State_dict và step/epoch của cell bị ngắt được giữ
+   chờ, chưa nạp.
+5. `app.start()`: kernel bắt đầu trả lời Lab, ở trạng thái idle.
+
+Lab có thể nối ZMQ trước khi bước 4 xong; request chờ tới bước 5.
+
+### Vì sao phải chạy lại cell
+
+Snapshot chứa object, không chứa trạng thái thực thi của cell (vòng `for`
+đang ở đâu, biến cục bộ trong frame). Kernel mới không có vòng lặp nào đang
+chạy dở. Chạy lại đúng cell cũ (so khớp theo nội dung) thì FluidCR tua nhanh:
+
+- `optimizer = AdamW(...)`: patch `Optimizer.__init__` nạp state_dict đã giữ
+  vào model và optimizer vừa tạo.
+- `range(epochs)` bắt đầu từ epoch đã lưu.
+- `enumerate(dataloader)` bỏ các batch đã train trong epoch dở.
+
+Với `FLUIDCR_NOTEBOOK_RERUN=1` kernel tự chạy lại cell sau bước 4, nhưng
+không có request nào từ trình duyệt nên output chỉ ra log container; vì vậy
+`notebook.yaml` đặt `0`.
+
 ## Chuẩn bị (một lần)
 
 - CRIU, CRI-O, HAMi DRA và ServiceAccount `checkpoint-sa` (namespace

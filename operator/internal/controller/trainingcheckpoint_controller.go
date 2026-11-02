@@ -30,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -71,6 +72,21 @@ type TrainingCheckpointReconciler struct {
 	Scheme        *runtime.Scheme
 	CtrlClient    TrainingCtrlAPI
 	KubeletClient KubeletAPI
+	// Recorder emits one event per rank stage change; nil disables the events.
+	Recorder record.EventRecorder
+}
+
+// rankStageFields points at the stage fields of one rank's status.
+func rankStageFields(rs *fluidcrv1alpha1.RankCheckpointStatus) stageFields {
+	return stageFields{stage: &rs.Stage, detail: &rs.StageDetail}
+}
+
+// rankWho names a rank in a stage event.
+func rankWho(t rankTarget) string {
+	if t.pod != nil {
+		return fmt.Sprintf("rank %d (%s)", t.rank, t.pod.Name)
+	}
+	return fmt.Sprintf("rank %d", t.rank)
 }
 
 // rankTarget is one target rank: its resolved identity plus, while it still
@@ -97,6 +113,7 @@ type coordinator struct {
 
 // +kubebuilder:rbac:groups=fluidcr.dcnlab.com,resources=trainingcheckpoints,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=fluidcr.dcnlab.com,resources=trainingcheckpoints/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=fluidcr.dcnlab.com,resources=trainingcheckpoints/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=nodes/checkpoint,verbs=create
@@ -347,6 +364,7 @@ func (r *TrainingCheckpointReconciler) stepWaitForPark(ctx context.Context, tc *
 	for _, t := range pending {
 		rs := rankStatus(tc, t.rank)
 		oc := outcomes[t.rank]
+		setStage(r.Recorder, tc, rankWho(t), rankStageFields(rs), oc.stage, oc.stageDetail)
 		switch {
 		case oc.err != nil:
 			rs.Message = fmt.Sprintf("waiting for park: %v", oc.err)
@@ -398,6 +416,10 @@ func (r *TrainingCheckpointReconciler) stepCRIUCheckpoint(ctx context.Context, t
 	if gone := missingPods(pending); gone != "" {
 		return wrapStep(r.tcFailed(ctx, tc, world, "target pod disappeared before the CRIU checkpoint: "+gone))
 	}
+	for _, t := range pending {
+		setStage(r.Recorder, tc, rankWho(t), rankStageFields(rankStatus(tc, t.rank)),
+			StageContainerCheckpointing, "kubelet CRIU checkpoint in progress")
+	}
 	if err := r.saveTrainingStatus(ctx, tc); err != nil {
 		return nil, err
 	}
@@ -418,6 +440,7 @@ func (r *TrainingCheckpointReconciler) stepCRIUCheckpoint(ctx context.Context, t
 		rs.CheckpointTime = &now
 		rs.Phase = fluidcrv1alpha1.RankPhaseContainerCheckpointed
 		rs.Message = ""
+		setStage(r.Recorder, tc, rankWho(t), rankStageFields(rs), StageContainerCheckpointed, "archive "+oc.path+" on node "+rs.NodeName)
 	}
 
 	if len(failures) > 0 {
@@ -741,11 +764,13 @@ func statefulSetOwner(pod *corev1.Pod) string {
 // ---- remote calls ----
 
 type parkOutcome struct {
-	parked     bool
-	generation int64
-	globalStep *int64
-	detail     string
-	err        error
+	parked      bool
+	generation  int64
+	globalStep  *int64
+	detail      string
+	stage       string
+	stageDetail string
+	err         error
 }
 
 // pollPark asks every pending target pod whether its rank has parked FOR THIS
@@ -764,6 +789,7 @@ func (r *TrainingCheckpointReconciler) pollPark(ctx context.Context, tc *fluidcr
 			defer wg.Done()
 			st, err := r.CtrlClient.Status(ctx, t.pod.Status.PodIP, t.port, timeout)
 			oc := parkOutcome{err: err}
+			oc.stage, oc.stageDetail = stageFromStatus(st, err)
 			if err == nil {
 				oc.parked = st.ParkedSince(elapsed, slack)
 				oc.generation = st.Generation

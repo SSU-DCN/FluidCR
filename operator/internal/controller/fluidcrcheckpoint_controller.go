@@ -27,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -69,10 +70,18 @@ type FluidCRCheckpointReconciler struct {
 	Scheme        *runtime.Scheme
 	ExecClient    PodExecAPI
 	KubeletClient KubeletAPI
+	// Recorder emits one event per pod stage change; nil disables the events.
+	Recorder record.EventRecorder
+}
+
+// podStageFields points at the stage fields of one pod's status.
+func podStageFields(ps *fluidcrv1alpha1.PodCheckpointStatus) stageFields {
+	return stageFields{stage: &ps.Stage, detail: &ps.StageDetail}
 }
 
 // +kubebuilder:rbac:groups=fluidcr.dcnlab.com,resources=fluidcrcheckpoints,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=fluidcr.dcnlab.com,resources=fluidcrcheckpoints/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;delete
 // +kubebuilder:rbac:groups="",resources=pods/exec,verbs=create
 // +kubebuilder:rbac:groups="",resources=nodes/checkpoint,verbs=create
@@ -246,6 +255,8 @@ func (r *FluidCRCheckpointReconciler) triggerAppCheckpoint(ctx context.Context, 
 		res, rerr := r.fcWaiting(ctx, fc, fmt.Sprintf("preflight status on %s: %v", pod.name, err))
 		return &res, rerr
 	}
+	stage, detail := stageFromStatus(st, nil)
+	setStage(r.Recorder, fc, pod.name, podStageFields(checkpointPodStatus(fc, pod.name)), stage, detail)
 	if stale := st.StaleState(); stale != "" {
 		res, rerr := r.fcFailed(ctx, fc, fmt.Sprintf(
 			"%s reports leftover coordination state before this round started: %s. "+
@@ -310,6 +321,8 @@ func (r *FluidCRCheckpointReconciler) awaitPark(ctx context.Context, fc *fluidcr
 	}
 
 	st, err := r.execStatus(ctx, pod, container)
+	stage, stageDetail := stageFromStatus(st, err)
+	setStage(r.Recorder, fc, pod.name, podStageFields(checkpointPodStatus(fc, pod.name)), stage, stageDetail)
 	var detail string
 	switch {
 	case err != nil:
@@ -351,6 +364,8 @@ func (r *FluidCRCheckpointReconciler) dumpContainer(ctx context.Context, fc *flu
 
 	fc.Status.Phase = fluidcrv1alpha1.FCPhaseContainerCheckpointing
 	fc.Status.Message = fmt.Sprintf("creating CRIU container checkpoint of %s (container %s)", pod.name, container)
+	setStage(r.Recorder, fc, pod.name, podStageFields(checkpointPodStatus(fc, pod.name)),
+		StageContainerCheckpointing, "kubelet CRIU checkpoint of container "+container+" in progress")
 	if err := r.saveCheckpointStatus(ctx, fc); err != nil {
 		return &ctrl.Result{}, err
 	}
@@ -378,6 +393,7 @@ func (r *FluidCRCheckpointReconciler) dumpContainer(ctx context.Context, fc *flu
 	})
 	ps.Phase = fluidcrv1alpha1.CheckpointPodPhaseContainerCheckpointed
 	ps.Message = ""
+	setStage(r.Recorder, fc, pod.name, podStageFields(ps), StageContainerCheckpointed, "archive "+path+" on node "+ps.NodeName)
 	// The archive lives on the node that held the pod, so the path alone does not
 	// say where to look for it.
 	log.Info("CRIU archive written", "pod", pod.name, "node", ps.NodeName,
@@ -430,10 +446,22 @@ func (r *FluidCRCheckpointReconciler) execStatus(ctx context.Context, pod podTar
 		return nil, err
 	}
 	var st ctrlapi.Status
-	if err := json.Unmarshal([]byte(strings.TrimSpace(stdout)), &st); err != nil {
+	if err := json.Unmarshal([]byte(jsonDocument(stdout)), &st); err != nil {
 		return nil, fmt.Errorf("parsing `%s status` output: %w: %s", ctrlBinary, err, summarizeExecOutput(stdout))
 	}
 	return &st, nil
+}
+
+// jsonDocument returns the output from its first line that starts with "{".
+// The payload prints notices on stdout before the CLI runs (the range-patch
+// notice from sitecustomize, for one), and those are not part of the document.
+func jsonDocument(stdout string) string {
+	for i, line := range strings.Split(stdout, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "{") {
+			return strings.TrimSpace(strings.Join(strings.Split(stdout, "\n")[i:], "\n"))
+		}
+	}
+	return strings.TrimSpace(stdout)
 }
 
 // teardown halts whatever would recreate the target pod, deletes it with grace

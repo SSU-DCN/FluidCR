@@ -32,6 +32,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -109,10 +110,12 @@ func (f *fakeTrainingCtrl) Status(_ context.Context, podIP string, _ int, _ time
 	}
 	if f.notParked[podIP] {
 		st.GPUWorkersAlive = 1
+		st.Stage, st.Detail = "Saving", "worker 4123 writing latest.pt at step 1200 for 41 s"
 		return st, nil
 	}
 	st.OwnLock = true
 	st.OwnLockAgeSeconds = f.lockAgeSeconds
+	st.Stage, st.Detail = "Parked", "lock written 2 s ago, no GPU worker alive"
 	return st, nil
 }
 
@@ -1084,5 +1087,84 @@ func TestEffectiveRanks(t *testing.T) {
 				t.Errorf("effectiveRanks = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+// TestTrainingCheckpoint_StageMirroredPerRank: each target rank's stage is
+// copied into its rank status on every park poll and announced once per
+// change, and the controller marks the CRIU dump itself.
+func TestTrainingCheckpoint_StageMirroredPerRank(t *testing.T) {
+	s := newTestScheme(t)
+	c := newTrainingClient(t,
+		newRankStatefulSet(0), newRankStatefulSet(1), newRankStatefulSet(2),
+		newRankPod(0, "10.0.0.10", "192.168.0.10"),
+		newRankPod(1, "10.0.0.11", "192.168.0.11"),
+		newRankPod(2, "10.0.0.12", "192.168.0.12"),
+		newTrainingCheckpoint(1, 2),
+	)
+	fc := &fakeTrainingCtrl{notParked: map[string]bool{"10.0.0.11": true}}
+	fk := &fakeKubelet{}
+	rec := record.NewFakeRecorder(64)
+	r := &TrainingCheckpointReconciler{Client: c, Scheme: s, CtrlClient: fc, KubeletClient: fk, Recorder: rec}
+
+	// Rank 1 is still saving: the round waits, and its status says so.
+	ctx := context.Background()
+	req := reconcile.Request{NamespacedName: trainingCheckpointKey}
+	var got fluidcrv1alpha1.TrainingCheckpoint
+	for i := 0; i < 4; i++ {
+		if _, err := r.Reconcile(ctx, req); err != nil {
+			t.Fatalf("reconcile iteration %d: %v", i, err)
+		}
+		if err := c.Get(ctx, req.NamespacedName, &got); err != nil {
+			t.Fatalf("get trainingcheckpoint: %v", err)
+		}
+	}
+	if got.Status.Phase != fluidcrv1alpha1.TCPhaseWaitingForPark {
+		t.Fatalf("phase = %q, want WaitingForPark while rank 1 saves (message: %s)", got.Status.Phase, got.Status.Message)
+	}
+	stageOf := func(tc fluidcrv1alpha1.TrainingCheckpoint, rank int32) (string, string) {
+		for _, rs := range tc.Status.Ranks {
+			if rs.Rank == rank {
+				return rs.Stage, rs.StageDetail
+			}
+		}
+		t.Fatalf("rank %d has no status", rank)
+		return "", ""
+	}
+	if st, _ := stageOf(got, 1); st != "Saving" {
+		t.Errorf("rank 1 stage = %q, want Saving", st)
+	}
+	if st, _ := stageOf(got, 2); st != "Parked" {
+		t.Errorf("rank 2 stage = %q, want Parked", st)
+	}
+
+	// Rank 1 parks; the round runs to the end.
+	fc.mu.Lock()
+	fc.notParked = nil
+	fc.mu.Unlock()
+	got = driveTrainingCheckpoint(t, r, c, 10)
+	if got.Status.Phase != fluidcrv1alpha1.TCPhaseCompleted {
+		t.Fatalf("phase = %q, want Completed (message: %s)", got.Status.Phase, got.Status.Message)
+	}
+	for _, rank := range []int32{1, 2} {
+		if st, _ := stageOf(got, rank); st != StageContainerCheckpointed {
+			t.Errorf("rank %d stage = %q, want %s after the dump", rank, st, StageContainerCheckpointed)
+		}
+	}
+
+	var rank1 []string
+	for _, e := range drainEvents(rec) {
+		if strings.Contains(e, stageEventReason) && strings.Contains(e, "rank 1 (") {
+			rank1 = append(rank1, e)
+		}
+	}
+	want := []string{"Saving", "Parked", StageContainerCheckpointing, StageContainerCheckpointed}
+	if len(rank1) != len(want) {
+		t.Fatalf("rank 1 stage events = %v, want one per change %v", rank1, want)
+	}
+	for i, w := range want {
+		if !strings.Contains(rank1[i], ": "+w) {
+			t.Errorf("rank 1 event %d = %q, want %s", i, rank1[i], w)
+		}
 	}
 }

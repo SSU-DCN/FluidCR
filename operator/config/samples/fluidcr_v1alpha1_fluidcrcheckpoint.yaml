@@ -16,7 +16,6 @@ spec:
   # exists, so the devices it held are free. Use FluidCRMigration to checkpoint a
   # workload and leave it running in place.
   # container: trainer
-  # ctrlPort: 8298
   # appCheckpointTimeoutSeconds: 300
   # kubeletTimeoutSeconds: 600
   # teardownTimeoutSeconds: 300

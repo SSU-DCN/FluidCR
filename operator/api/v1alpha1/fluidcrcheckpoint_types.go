@@ -172,6 +172,17 @@ type PodCheckpointStatus struct {
 	// +optional
 	Phase CheckpointPodPhase `json:"phase,omitempty"`
 
+	// Stage mirrors the one-word checkpoint stage the pod reports through its
+	// control API ("Training", "Saving", "ReleasingGPU", "Parked", ...), or one
+	// the controller sets itself while the pod cannot answer
+	// ("ContainerCheckpointing"). "Unknown" means the last status call failed.
+	// +optional
+	Stage string `json:"stage,omitempty"`
+
+	// StageDetail is the one sentence of evidence behind Stage.
+	// +optional
+	StageDetail string `json:"stageDetail,omitempty"`
+
 	// AppCheckpointResult summarizes what "fluidcr-ctrl checkpoint --rank all"
 	// printed, which is one line per signalled worker PID.
 	// +optional

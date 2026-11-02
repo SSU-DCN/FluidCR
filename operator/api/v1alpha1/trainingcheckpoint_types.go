@@ -264,6 +264,17 @@ type RankCheckpointStatus struct {
 	// +optional
 	Phase RankPhase `json:"phase,omitempty"`
 
+	// Stage mirrors the one-word checkpoint stage the rank's pod reports through
+	// its control API ("Training", "Saving", "ReleasingGPU", "Parked", ...), or
+	// one the controller sets itself while the pod cannot answer
+	// ("ContainerCheckpointing"). "Unknown" means the last status call failed.
+	// +optional
+	Stage string `json:"stage,omitempty"`
+
+	// StageDetail is the one sentence of evidence behind Stage.
+	// +optional
+	StageDetail string `json:"stageDetail,omitempty"`
+
 	// Message provides per-rank detail, including the error on failure.
 	// +optional
 	Message string `json:"message,omitempty"`

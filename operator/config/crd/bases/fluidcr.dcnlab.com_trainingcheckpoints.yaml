@@ -427,6 +427,17 @@ spec:
                       description: Rank is the target rank number.
                       format: int32
                       type: integer
+                    stage:
+                      description: |-
+                        Stage mirrors the one-word checkpoint stage the rank's pod reports through
+                        its control API ("Training", "Saving", "ReleasingGPU", "Parked", ...), or
+                        one the controller sets itself while the pod cannot answer
+                        ("ContainerCheckpointing"). "Unknown" means the last status call failed.
+                      type: string
+                    stageDetail:
+                      description: StageDetail is the one sentence of evidence behind
+                        Stage.
+                      type: string
                     statefulSetName:
                       description: StatefulSetName is the per-rank StatefulSet owning
                         the pod.

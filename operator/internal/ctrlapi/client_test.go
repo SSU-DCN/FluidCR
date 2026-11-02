@@ -335,3 +335,38 @@ func TestSummarizeResults(t *testing.T) {
 		t.Errorf("got %q, want %q", got, want)
 	}
 }
+
+// TestStatusParsesStage: the decoded verdict and the fields behind it come
+// through, and a wheel without them reads as Unknown rather than "".
+func TestStatusParsesStage(t *testing.T) {
+	var st Status
+	body := `{"checkpoint_dir": "/checkpoint/rank0", "own_lock": false, "gpu_workers_alive": 1,
+		"locks": [], "pause_locks": [], "generation": 1,
+		"status": "Saving", "detail": "worker 4123 writing latest.pt at step 1200 for 41 s",
+		"launcher_stage": "signalled", "worker_stage": "saving", "worker_step": 1200,
+		"worker_stage_age_seconds": 41.0}`
+	if err := json.Unmarshal([]byte(body), &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.StageWord() != "Saving" || st.LauncherStage != "signalled" || st.WorkerStage != "saving" {
+		t.Errorf("parsed %+v", st)
+	}
+	if st.WorkerStep == nil || *st.WorkerStep != 1200 || st.WorkerStageAgeSeconds == nil || *st.WorkerStageAgeSeconds != 41 {
+		t.Errorf("worker step/age not parsed: %+v", st)
+	}
+	if !strings.Contains(st.StageDetail(), "step 1200") {
+		t.Errorf("detail = %q", st.StageDetail())
+	}
+
+	var old Status
+	if err := json.Unmarshal([]byte(`{"own_lock": true, "gpu_workers_alive": 0}`), &old); err != nil {
+		t.Fatal(err)
+	}
+	if old.StageWord() != StageUnknown {
+		t.Errorf("old wheel stage = %q, want %s", old.StageWord(), StageUnknown)
+	}
+	var none *Status
+	if none.StageWord() != StageUnknown || none.StageDetail() != "" {
+		t.Errorf("nil status stage = %q detail = %q", none.StageWord(), none.StageDetail())
+	}
+}

@@ -30,6 +30,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -128,22 +129,24 @@ func fcStatusJSON(singlePod, parked bool, lockAge float64, staleLock bool) strin
 		locks = `["/checkpoint/1/lock"]`
 	}
 	gpuWorkers := 1
+	stage := `"status": "Training", "detail": "worker 4123 training at step 120"`
 	if parked {
 		gpuWorkers = 0
+		stage = `"status": "Parked", "detail": "lock written 3 s ago, no GPU worker alive"`
 	}
 	if singlePod {
 		return fmt.Sprintf(`{"checkpoint_dir": "", "own_lock": false, `+
 			`"own_lock_age_seconds": null, "gpu_workers_alive": %d, "locks": %s, `+
-			`"pause_locks": [], "generation": 1}`, gpuWorkers, locks)
+			`"pause_locks": [], "generation": 1, %s}`, gpuWorkers, locks, stage)
 	}
 	if !parked {
 		return fmt.Sprintf(`{"checkpoint_dir": "/checkpoint/rank0", "own_lock": false, `+
 			`"own_lock_age_seconds": null, "gpu_workers_alive": 1, "locks": %s, `+
-			`"pause_locks": [], "generation": 1}`, locks)
+			`"pause_locks": [], "generation": 1, %s}`, locks, stage)
 	}
 	return fmt.Sprintf(`{"checkpoint_dir": "/checkpoint/rank0", "own_lock": true, `+
 		`"own_lock_age_seconds": %f, "gpu_workers_alive": 0, "locks": %s, `+
-		`"pause_locks": [], "generation": 1}`, lockAge, locks)
+		`"pause_locks": [], "generation": 1, %s}`, lockAge, locks, stage)
 }
 
 // commandCounts returns how many times each subcommand was run.
@@ -974,5 +977,141 @@ func TestHaltWorkloadOwner_MissingOwnerIsSuccess(t *testing.T) {
 	ref := fluidcrv1alpha1.WorkloadReference{Kind: "CronJob", Name: "x"}
 	if err := haltWorkloadOwner(context.Background(), c, ref, "default"); err == nil {
 		t.Error("unsupported kind returned nil, want an error")
+	}
+}
+
+// drainEvents returns every event a fake recorder has queued.
+func drainEvents(rec *record.FakeRecorder) []string {
+	var out []string
+	for {
+		select {
+		case e := <-rec.Events:
+			out = append(out, e)
+		default:
+			return out
+		}
+	}
+}
+
+// TestCheckpoint_StageMirroredIntoStatusAndEvents: the one-word stage the pod
+// reports is copied into the per-pod status on every poll, and one event marks
+// each change -- Training at the preflight, Parked when the park lands, then the
+// controller's own ContainerCheckpointing while the kubelet dumps.
+func TestCheckpoint_StageMirroredIntoStatusAndEvents(t *testing.T) {
+	fc := newTestCheckpoint("Pod", "p0")
+	r, c, fexec, _ := newCheckpointReconciler(t, newTestPod("p0", "10.0.0.1", "192.168.0.1"), fc)
+	rec := record.NewFakeRecorder(32)
+	r.Recorder = rec
+	// Two polls say Training before the park lands, so the stage holds steady
+	// across polls without emitting a second Training event.
+	fexec.parkAfter = 3
+
+	got := reconcileCheckpoint(t, r, c)
+
+	if got.Status.Phase != fluidcrv1alpha1.FCPhaseCompleted {
+		t.Fatalf("phase = %q, want Completed (message: %s)", got.Status.Phase, got.Status.Message)
+	}
+	if len(got.Status.Pods) != 1 {
+		t.Fatalf("got %d pod statuses, want 1", len(got.Status.Pods))
+	}
+	ps := got.Status.Pods[0]
+	if ps.Stage != StageContainerCheckpointed {
+		t.Errorf("stage = %q, want %s: the archive is the last thing that happened to the pod", ps.Stage, StageContainerCheckpointed)
+	}
+	if !strings.Contains(ps.StageDetail, "archive ") {
+		t.Errorf("stage detail = %q, want the archive path", ps.StageDetail)
+	}
+
+	events := drainEvents(rec)
+	var stages []string
+	for _, e := range events {
+		if !strings.Contains(e, stageEventReason) {
+			continue
+		}
+		stages = append(stages, e)
+	}
+	want := []string{"Training", "Parked", StageContainerCheckpointing, StageContainerCheckpointed}
+	if len(stages) != len(want) {
+		t.Fatalf("got %d stage events, want %d: %v", len(stages), len(want), stages)
+	}
+	for i, w := range want {
+		if !strings.Contains(stages[i], "p0: "+w) {
+			t.Errorf("stage event %d = %q, want it to announce %s for p0", i, stages[i], w)
+		}
+	}
+	if !strings.Contains(stages[0], "step 120") {
+		t.Errorf("stage event %q, want it to carry the decoder's detail", stages[0])
+	}
+}
+
+// TestCheckpoint_StageUnknownWhenPodDoesNotAnswer: a failed status call is not
+// a stage the pod reported, so the mirror says Unknown with the error as its
+// evidence, which is what a launcher frozen under CRIU looks like from outside.
+func TestCheckpoint_StageUnknownWhenPodDoesNotAnswer(t *testing.T) {
+	fc := newTestCheckpoint("Pod", "p0")
+	fc.Spec.ParkTimeoutSeconds = 60
+	fc.Status = parkedPendingStatus(10 * time.Minute)
+	r, c, fexec, _ := newCheckpointReconciler(t, newTestPod("p0", "10.0.0.1", "192.168.0.1"), fc)
+	rec := record.NewFakeRecorder(32)
+	r.Recorder = rec
+	fexec.statusErr = fmt.Errorf("connection refused")
+
+	got := reconcileCheckpoint(t, r, c)
+
+	if got.Status.Phase != fluidcrv1alpha1.FCPhaseFailed {
+		t.Fatalf("phase = %q, want Failed (message: %s)", got.Status.Phase, got.Status.Message)
+	}
+	ps := got.Status.Pods[0]
+	if ps.Stage != "Unknown" {
+		t.Errorf("stage = %q, want Unknown", ps.Stage)
+	}
+	if !strings.Contains(ps.StageDetail, "connection refused") {
+		t.Errorf("stage detail = %q, want the error", ps.StageDetail)
+	}
+	events := drainEvents(rec)
+	n := 0
+	for _, e := range events {
+		if strings.Contains(e, stageEventReason) {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("got %d stage events, want 1: the word did not change across the failed polls: %v", n, events)
+	}
+}
+
+// TestCheckpoint_StageEmptyOnOldWheel: a pod whose wheel predates the stage
+// monitor answers without the field. That is not an error, and the mirror says
+// Unknown rather than inventing a stage.
+func TestCheckpoint_StageEmptyOnOldWheel(t *testing.T) {
+	fc := newTestCheckpoint("Pod", "p0")
+	r, c, fexec, _ := newCheckpointReconciler(t, newTestPod("p0", "10.0.0.1", "192.168.0.1"), fc)
+	fexec.statusOut = `{"checkpoint_dir": "/checkpoint/rank0", "own_lock": true, ` +
+		`"own_lock_age_seconds": 1.0, "gpu_workers_alive": 0, "locks": [], "pause_locks": [], "generation": 1}`
+
+	got := reconcileCheckpoint(t, r, c)
+
+	if got.Status.Phase != fluidcrv1alpha1.FCPhaseCompleted {
+		t.Fatalf("phase = %q, want Completed (message: %s)", got.Status.Phase, got.Status.Message)
+	}
+	// The dump stages overwrite the mirrored one on the way to Completed.
+	if got.Status.Pods[0].Stage != StageContainerCheckpointed {
+		t.Errorf("stage = %q, want %s", got.Status.Pods[0].Stage, StageContainerCheckpointed)
+	}
+}
+
+// TestCheckpoint_StatusAfterNoticeLines: the payload prints a notice on stdout
+// before the CLI's JSON (seen on the first operator run, 2026-11-01: the
+// range-patch notice from sitecustomize). The document still parses.
+func TestCheckpoint_StatusAfterNoticeLines(t *testing.T) {
+	fc := newTestCheckpoint("Pod", "p0")
+	r, c, fexec, _ := newCheckpointReconciler(t, newTestPod("p0", "10.0.0.1", "192.168.0.1"), fc)
+	fexec.statusOut = "[FluidCR] FLUIDCR_DISABLE_EPOCH_RANGE_PATCH set; leaving range() unmodified.\n" +
+		fcStatusJSON(false, true, 1.0, false)
+
+	got := reconcileCheckpoint(t, r, c)
+
+	if got.Status.Phase != fluidcrv1alpha1.FCPhaseCompleted {
+		t.Fatalf("phase = %q, want Completed (message: %s)", got.Status.Phase, got.Status.Message)
 	}
 }

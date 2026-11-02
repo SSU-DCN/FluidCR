@@ -342,6 +342,17 @@ spec:
                     podName:
                       description: PodName is the target pod's name.
                       type: string
+                    stage:
+                      description: |-
+                        Stage mirrors the one-word checkpoint stage the pod reports through its
+                        control API ("Training", "Saving", "ReleasingGPU", "Parked", ...), or one
+                        the controller sets itself while the pod cannot answer
+                        ("ContainerCheckpointing"). "Unknown" means the last status call failed.
+                      type: string
+                    stageDetail:
+                      description: StageDetail is the one sentence of evidence behind
+                        Stage.
+                      type: string
                   required:
                   - podName
                   type: object

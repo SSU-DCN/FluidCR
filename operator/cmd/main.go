@@ -201,6 +201,7 @@ func main() {
 		Client:        mgr.GetClient(),
 		Scheme:        mgr.GetScheme(),
 		KubeletClient: kubeletClient,
+		Recorder:      mgr.GetEventRecorderFor("fluidcrcheckpoint-controller"),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "fluidcrcheckpoint")
 		os.Exit(1)
@@ -218,6 +219,7 @@ func main() {
 		Scheme:        mgr.GetScheme(),
 		CtrlClient:    ctrlapi.NewClient(),
 		KubeletClient: kubeletClient,
+		Recorder:      mgr.GetEventRecorderFor("trainingcheckpoint-controller"),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "trainingcheckpoint")
 		os.Exit(1)

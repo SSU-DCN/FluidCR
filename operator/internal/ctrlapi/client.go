@@ -93,6 +93,45 @@ type Status struct {
 	// ("rank1") to the step its saved checkpoint holds. Data-parallel ranks move
 	// in lockstep, so disagreement here means the world diverged.
 	CheckpointSteps map[string]int64 `json:"checkpoint_steps"`
+
+	// Stage is the one-word verdict the launcher's decoder derives from the
+	// fields below ("Training", "Saving", "Parked", ...; see fluidcr/status.py).
+	// Empty on a wheel older than the stage monitor.
+	Stage string `json:"status"`
+	// Detail is the decoder's one sentence of evidence for Stage.
+	Detail string `json:"detail"`
+	// LauncherStage is the launcher's own stage ("running", "signalled",
+	// "parked", "resuming", "finished").
+	LauncherStage string `json:"launcher_stage"`
+	// WorkerStage is the stage the worker last wrote to its note ("training",
+	// "snapshot", "persist", "requested", "saving", "releasing", "restoring").
+	WorkerStage string `json:"worker_stage"`
+	// WorkerStep is the training step the note was written at.
+	WorkerStep *int64 `json:"worker_step"`
+	// WorkerStageAgeSeconds is how long ago the worker entered WorkerStage.
+	WorkerStageAgeSeconds *float64 `json:"worker_stage_age_seconds"`
+}
+
+// StageUnknown is the stage reported when the pod cannot be asked: the status
+// call failed, timed out (the launcher is frozen under CRIU) or the wheel
+// predates the stage monitor.
+const StageUnknown = "Unknown"
+
+// StageWord returns Stage, or StageUnknown when the snapshot is nil or carries
+// no verdict.
+func (s *Status) StageWord() string {
+	if s == nil || s.Stage == "" {
+		return StageUnknown
+	}
+	return s.Stage
+}
+
+// StageDetail returns the decoder's sentence, or "" when there is none.
+func (s *Status) StageDetail() string {
+	if s == nil {
+		return ""
+	}
+	return s.Detail
 }
 
 // Parked reports whether this rank finished its application checkpoint: state

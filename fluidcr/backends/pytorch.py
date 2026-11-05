@@ -9,6 +9,7 @@ import functools
 import os
 import sys
 import threading
+import time
 import types
 import weakref
 from typing import Any, Dict, List, Optional, Set
@@ -289,6 +290,8 @@ def _save_checkpoint(path: str) -> None:
     if ckpt_dir:
         os.makedirs(ckpt_dir, exist_ok=True)
 
+    t0 = time.perf_counter()
+    size = 0
     fd = inherited_fd(SAVE_FD_ENV)
     if fd is not None:
         # Anonymous memory the Launcher opened before spawning us. It survives
@@ -299,10 +302,18 @@ def _save_checkpoint(path: str) -> None:
         os.ftruncate(fd, 0)
         with os.fdopen(os.dup(fd), "wb") as fh:
             torch.save(payload, fh)
+            size = fh.tell()
     else:
         tmp_path = path + ".tmp"
         torch.save(payload, tmp_path)
         os.replace(tmp_path, path)
+        size = os.path.getsize(path)
+    try:
+        from fluidcr import metrics as _metrics
+
+        _metrics.record_migration(global_step, size, time.perf_counter() - t0)
+    except Exception:
+        pass
 
     # Sidecar last: a reader that finds it can rely on the .pt being complete.
     # This is the only way an external controller (or any torch-free process) can

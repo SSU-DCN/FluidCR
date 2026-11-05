@@ -184,6 +184,9 @@ def checkpoint(step: int, reason: str = "request") -> None:
         f"Two-phase checkpoint #{number} at step {step} ({reason}): "
         f"snapshot of {_buffer_bytes / 1e6:.1f} MB to {SNAPSHOT_DEVICE} issued in {issue:.3f} s"
     )
+    from fluidcr import metrics as _metrics
+
+    _metrics.record_snapshot_issue(issue)
 
     event = _pending_event
     thread = threading.Thread(
@@ -204,10 +207,14 @@ def _sync_checkpoint(step: int, number: int) -> None:
     t0 = time.perf_counter()
     payload = _pt._build_payload()
     size = _write_file(payload, CHECKPOINT_PATH, step, payload["step_counts"])
+    elapsed = time.perf_counter() - t0
     log(
         f"Synchronous checkpoint #{number} at step {step}: "
-        f"{size / 1e6:.1f} MB written to {CHECKPOINT_PATH} in {time.perf_counter() - t0:.3f} s"
+        f"{size / 1e6:.1f} MB written to {CHECKPOINT_PATH} in {elapsed:.3f} s"
     )
+    from fluidcr import metrics as _metrics
+
+    _metrics.record_sync(step, size, elapsed)
     _status.report("training", step)
 
 
@@ -324,6 +331,9 @@ def _wait_snapshot_copies(where: str) -> float:
     waited = time.perf_counter() - t0
     _pending_event = None
     log(f"Snapshot wait at {where}: {waited:.3f} s")
+    from fluidcr import metrics as _metrics
+
+    _metrics.record_snapshot_wait(waited)
     return waited
 
 
@@ -333,6 +343,7 @@ def _wait_snapshot_copies(where: str) -> float:
 
 
 def _persist(payload: Dict[str, Any], step: int, number: int, event: Any) -> None:
+    from fluidcr import metrics as _metrics
     from fluidcr import status as _status
 
     t0 = time.perf_counter()
@@ -347,6 +358,7 @@ def _persist(payload: Dict[str, Any], step: int, number: int, event: Any) -> Non
             f"{CHECKPOINT_PATH} in {done - t0:.3f} s "
             f"(copies done after {copied - t0:.3f} s, write {done - copied:.3f} s)"
         )
+        _metrics.record_persist(step, size, copied - t0, done - copied, done - t0)
     except Exception as exc:  # never take the training thread down from here
         warn(f"persist of checkpoint #{number} (step {step}) failed: {exc}")
     finally:

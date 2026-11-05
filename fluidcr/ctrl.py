@@ -702,9 +702,22 @@ class _CtrlRequestHandler(BaseHTTPRequestHandler):
         else:
             self._send_json(404, {"error": "not-found"})
 
+    def _send_text(self, status: int, text: str) -> None:
+        body = text.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self) -> None:  # noqa: N802
         if self.path == "/status":
             self._send_json(200, status_snapshot())
+        elif self.path == "/metrics":
+            from fluidcr import metrics as _metrics
+
+            path = _own_checkpoint_path() or None
+            self._send_text(200, _metrics.render(status_snapshot(), _metrics.read_counters(path)))
         else:
             self._send_json(404, {"error": "not-found"})
 

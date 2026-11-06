@@ -1,0 +1,18 @@
+# Full checkpoint of the pipeline: every stage saves and is CRIU-dumped, all
+# three GPUs are freed, then all stages are restored and the world resumes.
+#
+#   kubectl apply -f trainingmigration-all.yaml
+#   kubectl get trainingmigration,trainingcheckpoint,trainingrestore -n fluidcr-demo -w
+apiVersion: fluidcr.dcnlab.com/v1alpha1
+kind: TrainingMigration
+metadata:
+  name: mp-move-all
+  namespace: fluidcr-demo
+spec:
+  checkpoint:
+    selector:
+      matchLabels:
+        app: fluidcr-mp-sts
+    allRanks: true
+  restore: {}
+  # holdSeconds: 60

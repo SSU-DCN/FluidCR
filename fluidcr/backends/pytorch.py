@@ -205,7 +205,7 @@ def _resolve_epoch_range(args: tuple, filename: str, lineno: int) -> Optional[ra
     global _epoch_range_patch_consumed
     if _epoch_range_patch_consumed or _saved_epoch <= 0 or _epoch_site is None:
         return None
-    if lineno != _epoch_site[1] or _resolved_site_path(filename) != _epoch_site[0]:
+    if lineno != _epoch_site[1] or not _site_file_matches(filename, _epoch_site):
         return None
     try:
         values = [operator.index(a) for a in args]
@@ -229,6 +229,21 @@ def _resolve_epoch_range(args: tuple, filename: str, lineno: int) -> Optional[ra
     return range(new_start, stop, step)
 
 
+def _site_file_matches(filename: str, site: tuple) -> bool:
+    """True if *filename* is the file of the recorded epoch-loop *site*.
+
+    The resolved path alone is not stable across a migration: a script mounted
+    from a Kubernetes ConfigMap is a symlink into a ``..<timestamp>`` directory
+    that differs in every pod, so a worker restored into a new pod would never
+    match and silently restart its epoch loop at 0 while still skipping the
+    saved number of batches. The path the code was loaded from (the third
+    element, when recorded) is what stays the same.
+    """
+    if len(site) > 2 and site[2] and filename == site[2]:
+        return True
+    return _resolved_site_path(filename) == site[0]
+
+
 def _is_user_frame_file(filename: str) -> bool:
     if not filename or filename.startswith("<"):
         return False
@@ -250,7 +265,8 @@ def _discover_epoch_site() -> Optional[tuple]:
         if _is_user_frame_file(filename):
             site = enclosing_range_site(filename, frame.f_lineno)
             if site is not None:
-                return site
+                # (resolved path, line, path as loaded) -- see _site_file_matches.
+                return (site[0], site[1], filename)
         frame = frame.f_back
     return None
 
@@ -583,8 +599,8 @@ def _try_load_checkpoint() -> None:
         _steps_per_epoch = int(steps_per_epoch)
         _dataloader_skip = int(step_in_epoch)
         site = ckpt.get("epoch_site")
-        if site and len(site) == 2:
-            _epoch_site = (str(site[0]), int(site[1]))
+        if site and len(site) in (2, 3):
+            _epoch_site = (str(site[0]), int(site[1])) + tuple(str(x) for x in site[2:])
         log(f"Resuming from epoch {_saved_epoch} (step {step_in_epoch}/{steps_per_epoch})")
     elif step_counts:
         # step_counts are optimizer steps; multiply by gradient_accumulation_steps

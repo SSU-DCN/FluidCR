@@ -41,6 +41,7 @@ import re
 import signal
 import sys
 import time
+import weakref
 import types
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -71,8 +72,11 @@ _shell: Any = None
 _kernel: Any = None
 # Source of the cell being executed, None while the kernel is idle.
 _running_cell: Optional[str] = None
-# id(optimizer) -> its _fluidcr_step when the running cell started.
-_cell_base: Dict[int, int] = {}
+# optimizer -> its _fluidcr_step when the running cell started. Keyed by the
+# object, weakly: an id() key outlives an unreachable optimizer that the GC has
+# not collected yet, and a new optimizer reusing its address would inherit the
+# old base -- its cell steps, and the batch skip after a restore, come out wrong.
+_cell_base: "weakref.WeakKeyDictionary[Any, int]" = weakref.WeakKeyDictionary()
 # What the restored kernel needs to resume the interrupted cell.
 _rerun: Optional[Dict[str, Any]] = None
 # Restore summary, shown once in the output of the next cell.
@@ -208,7 +212,7 @@ def _pre_run_cell(info: Any) -> None:
     _running_cell = info.raw_cell
     _cell_base.clear()
     for opt in _live_optimizers():
-        _cell_base[id(opt)] = getattr(opt, "_fluidcr_step", 0)
+        _cell_base[opt] = getattr(opt, "_fluidcr_step", 0)
 
     pt = _pytorch()
     if pt is not None:
@@ -249,7 +253,7 @@ def _post_run_cell(result: Any) -> None:
 def _cell_progress(pt: Any) -> Dict[str, Any]:
     """Steps the running cell has done, in the form the epoch/batch skip needs."""
     steps = [
-        getattr(opt, "_fluidcr_step", 0) - _cell_base.get(id(opt), 0)
+        getattr(opt, "_fluidcr_step", 0) - _cell_base.get(opt, 0)
         for opt in _live_optimizers()
     ]
     # The optimizer that advanced most in this cell is the one its loop drives.
@@ -272,7 +276,7 @@ def _cell_progress(pt: Any) -> Dict[str, Any]:
 def _apply_progress(pt: Any, rerun: Dict[str, Any]) -> None:
     progress = rerun["progress"]
     for opt, cell_steps in rerun["optimizers"]:
-        _cell_base[id(opt)] = getattr(opt, "_fluidcr_step", 0) - cell_steps
+        _cell_base[opt] = getattr(opt, "_fluidcr_step", 0) - cell_steps
     pt._epoch_range_patch_consumed = False
     if "steps_per_epoch" in progress:
         pt._steps_per_epoch = int(progress["steps_per_epoch"])
@@ -630,7 +634,7 @@ def save() -> Dict[str, str]:
     cell_checkpoint = None
     if running is not None and pt is not None:
         for opt in _live_optimizers():
-            cell_steps[id(opt)] = getattr(opt, "_fluidcr_step", 0) - _cell_base.get(id(opt), 0)
+            cell_steps[id(opt)] = getattr(opt, "_fluidcr_step", 0) - _cell_base.get(opt, 0)
         progress = _cell_progress(pt)
         if "torch" in sys.modules and pt._scoped_optimizers():
             cell_checkpoint = pt._checkpoint_payload()

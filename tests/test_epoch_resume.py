@@ -285,3 +285,45 @@ def test_an_old_checkpoint_without_a_site_keeps_the_previous_behaviour(tmp_path,
     path = write_script(tmp_path, SHAPES["plain_for_range_n"][0])
     # no site recorded: only the old enumerate-in-the-loop pattern is patched, a plain for is not
     assert [e for e, _ in run(path)][0] == 0
+
+
+def test_a_restore_into_a_new_pod_resumes_a_configmap_mounted_script(tmp_path):
+    """The script path is a ConfigMap symlink whose target directory is renamed per pod.
+
+    kubelet mounts /workspace/train.py -> ..data/train.py -> ..<timestamp>/train.py, and the
+    timestamped directory differs in every pod. A worker restored into a new pod must still
+    find the recorded epoch loop; otherwise it skips the saved batches but restarts at epoch 0.
+    """
+    source, full = SHAPES["enumerate"]
+
+    def mount_configmap(stamp):
+        workspace = tmp_path / "workspace"
+        workspace.mkdir(exist_ok=True)
+        for old in workspace.iterdir():
+            if old.is_symlink() or old.is_file():
+                old.unlink()
+        real = workspace / stamp
+        real.mkdir()
+        (real / "train.py").write_text(source, encoding="utf-8")
+        (workspace / "..data").symlink_to(stamp)
+        (workspace / "train.py").symlink_to("..data/train.py")
+        return workspace / "train.py"
+
+    path = mount_configmap("..2026_11_06_03_00_00.111")
+    run(path)
+    site = pt._epoch_site
+    assert site is not None and site[2] == str(path)
+
+    # The checkpoint travels to a new pod: same script path, different target directory.
+    path = mount_configmap("..2026_11_06_03_10_00.222")
+    restore_as_a_new_process(site, 2, 3, 6)
+    resumed = run(path)
+    assert resumed == full[2 * 6 + 3:]
+
+
+def test_a_two_element_site_from_an_older_checkpoint_still_matches_by_resolved_path(tmp_path):
+    source, full = SHAPES["plain_for_range_n"]
+    path = write_script(tmp_path, source)
+    run(path)
+    restore_as_a_new_process(pt._epoch_site[:2], 1, 2, 6)
+    assert run(path) == full[1 * 6 + 2:]

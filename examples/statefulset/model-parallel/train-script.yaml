@@ -1,0 +1,239 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fluidcr-mp-train-script
+  namespace: fluidcr-demo
+data:
+  # ---------------------------------------------------------------------------
+  # train_pp.py -- pipeline (inter-layer model) parallel fine-tuning of a small
+  # causal LM, plain torch.distributed, zero FluidCR-specific code.
+  #
+  # Each rank holds a contiguous slice of the decoder layers; rank 0 also holds
+  # the token embedding, the last rank the final norm and the LM head.
+  # Activations go forward and their gradients backward over point-to-point
+  # NCCL send/recv on the default process group, GPipe-style: all micro-batches
+  # forward, then all backward in reverse, then one optimizer step per rank.
+  # ---------------------------------------------------------------------------
+  train_pp.py: |
+    import gc
+    import os
+    import sys
+    import time
+
+    import torch
+    import torch.distributed as dist
+    import torch.nn as nn
+    from torch.utils.data import DataLoader, Dataset, DistributedSampler
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from transformers.masking_utils import create_causal_mask
+
+    MODEL_DIR = os.environ.get("MP_MODEL_DIR", "/checkpoint/mp-assets/SmolLM2-135M")
+    DATA_FILE = os.environ.get("MP_DATA_FILE", "/checkpoint/mp-assets/data/tinyshakespeare.txt")
+    SEQ_LEN = int(os.environ.get("MP_SEQ_LEN", "256"))
+    BATCH_SIZE = int(os.environ.get("MP_BATCH_SIZE", "8"))
+    MICRO_BATCHES = int(os.environ.get("MP_MICRO_BATCHES", "4"))
+    NUM_EPOCHS = int(os.environ.get("MP_EPOCHS", "30"))
+    LR = float(os.environ.get("MP_LR", "2e-5"))
+    MAX_GRAD_NORM = float(os.environ.get("MP_MAX_GRAD_NORM", "1.0"))
+    LOG_EVERY = int(os.environ.get("MP_LOG_EVERY", "10"))
+    DATA_SEED = 1234
+
+
+    class TokenChunks(Dataset):
+        """Fixed-length windows over one tokenized corpus (no padding)."""
+
+        def __init__(self, ids, seq_len):
+            n = ids.numel() // seq_len
+            self.chunks = ids[: n * seq_len].view(n, seq_len)
+
+        def __len__(self):
+            return self.chunks.size(0)
+
+        def __getitem__(self, idx):
+            return self.chunks[idx]
+
+
+    def split_layers(num_layers, world_size):
+        """Contiguous [lo, hi) layer range per stage, remainder to the first stages."""
+        base, extra = divmod(num_layers, world_size)
+        bounds, lo = [], 0
+        for r in range(world_size):
+            hi = lo + base + (1 if r < extra else 0)
+            bounds.append((lo, hi))
+            lo = hi
+        return bounds
+
+
+    class PipelineStage(nn.Module):
+        """One pipeline stage cut out of a Llama-style *ForCausalLM model."""
+
+        def __init__(self, full, lo, hi, first, last):
+            super().__init__()
+            self.config = full.config
+            self.first = first
+            self.last = last
+            self.embed_tokens = full.model.embed_tokens if first else None
+            self.layers = nn.ModuleList(full.model.layers[lo:hi])
+            self.rotary_emb = full.model.rotary_emb
+            if last:
+                self.norm = full.model.norm
+                # The LM head is tied to the embedding in the checkpoint, but the
+                # two live on different ranks here, so the last stage gets its own
+                # copy and the pair is fine-tuned untied.
+                hidden, vocab = full.lm_head.weight.shape[1], full.lm_head.weight.shape[0]
+                self.lm_head = nn.Linear(hidden, vocab, bias=False)
+                with torch.no_grad():
+                    self.lm_head.weight.copy_(full.lm_head.weight)
+
+        def forward(self, x):
+            h = self.embed_tokens(x) if self.first else x
+            pos = torch.arange(h.size(1), device=h.device).unsqueeze(0)
+            mask = create_causal_mask(
+                config=self.config,
+                inputs_embeds=h,
+                attention_mask=None,
+                past_key_values=None,
+                position_ids=pos,
+            )
+            pe = self.rotary_emb(h, position_ids=pos)
+            for layer in self.layers:
+                h = layer(h, attention_mask=mask, position_embeddings=pe,
+                          position_ids=pos, use_cache=False)
+                if isinstance(h, tuple):
+                    h = h[0]
+            if self.last:
+                h = self.lm_head(self.norm(h))
+            return h
+
+
+    def clip_global_grad_norm(params, max_norm, device):
+        """Clip by the norm over ALL stages, not just this rank's slice."""
+        sq = torch.zeros(1, device=device, dtype=torch.float32)
+        for p in params:
+            if p.grad is not None:
+                sq += p.grad.detach().float().pow(2).sum()
+        dist.all_reduce(sq, op=dist.ReduceOp.SUM)
+        norm = sq.sqrt().item()
+        scale = max_norm / (norm + 1e-6)
+        if scale < 1.0:
+            for p in params:
+                if p.grad is not None:
+                    p.grad.mul_(scale)
+        return norm
+
+
+    def main():
+        t0 = time.time()
+        dist.init_process_group(backend="nccl")
+        rank = dist.get_rank()
+        world_size = dist.get_world_size()
+        local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+        torch.cuda.set_device(local_rank)
+        device = torch.device(f"cuda:{local_rank}")
+        first, last = rank == 0, rank == world_size - 1
+        prev_rank, next_rank = rank - 1, rank + 1
+        print(f"[Rank {rank}/{world_size}] process group up in {time.time() - t0:.1f}s "
+              f"on {torch.cuda.get_device_name(device)}", flush=True)
+
+        # ---- Data: identical, deterministic order on every rank ----
+        # Rank 0 consumes the input ids, the last rank the labels; both must see
+        # the same batch at the same step, so the order depends on (seed, epoch)
+        # only, never on RNG state that a restart could change.
+        tokenizer = AutoTokenizer.from_pretrained(MODEL_DIR)
+        with open(DATA_FILE, encoding="utf-8") as fh:
+            text = fh.read()
+        ids = torch.tensor(tokenizer(text)["input_ids"], dtype=torch.long)
+        dataset = TokenChunks(ids, SEQ_LEN)
+        sampler = DistributedSampler(dataset, num_replicas=1, rank=0, shuffle=True,
+                                     seed=DATA_SEED, drop_last=True)
+        dataloader = DataLoader(dataset, batch_size=BATCH_SIZE, sampler=sampler,
+                                drop_last=True, num_workers=0)
+
+        # ---- Model: load the full checkpoint, keep only this rank's stage ----
+        full = AutoModelForCausalLM.from_pretrained(
+            MODEL_DIR, dtype=torch.float32, attn_implementation="sdpa")
+        cfg = full.config
+        lo, hi = split_layers(cfg.num_hidden_layers, world_size)[rank]
+        stage = PipelineStage(full, lo, hi, first, last).to(device)
+        del full
+        gc.collect()
+        stage.train()
+        n_params = sum(p.numel() for p in stage.parameters())
+        print(f"[Rank {rank}] stage layers [{lo}, {hi}) of {cfg.num_hidden_layers}, "
+              f"embed={first} head={last}, {n_params / 1e6:.1f}M params", flush=True)
+
+        params = [p for p in stage.parameters() if p.requires_grad]
+        optimizer = torch.optim.AdamW(params, lr=LR, weight_decay=0.0)
+        loss_fn = nn.CrossEntropyLoss()
+
+        mb_size = BATCH_SIZE // MICRO_BATCHES
+        act_shape = (mb_size, SEQ_LEN, cfg.hidden_size)
+
+        def recv_from(src, shape):
+            buf = torch.empty(shape, device=device, dtype=torch.float32)
+            dist.recv(buf, src)
+            return buf
+
+        steps_per_epoch = len(dataloader)
+        print(f"[Rank {rank}] {len(dataset)} samples, {steps_per_epoch} steps/epoch, "
+              f"{MICRO_BATCHES} micro-batches of {mb_size}", flush=True)
+
+        t_log = time.time()
+        for epoch in range(NUM_EPOCHS):
+            sampler.set_epoch(epoch)
+            for step, batch in enumerate(dataloader):
+                micro = batch.chunk(MICRO_BATCHES)
+                inputs, outputs = [], []
+                loss_sum = 0.0
+
+                # Forward, every micro-batch.
+                for mb in micro:
+                    if first:
+                        x = mb.to(device, non_blocking=True)
+                    else:
+                        x = recv_from(prev_rank, act_shape).requires_grad_()
+                    y = stage(x)
+                    if last:
+                        labels = mb.to(device, non_blocking=True)
+                        loss = loss_fn(
+                            y[:, :-1].reshape(-1, y.size(-1)),
+                            labels[:, 1:].reshape(-1),
+                        ) / MICRO_BATCHES
+                        loss_sum += loss.item()
+                        outputs.append(loss)
+                    else:
+                        dist.send(y.detach().contiguous(), next_rank)
+                        outputs.append(y)
+                    inputs.append(x)
+
+                # Backward, reverse order.
+                for x, out in zip(reversed(inputs), reversed(outputs)):
+                    if last:
+                        out.backward()
+                    else:
+                        out.backward(recv_from(next_rank, out.shape))
+                    if not first:
+                        dist.send(x.grad.contiguous(), prev_rank)
+
+                grad_norm = clip_global_grad_norm(params, MAX_GRAD_NORM, device)
+                optimizer.step()
+                optimizer.zero_grad(set_to_none=True)
+
+                if step % LOG_EVERY == 0:
+                    dt = (time.time() - t_log) / LOG_EVERY
+                    t_log = time.time()
+                    gstep = epoch * steps_per_epoch + step
+                    msg = (f"[Rank {rank}] Epoch {epoch} | Step {step} | Global {gstep} | "
+                           f"batch_sum {int(batch.sum())} | grad_norm {grad_norm:.3f} | "
+                           f"{dt:.3f}s/step")
+                    if last:
+                        msg += f" | Loss {loss_sum:.4f}"
+                    print(msg, flush=True)
+
+        print(f"[Rank {rank}] Training completed.", flush=True)
+        dist.destroy_process_group()
+
+
+    if __name__ == "__main__":
+        main()
+        sys.exit(0)

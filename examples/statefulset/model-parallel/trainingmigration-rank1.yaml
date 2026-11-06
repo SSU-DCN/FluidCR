@@ -1,0 +1,22 @@
+# Partial migration of the middle pipeline stage (layers 10-19).
+#
+# Rank 1 saves its stage, frees its GPU and is CRIU-dumped; ranks 0 and 2 park
+# at the optimizer-step boundary with their stages resident in VRAM, then
+# rebuild the process group once rank 1 is restored. The send/recv pairs 0<->1
+# and 1<->2 are recreated lazily on the first step after the rebuild.
+#
+#   kubectl apply -f trainingmigration-rank1.yaml
+#   kubectl get trainingmigration,trainingcheckpoint,trainingrestore -n fluidcr-demo -w
+apiVersion: fluidcr.dcnlab.com/v1alpha1
+kind: TrainingMigration
+metadata:
+  name: mp-move-rank1
+  namespace: fluidcr-demo
+spec:
+  checkpoint:
+    selector:
+      matchLabels:
+        app: fluidcr-mp-sts
+    ranks: [1]
+  restore: {}
+  # holdSeconds: 60                # keep rank 1's GPU free for a minute

@@ -54,6 +54,7 @@ def _defaults() -> Dict[str, Any]:
         "last_snapshot_issue_seconds": 0.0,
         "last_checkpoint": None,  # kind, step, bytes, seconds, finished_at
         "last_by_kind": {},  # the same record, the most recent one of each kind
+        "frequency": None,  # the automatic interval's state (fluidcr.frequency)
         "updated_at": 0.0,
     }
 
@@ -181,6 +182,15 @@ def record_snapshot_issue(seconds: float) -> None:
     _update(change)
 
 
+def record_frequency(state: Dict[str, Any]) -> None:
+    """The automatic interval changed; *state* is what a new Worker resumes from."""
+
+    def change(c: Dict[str, Any]) -> None:
+        c["frequency"] = dict(state)
+
+    _update(change)
+
+
 def record_snapshot_wait(seconds: float) -> None:
     """The training thread waited for snapshot copies before an optimizer step."""
 
@@ -290,6 +300,21 @@ def render(snapshot: Dict[str, Any], counters: Optional[Dict[str, Any]] = None) 
     out.family("fluidcr_last_checkpoint_timestamp_seconds", "gauge", "Unix time the most recent checkpoint of each kind finished; 0 when none yet.")
     for kind in KINDS:
         out.sample("fluidcr_last_checkpoint_timestamp_seconds", (by_kind.get(kind) or {}).get("finished_at", 0.0), kind=kind)
+
+    freq = c.get("frequency") if isinstance(c.get("frequency"), dict) else {}
+    out.family("fluidcr_checkpoint_interval_steps", "gauge", "The two-phase checkpoint interval in steps; the chosen one in auto mode, else the setting; 0 while profiling or when periodic checkpoints are off.")
+    if freq.get("interval"):
+        out.sample("fluidcr_checkpoint_interval_steps", int(freq["interval"]))
+    else:
+        setting = os.environ.get("FLUIDCR_CHECKPOINT_INTERVAL", "0").strip().lower()
+        out.sample("fluidcr_checkpoint_interval_steps", int(setting) if setting.isdigit() else 0)
+    out.family("fluidcr_checkpoint_overhead_ratio", "gauge", "Training time lost to checkpointing over the policy's window, as a fraction (auto mode).")
+    out.sample("fluidcr_checkpoint_overhead_ratio", float(freq.get("overhead") or 0.0))
+    out.family("fluidcr_checkpoint_interval_changes_total", "counter", "Times the automatic interval was set, by reason.")
+    from fluidcr import frequency as _frequency
+
+    for reason in _frequency.REASONS:
+        out.sample("fluidcr_checkpoint_interval_changes_total", int((freq.get("changes") or {}).get(reason, 0)), reason=reason)
 
     out.family("fluidcr_info", "gauge", "Checkpoint settings of this pod.")
     out.sample(

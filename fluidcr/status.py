@@ -98,6 +98,17 @@ _last_stage: Optional[str] = None
 _last_detail: str = ""
 _last_write: float = 0.0
 _warned = False
+# Fields other modules add to every note (the checkpoint-frequency policy).
+_extra: Dict[str, Any] = {}
+
+
+def set_extra(key: str, value: Any) -> None:
+    """Add *key* to every note written from now on (None removes it)."""
+    with _lock:
+        if value is None:
+            _extra.pop(key, None)
+        else:
+            _extra[key] = value
 
 # Stages owned by a background thread while the training loop goes on. The
 # loop must not overwrite them with ``training``; it only refreshes the step,
@@ -141,6 +152,7 @@ def report(stage: str, step: Optional[int] = None, detail: str = "", path: Optio
     }
     target = path or note_path()
     with _lock:
+        note.update(_extra)
         try:
             _write_atomic(target, note)
             _last_stage = stage
@@ -245,6 +257,7 @@ def worker_fields(note: Optional[Dict[str, Any]]) -> Dict[str, Any]:
             "worker_stage_age_seconds": None,
             "worker_stage_detail": "",
             "worker_note_pid": None,
+            "worker_frequency": None,
         }
     since = note.get("since")
     age = max(0.0, time.time() - float(since)) if isinstance(since, (int, float)) else None
@@ -254,6 +267,7 @@ def worker_fields(note: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         "worker_stage_age_seconds": age,
         "worker_stage_detail": note.get("detail") or "",
         "worker_note_pid": note.get("pid"),
+        "worker_frequency": note.get("frequency"),
     }
 
 

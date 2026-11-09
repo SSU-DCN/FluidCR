@@ -38,7 +38,9 @@ comes back finds the last persisted step and skips forward to it.
 Triggers:
 
 * ``FLUIDCR_CHECKPOINT_INTERVAL=N`` -- every N optimizer steps (0, the default,
-  disables the periodic checkpoint).
+  disables the periodic checkpoint). ``auto`` lets the payload choose and
+  adapt the interval from its own step and checkpoint times
+  (``fluidcr.frequency``).
 * ``SIGUSR2`` -- one checkpoint at the next step boundary; ``fluidcr-ctrl
   snapshot`` and ``POST /snapshot`` send it to the registered Worker.
 
@@ -58,13 +60,16 @@ import threading
 import time
 from typing import Any, Dict, List, Optional
 
+from fluidcr import frequency as _frequency
 from fluidcr._config import CHECKPOINT_PATH, log, warn
 
 # ---------------------------------------------------------------------------
 # Settings, read once at import. Tests override the module attributes.
 # ---------------------------------------------------------------------------
 
-INTERVAL: int = int(os.environ.get("FLUIDCR_CHECKPOINT_INTERVAL", "0") or 0)
+_interval_env = os.environ.get("FLUIDCR_CHECKPOINT_INTERVAL", "0").strip().lower()
+AUTO: bool = _interval_env == "auto"
+INTERVAL: int = 0 if AUTO else int(_interval_env or 0)
 MODE: str = os.environ.get("FLUIDCR_CHECKPOINT_MODE", "two-phase").strip().lower()
 SNAPSHOT_DEVICE: str = os.environ.get("FLUIDCR_SNAPSHOT_DEVICE", "cpu").strip().lower()
 
@@ -84,6 +89,7 @@ _pending_event: Any = None            # CUDA event recorded after the last copie
 _pending_step: int = -1               # step the pending snapshot belongs to
 _persist_thread: Optional[threading.Thread] = None
 _warned_no_persistent: bool = False
+_auto_checked: bool = False
 
 
 def request_snapshot() -> None:
@@ -93,7 +99,7 @@ def request_snapshot() -> None:
 
 def enabled() -> bool:
     """True when anything can trigger a checkpoint-and-continue."""
-    return INTERVAL > 0 or _requested.is_set()
+    return INTERVAL > 0 or AUTO or _requested.is_set()
 
 
 def _torch():
@@ -124,7 +130,13 @@ def after_step(opt: Any, step: int) -> None:
         return
     if not _is_first_optimizer(opt):
         return
-    due = INTERVAL > 0 and step > 0 and step % INTERVAL == 0
+    if AUTO:
+        _check_auto_allowed()
+    if AUTO:
+        _frequency.observe_step(step)
+        due = _frequency.due(step)
+    else:
+        due = INTERVAL > 0 and step > 0 and step % INTERVAL == 0
     on_demand = _requested.is_set()
     if not due and not on_demand:
         return
@@ -143,6 +155,26 @@ def after_step(opt: Any, step: int) -> None:
         except ImportError:
             pass
     checkpoint(step, reason="interval" if due else "request")
+
+
+def _check_auto_allowed() -> None:
+    """The automatic interval is single-GPU only: every rank must save at one step."""
+    global _auto_checked, AUTO
+    if _auto_checked:
+        return
+    _auto_checked = True
+    try:
+        import fluidcr
+
+        if fluidcr.distributed_checkpoint_enabled():
+            warn(
+                "FLUIDCR_CHECKPOINT_INTERVAL=auto is ignored in distributed mode; "
+                "every rank must checkpoint at the same step, so set a number"
+            )
+            AUTO = False
+            _frequency.AUTO = False
+    except ImportError:
+        pass
 
 
 def _is_first_optimizer(opt: Any) -> bool:
@@ -187,6 +219,7 @@ def checkpoint(step: int, reason: str = "request") -> None:
     from fluidcr import metrics as _metrics
 
     _metrics.record_snapshot_issue(issue)
+    _frequency.begin_checkpoint(step, waited, issue)
 
     event = _pending_event
     thread = threading.Thread(
@@ -194,7 +227,10 @@ def checkpoint(step: int, reason: str = "request") -> None:
     )
     global _persist_thread
     _persist_thread = thread
-    _status.report("persist", step, f"writing checkpoint #{number}, {_buffer_bytes / 1e6:.0f} MB, in the background")
+    _status.report(
+        "persist", step,
+        f"writing checkpoint #{number}, {_buffer_bytes / 1e6:.0f} MB, in the background" + _frequency.note_suffix(),
+    )
     thread.start()
 
 
@@ -215,6 +251,8 @@ def _sync_checkpoint(step: int, number: int) -> None:
     from fluidcr import metrics as _metrics
 
     _metrics.record_sync(step, size, elapsed)
+    _frequency.begin_checkpoint(step, 0.0, elapsed)
+    _frequency.finish_checkpoint(step, 0.0)
     _status.report("training", step)
 
 
@@ -334,6 +372,7 @@ def _wait_snapshot_copies(where: str) -> float:
     from fluidcr import metrics as _metrics
 
     _metrics.record_snapshot_wait(waited)
+    _frequency.copy_wait(waited)
     return waited
 
 
@@ -359,6 +398,7 @@ def _persist(payload: Dict[str, Any], step: int, number: int, event: Any) -> Non
             f"(copies done after {copied - t0:.3f} s, write {done - copied:.3f} s)"
         )
         _metrics.record_persist(step, size, copied - t0, done - copied, done - t0)
+        _frequency.finish_checkpoint(step, done - t0)
     except Exception as exc:  # never take the training thread down from here
         warn(f"persist of checkpoint #{number} (step {step}) failed: {exc}")
     finally:
@@ -456,6 +496,7 @@ def stats() -> Dict[str, Any]:
         "buffer_bytes": _buffer_bytes,
         "persist_in_flight": bool(_persist_thread and _persist_thread.is_alive()),
         "mode": MODE,
-        "interval": INTERVAL,
+        "interval": _frequency.interval() if AUTO else INTERVAL,
+        "auto": AUTO,
         "snapshot_device": SNAPSHOT_DEVICE,
     }

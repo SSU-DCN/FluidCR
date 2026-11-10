@@ -309,6 +309,12 @@ dump. See "Declined checkpoints" in [../notebook/README.md](../notebook/README.m
 [checkpoint-pod-jupyter-notebook-eg.sh](checkpoint-pod-jupyter-notebook-eg.sh)
 runs this step and the kubelet call below, and dumps only on success.
 
+Chạy script một mình, không gọi `fluidcr-ctrl checkpoint` tay trước. Kernel đã
+park thì lần gọi thứ hai không còn worker nào, in `No GPU-using workers
+detected` và exit 1, script dừng trước bước curl (chưa có tar). Kiểm tra bằng
+`fluidcr-ctrl status`: `workers: []`, `gpu_holders: []` và có `locks` là đã
+park, an toàn để dump; chỉ cần chạy bước curl bên dưới.
+
 Cell đang chạy in ra:
 
 ```
@@ -336,6 +342,18 @@ curl -sk -XPOST -H "Authorization: Bearer $TOKEN" \
 
 Chỉ checkpoint sau khi đã park: dump lấy lúc kernel đang giữ GPU sẽ không
 restore được.
+
+Dump xong, pod nguồn vẫn park: không có gì tự resume, notebook không chạy được
+cho tới khi kernel quay lại theo một trong hai đường:
+
+- checkpoint rồi chạy tiếp: `fluidcr-ctrl resume --all` ngay trên pod nguồn
+  (bỏ qua bước 5). Launcher spawn kernel mới, nạp lại namespace từ memfd.
+- migration: restore sang pod mới (bước 5) rồi resume ở đó. Không resume pod
+  nguồn, nếu không hai kernel cùng báo về gateway.
+
+Phải resume trong vòng 900 s kể từ lúc kernel thoát (`ATTACH_LAUNCH_TIMEOUT`
+trong [lab/attach_kernel.py](lab/attach_kernel.py)); quá hạn thì Lab đánh dấu
+kernel chết, xem "Lưu ý".
 
 ### 5. Restore
 
@@ -399,8 +417,20 @@ cần.
 
 ## Lưu ý
 
-- Nút "Restart kernel" trong Lab làm kernel thoát bình thường; launcher coi là
-  đã xong, pod kết thúc (`restartPolicy: Never`). Phải tạo lại pod kernel.
+- Nút "Restart kernel" trong Lab, khi Lab đang nối với kernel sống, làm kernel
+  thoát bình thường; launcher coi là đã xong, pod kết thúc
+  (`restartPolicy: Never`). Phải tạo lại pod kernel.
+- Kernel vắng quá 900 s (park chưa resume, pod bị xoá, restore chậm) thì lần
+  launch của Lab thất bại và kernel trong Lab bị đánh dấu chết vĩnh viễn. Kernel
+  quay lại sau đó vẫn báo về gateway (`[attach] kernel ... pid ...`) và đã nạp
+  biến (`Notebook restored: N variable(s)` trong log pod `k`), nhưng Lab không
+  nối lại: notebook không thấy biến, log gateway lặp `500 GET
+  /api/kernels/<id>/channels ... no live kernel has reported to 0.0.0.0:8877
+  yet` vài ms mỗi lần. Gỡ bằng Kernel → Restart Kernel: lúc này provisioner
+  không còn kernel nên Lab không gửi `shutdown_request`, chỉ launch lại và nối
+  vào kernel đang sống. Cell bị dừng vẫn chạy lại được như bước 7.
+- `notebook.yaml` tạo kernel mới, không mang biến cũ; khôi phục từ tar thì
+  dùng `restore-notebook.yaml`.
 - Gateway khởi động lại (pod mới) thì mất connection info đã nhận; kernel chỉ
   gửi lại khi khởi động hoặc sau resume. Khi đó tạo lại pod kernel.
 - Bật lại `checkpoint-backup-controller` thì phải bỏ label `component: kernel`

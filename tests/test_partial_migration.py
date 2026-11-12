@@ -229,6 +229,7 @@ def test_no_action_when_trigger_absent(tmp_path, monkeypatch):
     monkeypatch.setenv("FLUIDCR_CHECKPOINT_DIR", str(tmp_path))
     monkeypatch.setattr(dist, "is_available", lambda: True)
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda *a, **k: 2)
     # Trigger did NOT fire: all_reduce(MAX) returns not-pending.
     monkeypatch.setattr(be, "_coordinate_checkpoint_request", lambda device, requested: False)
 

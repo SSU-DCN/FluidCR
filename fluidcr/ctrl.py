@@ -161,6 +161,24 @@ def _pid_uses_gpu(pid: int) -> bool:
     return False
 
 
+def _tree_uses_gpu(pid: int) -> bool:
+    """True when *pid* or any process below it holds the GPU.
+
+    A Ray driver never touches the GPU itself: its training workers are forked
+    by the raylet it started, so they sit below it in the process tree.
+    """
+    if _pid_uses_gpu(pid):
+        return True
+    return any(_gpu.holds_gpu(child) for child in _gpu.descendants(pid))
+
+
+def _is_ray_driver(pid: int) -> bool:
+    """True when *pid* is a Ray driver; its training workers may run in other pods."""
+    from fluidcr import ray_integration
+
+    return ray_integration.is_ray_driver_pid(pid)
+
+
 def _is_notebook_worker(pid: int) -> bool:
     """True when *pid* is a Jupyter kernel run in FluidCR notebook mode.
 
@@ -380,7 +398,11 @@ def checkpoint_ranks(targets) -> Dict[int, str]:
     workers = registered_worker_pids()
     results: Dict[int, str] = {}
     for launcher_pid, worker_pid in workers.items():
-        if not _pid_uses_gpu(worker_pid) and not _is_notebook_worker(worker_pid):
+        if (
+            not _tree_uses_gpu(worker_pid)
+            and not _is_notebook_worker(worker_pid)
+            and not _is_ray_driver(worker_pid)
+        ):
             results[worker_pid] = "skipped-no-gpu"
             continue
         _clear_refusal(launcher_pid)
@@ -633,7 +655,7 @@ def status_snapshot() -> Dict:
     workers: List[Dict] = []
     gpu_workers_alive = 0
     for launcher_pid, worker_pid in sorted(registered_worker_pids().items()):
-        uses_gpu = _pid_uses_gpu(worker_pid)
+        uses_gpu = _tree_uses_gpu(worker_pid)
         if uses_gpu:
             gpu_workers_alive += 1
         workers.append(
@@ -662,6 +684,17 @@ def status_snapshot() -> Dict:
             except (KeyError, TypeError, ValueError):
                 own_step = None
 
+    # A Ray driver saves nothing itself: its training workers save one file
+    # per rank under <checkpoint dir>/ray/. The job's step is the lowest one.
+    ray_steps: Dict[str, int] = {}
+    if own_dir:
+        ray_steps = world_checkpoint_steps(os.path.join(own_dir, "ray"))
+    if own_step is None and ray_steps:
+        own_step = min(ray_steps.values())
+        own_meta = read_checkpoint_meta(
+            os.path.join(own_dir, "ray", min(ray_steps, key=ray_steps.get), "latest.pt")
+        )
+
     return {
         "checkpoint_dir": own_dir,
         "own_lock": bool(own_dir) and os.path.exists(os.path.join(own_dir, "lock")),
@@ -684,6 +717,7 @@ def status_snapshot() -> Dict:
         "own_global_step": own_step,
         "own_checkpoint_saved_at": (own_meta or {}).get("saved_at"),
         "checkpoint_steps": world_checkpoint_steps(),
+        "ray_rank_steps": ray_steps,
     }
 
 

@@ -1,0 +1,65 @@
+# Plain Ray Core script: one @ray.remote GPU task runs an ordinary PyTorch
+# loop on fake data, no Ray Train. It holds no FluidCR code: the pod runs it
+# under fluidcr-launcher, which makes it the Ray driver; FluidCR in the task's
+# worker process saves and restores the model, optimizer and data position.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fluidcr-ray-core-script
+  namespace: fluidcr-demo
+data:
+  train.py: |
+    import os
+    import socket
+    import time
+
+    import ray
+    import torch
+    import torch.nn as nn
+    from torch.utils.data import DataLoader, TensorDataset
+
+    EPOCHS = int(os.environ.get("EPOCHS", "50"))
+    BATCH_SIZE = int(os.environ.get("BATCH_SIZE", "32"))
+    STEP_DELAY = float(os.environ.get("STEP_DELAY", "0.1"))
+
+
+    @ray.remote(num_gpus=1)
+    def train(epochs, batch_size, step_delay):
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        name = torch.cuda.get_device_name() if device.type == "cuda" else "cpu"
+        print(f"task on {socket.gethostname()} ({name})", flush=True)
+
+        g = torch.Generator().manual_seed(0)
+        idx = torch.arange(4096)
+        data = TensorDataset(torch.randn(4096, 256, generator=g), idx % 10, idx)
+        loader = DataLoader(data, batch_size=batch_size, shuffle=False)
+
+        model = nn.Sequential(
+            nn.Linear(256, 1024), nn.ReLU(),
+            nn.Linear(1024, 1024), nn.ReLU(),
+            nn.Linear(1024, 10),
+        ).to(device)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        loss_fn = nn.CrossEntropyLoss()
+
+        for epoch in range(epochs):
+            for step, (x, y, i) in enumerate(loader):
+                x, y = x.to(device), y.to(device)
+                loss = loss_fn(model(x), y)
+                optimizer.zero_grad()
+                loss.backward()
+                optimizer.step()
+                if step % 10 == 0:
+                    print(
+                        f"Epoch {epoch} | Step {step}/{len(loader)} | "
+                        f"Loss {loss.item():.4f} | batch_sum {int(i.sum())}",
+                        flush=True,
+                    )
+                time.sleep(step_delay)
+        return loss.item()
+
+
+    if __name__ == "__main__":
+        ray.init()
+        loss = ray.get(train.remote(EPOCHS, BATCH_SIZE, STEP_DELAY))
+        print(f"Training finished: loss {loss:.4f}", flush=True)

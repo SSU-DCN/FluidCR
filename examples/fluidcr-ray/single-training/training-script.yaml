@@ -1,0 +1,89 @@
+# Plain Ray Train V2 script (TorchTrainer, one GPU worker, fake data). It holds
+# no FluidCR code: the pod runs it under fluidcr-launcher, which makes it the
+# Ray driver and lets FluidCR reach the Ray Train worker that owns the model.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fluidcr-ray-single-script
+  namespace: fluidcr-demo
+data:
+  train.py: |
+    import os
+    import socket
+    import time
+
+    import ray
+    import ray.train
+    import ray.train.torch
+    import torch
+    import torch.nn as nn
+    from ray.train import RunConfig, ScalingConfig
+    from ray.train.torch import TorchTrainer
+    from torch.utils.data import DataLoader, TensorDataset
+
+    NUM_WORKERS = int(os.environ.get("NUM_WORKERS", "1"))
+    USE_GPU = os.environ.get("USE_GPU", "1") == "1"
+    EPOCHS = int(os.environ.get("EPOCHS", "30"))
+    BATCH_SIZE = int(os.environ.get("BATCH_SIZE", "32"))
+    STEP_DELAY = float(os.environ.get("STEP_DELAY", "0.1"))
+    # Must be shared by every node when the workers run in more than one pod.
+    STORAGE_PATH = os.environ.get("STORAGE_PATH", "/tmp/ray-results")
+
+
+    def fake_data(size=4096, dim=256, classes=10):
+        """Random classification samples; the third tensor is the sample index."""
+        g = torch.Generator().manual_seed(0)
+        idx = torch.arange(size)
+        return TensorDataset(torch.randn(size, dim, generator=g), idx % classes, idx)
+
+
+    def train_func(config):
+        ctx = ray.train.get_context()
+        rank, world = ctx.get_world_rank(), ctx.get_world_size()
+        device = torch.cuda.get_device_name() if torch.cuda.is_available() else "cpu"
+        print(f"[rank {rank}/{world}] on {socket.gethostname()} ({device})", flush=True)
+
+        loader = DataLoader(fake_data(), batch_size=config["batch_size"], shuffle=False)
+        loader = ray.train.torch.prepare_data_loader(loader)
+
+        model = nn.Sequential(
+            nn.Linear(256, 1024), nn.ReLU(),
+            nn.Linear(1024, 1024), nn.ReLU(),
+            nn.Linear(1024, 10),
+        )
+        model = ray.train.torch.prepare_model(model)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        loss_fn = nn.CrossEntropyLoss()
+
+        for epoch in range(config["epochs"]):
+            if world > 1:
+                loader.sampler.set_epoch(epoch)
+            for step, (x, y, idx) in enumerate(loader):
+                loss = loss_fn(model(x), y)
+                optimizer.zero_grad()
+                loss.backward()
+                optimizer.step()
+                if step % 10 == 0:
+                    print(
+                        f"[rank {rank}/{world}] Epoch {epoch} | Step {step}/{len(loader)} | "
+                        f"Loss {loss.item():.4f} | batch_sum {int(idx.sum())}",
+                        flush=True,
+                    )
+                time.sleep(config["step_delay"])
+            ray.train.report({"epoch": epoch, "loss": loss.item()})
+
+
+    if __name__ == "__main__":
+        ray.init()
+        trainer = TorchTrainer(
+            train_func,
+            train_loop_config={
+                "epochs": EPOCHS,
+                "batch_size": BATCH_SIZE,
+                "step_delay": STEP_DELAY,
+            },
+            scaling_config=ScalingConfig(num_workers=NUM_WORKERS, use_gpu=USE_GPU),
+            run_config=RunConfig(name="fluidcr-ray", storage_path=STORAGE_PATH),
+        )
+        result = trainer.fit()
+        print(f"Training finished: {result.metrics}", flush=True)

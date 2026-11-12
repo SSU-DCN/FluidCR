@@ -1,0 +1,42 @@
+# Plain RLlib script (new API stack): PPO on CartPole-v1 with two env runners
+# and one learner on the GPU, driven by `algo.train()` in a range() loop. It
+# holds no FluidCR code: under fluidcr-launcher, FluidCR saves the algorithm
+# with RLlib's own checkpoint between two iterations and, on resume, restores
+# it and continues the loop at the saved iteration.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fluidcr-ray-rllib-script
+  namespace: fluidcr-demo
+data:
+  train.py: |
+    import os
+
+    import ray
+    from ray.rllib.algorithms.ppo import PPOConfig
+
+    ITERATIONS = int(os.environ.get("ITERATIONS", "200"))
+    NUM_LEARNERS = int(os.environ.get("NUM_LEARNERS", "1"))
+    GPUS_PER_LEARNER = float(os.environ.get("GPUS_PER_LEARNER", "1"))
+    NUM_ENV_RUNNERS = int(os.environ.get("NUM_ENV_RUNNERS", "2"))
+
+    if __name__ == "__main__":
+        ray.init()
+        config = (
+            PPOConfig()
+            .environment("CartPole-v1")
+            .env_runners(num_env_runners=NUM_ENV_RUNNERS)
+            .learners(num_learners=NUM_LEARNERS, num_gpus_per_learner=GPUS_PER_LEARNER)
+            .training(lr=3e-4, train_batch_size_per_learner=2000, num_epochs=6, minibatch_size=250)
+        )
+        algo = config.build_algo()
+        for i in range(ITERATIONS):
+            result = algo.train()
+            runners = result.get("env_runners", {})
+            print(
+                f"Iter {algo.iteration} | loop {i} | return {runners.get('episode_return_mean', float('nan')):.1f} "
+                f"| env steps {result.get('num_env_steps_sampled_lifetime')}",
+                flush=True,
+            )
+        algo.stop()
+        print("Training finished", flush=True)

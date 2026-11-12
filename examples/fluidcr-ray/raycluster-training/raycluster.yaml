@@ -1,0 +1,225 @@
+# Ray Train V2 DDP on a KubeRay RayCluster with FluidCR. The head pod (CPU
+# only) starts Ray and then runs the training script as the Ray driver under
+# fluidcr-launcher; the GPU workers run in the worker pods, one GPU each.
+#
+# The driver hands FluidCR to every worker of its job through the job's
+# runtime_env, so the worker pods only install the wheel. On a checkpoint every
+# rank saves to /checkpoint/fluidcr-ray/raycluster/job/ray/rank<N>/ and exits,
+# freeing its GPU, and the driver parks at its lock. Worker pods are then
+# stateless: delete, move or resize them, resume, and the ranks continue from
+# their files on whichever GPUs the cluster now has (see migrate.sh).
+#
+#   kubectl apply -f resource-claim-template-v100.yaml -f resource-claim-template-5090.yaml \
+#                 -f training-script.yaml -f raycluster.yaml
+#   ./migrate.sh 1 1        # park, move one rank from a V100 to the RTX 5090, resume
+apiVersion: ray.io/v1
+kind: RayCluster
+metadata:
+  name: fluidcr-ray-cluster
+  namespace: fluidcr-demo
+spec:
+  rayVersion: "2.50.1"
+  headGroupSpec:
+    rayStartParams:
+      # Room for the Ray Train controller; no GPU, so no training worker lands here.
+      num-cpus: "2"
+      dashboard-host: "0.0.0.0"
+    template:
+      metadata:
+        annotations:
+          # Run our command instead of KubeRay's; its `ray start` line is in
+          # $KUBERAY_GEN_RAY_START_CMD.
+          ray.io/overwrite-container-cmd: "true"
+      spec:
+        nodeSelector:
+          kubernetes.io/hostname: gpu-1
+        containers:
+          - name: ray-head
+            image: 192.168.40.246:30080/anhvt/raytrain_base:v8
+            imagePullPolicy: IfNotPresent
+            command: ["/bin/bash", "-c"]
+            args:
+              - |
+                set -e
+                pip install -q --no-index --no-deps --force-reinstall /checkpoint/fluidcr-ray/dist/fluidcr-*.whl
+                # Start the head without --block, then make the driver the
+                # container's main process.
+                eval "${KUBERAY_GEN_RAY_START_CMD//--block/}"
+                exec fluidcr-launcher --debug python -u /workspace/train.py
+            env:
+              - name: RAY_TRAIN_V2_ENABLED
+                value: "1"
+              - name: RAY_USAGE_STATS_ENABLED
+                value: "0"
+              - name: RAY_DEDUP_LOGS
+                value: "0"
+              - name: NUM_WORKERS
+                value: "2"
+              - name: USE_GPU
+                value: "1"
+              - name: EPOCHS
+                value: "200"
+              - name: STORAGE_PATH
+                value: /checkpoint/fluidcr-ray/raycluster/ray-results
+              # Handed to the workers by the driver; the lock stays in job/.
+              - name: FLUIDCR_CHECKPOINT_DIR
+                value: /checkpoint/fluidcr-ray/raycluster
+              - name: FLUIDCR_CHECKPOINT_PATH
+                value: /checkpoint/fluidcr-ray/raycluster/job/latest.pt
+              - name: FLUIDCR_REGISTRY_DIR
+                value: /tmp/fluidcr-workers
+            ports:
+              - name: gcs
+                containerPort: 6379
+              - name: dashboard
+                containerPort: 8265
+              - name: client
+                containerPort: 10001
+              - name: fluidcr-ctrl
+                containerPort: 8298
+            resources:
+              requests:
+                cpu: "2"
+                memory: 8Gi
+              limits:
+                cpu: "4"
+                memory: 8Gi
+            volumeMounts:
+              - name: workspace
+                mountPath: /workspace
+              - name: checkpoint
+                mountPath: /checkpoint
+              - name: dshm
+                mountPath: /dev/shm
+        volumes:
+          - name: workspace
+            configMap:
+              name: fluidcr-ray-cluster-script
+          - name: checkpoint
+            persistentVolumeClaim:
+              claimName: fluidcr-checkpoint-shared
+          - name: dshm
+            emptyDir:
+              medium: Memory
+              sizeLimit: 2Gi
+  workerGroupSpecs:
+    - groupName: v100
+      replicas: 2
+      minReplicas: 0
+      maxReplicas: 4
+      rayStartParams: {}
+      template:
+        metadata:
+          annotations:
+            ray.io/overwrite-container-cmd: "true"
+        spec:
+          nodeSelector:
+            kubernetes.io/hostname: gpu-1
+          resourceClaims:
+            - name: gpu
+              resourceClaimTemplateName: fluidcr-ray-cluster-gpu-v100
+          containers:
+            - name: ray-worker
+              image: 192.168.40.246:30080/anhvt/raytrain_base:v8
+              imagePullPolicy: IfNotPresent
+              command: ["/bin/bash", "-c"]
+              args:
+                - |
+                  set -e
+                  # FluidCR must be importable here; the driver points the
+                  # job's workers at it.
+                  pip install -q --no-index --no-deps --force-reinstall /checkpoint/fluidcr-ray/dist/fluidcr-*.whl
+                  eval "$KUBERAY_GEN_RAY_START_CMD"
+              env:
+                - name: RAY_USAGE_STATS_ENABLED
+                  value: "0"
+                - name: OMP_NUM_THREADS
+                  value: "1"
+                # HAMi-core's cuMemCreate hook crashes on NCCL's host-memory
+                # cuMem buffers (SIGSEGV in libvgpu.so).
+                - name: NCCL_CUMEM_HOST_ENABLE
+                  value: "0"
+                - name: NCCL_SOCKET_IFNAME
+                  value: eth0
+                - name: NCCL_IB_DISABLE
+                  value: "1"
+              resources:
+                requests:
+                  cpu: "2"
+                  memory: 16Gi
+                limits:
+                  cpu: "4"
+                  memory: 16Gi
+                claims:
+                  - name: gpu
+              volumeMounts:
+                - name: checkpoint
+                  mountPath: /checkpoint
+                - name: dshm
+                  mountPath: /dev/shm
+          volumes:
+            - name: checkpoint
+              persistentVolumeClaim:
+                claimName: fluidcr-checkpoint-shared
+            - name: dshm
+              emptyDir:
+                medium: Memory
+                sizeLimit: 4Gi
+    - groupName: rtx5090
+      replicas: 0
+      minReplicas: 0
+      maxReplicas: 1
+      rayStartParams: {}
+      template:
+        metadata:
+          annotations:
+            ray.io/overwrite-container-cmd: "true"
+        spec:
+          nodeSelector:
+            kubernetes.io/hostname: gpu-3
+          resourceClaims:
+            - name: gpu
+              resourceClaimTemplateName: fluidcr-ray-cluster-gpu-5090
+          containers:
+            - name: ray-worker
+              image: 192.168.40.246:30080/anhvt/raytrain_base:v8
+              imagePullPolicy: IfNotPresent
+              command: ["/bin/bash", "-c"]
+              args:
+                - |
+                  set -e
+                  pip install -q --no-index --no-deps --force-reinstall /checkpoint/fluidcr-ray/dist/fluidcr-*.whl
+                  eval "$KUBERAY_GEN_RAY_START_CMD"
+              env:
+                - name: RAY_USAGE_STATS_ENABLED
+                  value: "0"
+                - name: OMP_NUM_THREADS
+                  value: "1"
+                - name: NCCL_CUMEM_HOST_ENABLE
+                  value: "0"
+                - name: NCCL_SOCKET_IFNAME
+                  value: eth0
+                - name: NCCL_IB_DISABLE
+                  value: "1"
+              resources:
+                requests:
+                  cpu: "2"
+                  memory: 16Gi
+                limits:
+                  cpu: "4"
+                  memory: 16Gi
+                claims:
+                  - name: gpu
+              volumeMounts:
+                - name: checkpoint
+                  mountPath: /checkpoint
+                - name: dshm
+                  mountPath: /dev/shm
+          volumes:
+            - name: checkpoint
+              persistentVolumeClaim:
+                claimName: fluidcr-checkpoint-shared
+            - name: dshm
+              emptyDir:
+                medium: Memory
+                sizeLimit: 4Gi

@@ -16,11 +16,11 @@ import weakref
 from typing import Any, Dict, List, Optional, Set
 
 from fluidcr._config import (
-    CHECKPOINT_PATH,
     RESUME_FD_ENV,
     SAVE_FD_ENV,
     inherited_fd,
     log,
+    checkpoint_path,
     open_checkpoint,
     release_checkpoint_handover,
     warn,
@@ -242,6 +242,32 @@ def _site_file_matches(filename: str, site: tuple) -> bool:
     if len(site) > 2 and site[2] and filename == site[2]:
         return True
     return _resolved_site_path(filename) == site[0]
+
+
+def _site_is_range_loop(site: tuple) -> bool:
+    """True unless the current source shows *site* is not a ``for ... in range()`` line.
+
+    Unreadable source gives the benefit of the doubt.
+    """
+    import linecache
+    from pathlib import Path
+
+    from fluidcr._ast_scan import _range_loop_spans
+
+    for name in ([site[2]] if len(site) > 2 and site[2] else []) + [site[0]]:
+        if os.path.exists(name):
+            source = None
+        else:
+            lines = linecache.getlines(name)
+            if not lines:
+                continue
+            source = "".join(lines)
+        try:
+            spans = _range_loop_spans(Path(name).resolve(), source)
+        except (OSError, ValueError):
+            continue
+        return any(call_line == site[1] for _start, _end, call_line in spans)
+    return True
 
 
 def _is_user_frame_file(filename: str) -> bool:
@@ -528,7 +554,7 @@ def _try_load_checkpoint() -> None:
     origin = (
         "the Launcher's memory handover"
         if inherited_fd(RESUME_FD_ENV) is not None
-        else CHECKPOINT_PATH
+        else checkpoint_path()
     )
     global _pending_checkpoint
     try:
@@ -601,6 +627,12 @@ def _try_load_checkpoint() -> None:
         site = ckpt.get("epoch_site")
         if site and len(site) in (2, 3):
             _epoch_site = (str(site[0]), int(site[1])) + tuple(str(x) for x in site[2:])
+            if not _site_is_range_loop(_epoch_site):
+                # The script changed since the save (the line moved): fall back
+                # to finding the loop by its shape, and record the new line.
+                log(f"Saved epoch loop {_epoch_site[2] if len(_epoch_site) > 2 else _epoch_site[0]}:"
+                    f"{_epoch_site[1]} is no longer a range() loop; locating it again.")
+                _epoch_site = None
         log(f"Resuming from epoch {_saved_epoch} (step {step_in_epoch}/{steps_per_epoch})")
     elif step_counts:
         # step_counts are optimizer steps; multiply by gradient_accumulation_steps
@@ -679,7 +711,18 @@ def _maybe_coordinated_checkpoint(opt: Any) -> None:
 
     import torch.distributed as dist
 
-    if not dist.is_available() or not dist.is_initialized():
+    from fluidcr import ray_integration
+
+    if ray_integration.poll_checkpoint_request():
+        fluidcr.request_checkpoint()
+
+    if not dist.is_available() or not dist.is_initialized() or dist.get_world_size() == 1:
+        # A single process: no peer to agree with, the step boundary is enough.
+        # Ray Train builds a process group even for one worker; skipping the
+        # all-reduce there keeps NCCL from being initialised just for this.
+        if fluidcr.checkpoint_requested():
+            log("Checkpoint at the optimizer-step boundary.")
+            fluidcr.perform_checkpoint_and_exit(_active_backend_for_exit())
         return
 
     device = _device_for_optimizer(opt)
@@ -690,6 +733,12 @@ def _maybe_coordinated_checkpoint(opt: Any) -> None:
         return
 
     if not pending:
+        return
+
+    if ray_integration.is_ray_process():
+        # Ray Train restarts the whole worker group, so every rank is a target.
+        log("Coordinated checkpoint: all Ray ranks reached the step boundary together.")
+        fluidcr.perform_checkpoint_and_exit(_active_backend_for_exit())
         return
 
     from fluidcr.distributed import (
@@ -894,6 +943,11 @@ def _apply_patches(_module: Any) -> None:
 
         self._fluidcr_step = 0  # type: ignore[attr-defined]
         _install_step_counter(self)
+
+        # A Ray training worker announces itself to the driver (no-op elsewhere).
+        from fluidcr import ray_integration
+
+        ray_integration.register_training_worker()
 
         # Auto-resume on first optimizer creation
         _try_load_checkpoint()

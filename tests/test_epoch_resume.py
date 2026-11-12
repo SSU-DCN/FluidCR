@@ -327,3 +327,23 @@ def test_a_two_element_site_from_an_older_checkpoint_still_matches_by_resolved_p
     run(path)
     restore_as_a_new_process(pt._epoch_site[:2], 1, 2, 6)
     assert run(path) == full[1 * 6 + 2:]
+
+
+def test_saved_epoch_site_dropped_when_the_script_moved(tmp_path):
+    """A checkpoint saved before the script was edited names a line that is no
+    longer the epoch loop; keeping it would restart the epoch counter at 0 on
+    every later resume."""
+    from fluidcr.backends.pytorch import _site_is_range_loop
+
+    script = tmp_path / "train.py"
+    script.write_text(
+        "import os\n"
+        "for epoch in range(5):\n"
+        "    for step, b in enumerate([1, 2]):\n"
+        "        pass\n"
+    )
+    assert _site_is_range_loop((str(script), 2, str(script)))
+    assert not _site_is_range_loop((str(script), 1, str(script)))
+    # No source to look at: keep the site.
+    missing = str(tmp_path / "gone.py")
+    assert _site_is_range_loop((missing, 1, missing))

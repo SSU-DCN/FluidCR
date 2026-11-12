@@ -7,7 +7,7 @@ All tunables are read from environment variables at import time.
 import contextlib
 import os
 import sys
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 
 # ---------------------------------------------------------------------------
 # Environment-driven configuration
@@ -18,6 +18,27 @@ CHECKPOINT_PATH: str = os.environ.get(
 )
 
 EXIT_CODE: int = int(os.environ.get("FLUIDCR_EXIT_CODE", "99"))
+
+# Replaces CHECKPOINT_PATH where the file depends on state only known later,
+# such as the rank of a Ray training worker (see fluidcr.ray_integration).
+_checkpoint_path_resolver: Optional[Callable[[], str]] = None
+
+
+def set_checkpoint_path_resolver(resolver: Optional[Callable[[], str]]) -> None:
+    """Make :func:`checkpoint_path` return ``resolver()`` instead of CHECKPOINT_PATH."""
+    global _checkpoint_path_resolver
+    _checkpoint_path_resolver = resolver
+
+
+def checkpoint_path() -> str:
+    """The checkpoint file this process saves to and resumes from."""
+    resolver = _checkpoint_path_resolver
+    if resolver is not None:
+        try:
+            return resolver()
+        except Exception:
+            pass
+    return CHECKPOINT_PATH
 
 # Descriptors the Launcher hands down through ``pass_fds``. Both point at
 # anonymous memory, so the checkpoint moves between the two processes without
@@ -60,7 +81,7 @@ def inherited_fd(name: str) -> Optional[int]:
 def open_checkpoint() -> Iterator[Optional[Any]]:
     """Yield a seekable stream over the checkpoint to resume from, or None.
 
-    Prefers the Launcher's in-memory handover; falls back to CHECKPOINT_PATH.
+    Prefers the Launcher's in-memory handover; falls back to checkpoint_path().
     The stream is a duplicate, so closing it leaves the handover intact for a
     second reader -- the HF Trainer peeks at the epoch before the optimizer that
     triggers the real load exists.
@@ -74,10 +95,11 @@ def open_checkpoint() -> Iterator[Optional[Any]]:
         finally:
             stream.close()
         return
-    if not os.path.isfile(CHECKPOINT_PATH):
+    path = checkpoint_path()
+    if not os.path.isfile(path):
         yield None
         return
-    with open(CHECKPOINT_PATH, "rb") as stream:
+    with open(path, "rb") as stream:
         yield stream
 
 

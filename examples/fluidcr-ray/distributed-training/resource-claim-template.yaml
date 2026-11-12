@@ -1,0 +1,23 @@
+# Two whole V100s on gpu-1 through the HAMi DRA driver, one per Ray Train worker.
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: fluidcr-ray-distributed-gpu
+  namespace: fluidcr-demo
+spec:
+  spec:
+    devices:
+      requests:
+        - name: gpu
+          exactly:
+            allocationMode: ExactCount
+            count: 2
+            deviceClassName: hami-core-gpu.project-hami.io
+            capacity:
+              requests:
+                cores: "100"
+                memory: 16Gi
+            selectors:
+              - cel:
+                  expression: >
+                    device.attributes["hami-core-gpu.project-hami.io"].productName.contains("V100")

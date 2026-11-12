@@ -96,9 +96,30 @@ def _create_lock() -> None:
             fh.write(str(os.getpid()))
 
 
+def _reap_orphans() -> None:
+    """Collect exited processes that were re-parented to the Launcher.
+
+    As PID 1 of a container the Launcher inherits every process whose parent
+    died -- e.g. the local Ray instance a Ray driver Worker started. Left
+    unreaped they stay zombies in the process table and in the container's
+    CRIU image. Only called while no Worker runs, so it cannot steal the exit
+    status ``subprocess`` waits for.
+    """
+    while True:
+        try:
+            pid, _status = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            return
+        except OSError:
+            return
+        if pid == 0:
+            return
+
+
 def _wait_for_lock_removal() -> None:
     """Block until the external controller removes the lock file."""
     while os.path.exists(LOCK_PATH):
+        _reap_orphans()
         time.sleep(POLL_INTERVAL)
 
 
@@ -278,6 +299,7 @@ def main(command: List[str]) -> int:
             # inherited it, so the Worker now holds the only reference and the
             # memory comes back the moment it finishes loading.
             resume_fd = None
+        _reap_orphans()
         _log(f"[Launcher] Worker exited with code {rc}")
 
         if rc == 0:

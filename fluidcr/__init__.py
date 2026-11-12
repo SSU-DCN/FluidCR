@@ -38,7 +38,7 @@ import sys
 import threading
 from typing import Any, Iterable, Iterator, Optional, Tuple
 
-from fluidcr._config import CHECKPOINT_PATH, EXIT_CODE, log, warn
+from fluidcr._config import CHECKPOINT_PATH, EXIT_CODE, checkpoint_path, log, warn
 from fluidcr._hook import install_hook
 from fluidcr.backends import get_active, get_backends
 
@@ -61,6 +61,19 @@ except Exception as exc:
 _original_enumerate = _builtins.enumerate
 
 
+def _is_dataloader_type(cls: type) -> bool:
+    """True for ``torch.utils.data.DataLoader`` and its subclasses."""
+    try:
+        mro = cls.__mro__
+    except AttributeError:
+        return False
+    return any(
+        base.__name__ == "DataLoader"
+        and base.__module__ == "torch.utils.data.dataloader"
+        for base in mro
+    )
+
+
 def _make_enumerate_proxy():
     """Create a class-like proxy for ``enumerate`` that stays compatible with
     torch._dynamo while still injecting FluidCR's DataLoader skip behavior.
@@ -77,11 +90,9 @@ def _make_enumerate_proxy():
             if skip >= 0:
                 # Detect DataLoader by type without importing torch (avoids circular
                 # import when enumerate is used during stdlib/torch bootstrap).
-                cls = type(iterable)
-                is_dataloader = (
-                    cls.__module__ == "torch.utils.data.dataloader"
-                    and cls.__name__ == "DataLoader"
-                )
+                # Subclasses count too: Ray Train's prepare_data_loader returns
+                # one, and the step index must start past the skipped batches.
+                is_dataloader = _is_dataloader_type(type(iterable))
                 if is_dataloader:
                     # Auto-infer steps_per_epoch for epoch-mode (option 3)
                     if _pt._steps_per_epoch is None and hasattr(iterable, "__len__"):
@@ -98,6 +109,12 @@ def _make_enumerate_proxy():
                         )
 
             return original(iterable, start)
+
+        def __instancecheck__(self, obj):
+            return isinstance(obj, original)
+
+        def __subclasscheck__(self, cls):
+            return cls is self or issubclass(cls, original)
 
     # Create a dummy class object whose metaclass controls the call behavior.
     EnumerateProxy = _EnumerateMeta("enumerate", (), {})
@@ -199,6 +216,11 @@ def _range_proxy(*args, **kwargs):
     Only patches range() calls at detected training-loop sites.
     Set FLUIDCR_EPOCH_RANGE_USE_AST=0 for legacy first-matching-call behavior (e.g. exec/-c).
     """
+    return _range_for_caller(sys._getframe(1), args, kwargs)
+
+
+def _range_for_caller(caller, args, kwargs):
+    """``range(*args, **kwargs)`` as called from frame *caller*, epoch-patched if due."""
     if kwargs or not 1 <= len(args) <= 3:
         return _original_range(*args, **kwargs)
 
@@ -214,8 +236,6 @@ def _range_proxy(*args, **kwargs):
     # plain for over the DataLoader, enumerate, helper functions). Nothing else is touched.
     if _pt._epoch_site is not None:
         try:
-            frame = inspect.currentframe()
-            caller = frame.f_back if frame is not None else None
             patched = (
                 _pt._resolve_epoch_range(args, caller.f_code.co_filename, caller.f_lineno)
                 if caller is not None
@@ -238,9 +258,7 @@ def _range_proxy(*args, **kwargs):
 
     if use_ast:
         try:
-            frame = inspect.currentframe()
-            if frame is not None and frame.f_back is not None:
-                caller = frame.f_back
+            if caller is not None:
                 filename = caller.f_code.co_filename
                 lineno = caller.f_lineno
                 from fluidcr._ast_scan import is_training_loop_site
@@ -261,6 +279,28 @@ def _range_proxy(*args, **kwargs):
     return _original_range(*args, **kwargs)
 
 
+def _make_range_proxy():
+    """A class-like stand-in for ``range``, like the enumerate proxy.
+
+    Calling it goes through the epoch patch; ``isinstance(x, range)`` and
+    ``issubclass(t, range)`` keep their meaning, which libraries such as pandas
+    rely on (a plain function there raises TypeError).
+    """
+    original = _original_range
+
+    class _RangeMeta(type):
+        def __call__(self, *args, **kwargs):  # type: ignore[override]
+            return _range_for_caller(sys._getframe(1), args, kwargs)
+
+        def __instancecheck__(self, obj):
+            return isinstance(obj, original)
+
+        def __subclasscheck__(self, cls):
+            return cls is self or issubclass(cls, original)
+
+    return _RangeMeta("range", (), {})
+
+
 if _should_patch_enumerate():
     _builtins.enumerate = _make_enumerate_proxy()  # type: ignore[assignment]
 
@@ -268,7 +308,7 @@ if _should_patch_iter():
     _builtins.iter = _iter_proxy  # type: ignore[assignment]
 
 if _should_patch_range():
-    _builtins.range = _range_proxy  # type: ignore[assignment]
+    _builtins.range = _make_range_proxy()  # type: ignore[assignment]
 
 # ---------------------------------------------------------------------------
 # Public API
@@ -534,12 +574,20 @@ def clear_migration_flags() -> None:
 
 
 def distributed_checkpoint_enabled() -> bool:
-    """True when ``FLUIDCR_DISTRIBUTED`` opts into coordinated checkpointing."""
-    return os.environ.get("FLUIDCR_DISTRIBUTED", "0").strip().lower() in (
+    """True when checkpoints are taken at a coordinated step boundary.
+
+    Opted into with ``FLUIDCR_DISTRIBUTED``; always on in a Ray process, whose
+    training function runs off the main thread and may be one of several ranks.
+    """
+    if os.environ.get("FLUIDCR_DISTRIBUTED", "0").strip().lower() in (
         "1",
         "true",
         "yes",
-    )
+    ):
+        return True
+    from fluidcr import ray_integration
+
+    return ray_integration.is_ray_process()
 
 
 def perform_checkpoint_and_exit(backend: Any = None) -> None:
@@ -557,8 +605,11 @@ def perform_checkpoint_and_exit(backend: Any = None) -> None:
 
     log("Saving checkpoint...")
     try:
-        backend.save_checkpoint(CHECKPOINT_PATH)
+        backend.save_checkpoint(checkpoint_path())
         log("Checkpoint saved.")
+        from fluidcr import ray_integration
+
+        ray_integration.report_checkpoint_saved(backend.global_step())
     except Exception as exc:
         warn(f"Error saving checkpoint: {exc}")
 
@@ -589,6 +640,18 @@ def _sigusr1_handler(signum: int, frame: Any) -> None:
     (see the module note above); the optimizer-step hook performs the actual
     coordinated save once every rank has agreed.
     """
+    # Ray: the driver fans the request out to its training workers and tears
+    # the local Ray instance down itself, on its own timeout; a training worker
+    # only records the request for its training thread (see ray_integration).
+    from fluidcr import ray_integration as _ray
+
+    if _ray.is_driver():
+        _ray.driver_checkpoint_and_exit()
+        return
+    if _ray.is_ray_process():
+        request_checkpoint()
+        return
+
     # Thread-based watchdog: GUARANTEED to fire even if the main thread is
     # stuck in a hung CUDA C call (which the SIGALRM approach cannot escape).
     # It also bounds the distributed path: if a peer has already died, the
@@ -630,6 +693,11 @@ if hasattr(signal, "SIGUSR1"):
 
 for _backend in get_backends():
     install_hook(_backend.target_module, _backend.apply_patches)
+
+# Ray driver / Ray process roles (see fluidcr.ray_integration).
+from fluidcr import ray_integration as _ray_integration  # noqa: E402
+
+_ray_integration.install()
 
 # Jupyter kernel as the Worker; a no-op unless FLUIDCR_NOTEBOOK is set.
 from fluidcr import notebook as _notebook_mode  # noqa: E402

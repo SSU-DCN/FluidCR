@@ -59,9 +59,16 @@ class AbstractBackend(abc.ABC):
 _registry: List[AbstractBackend] = []
 
 
-def register(backend: AbstractBackend) -> None:
-    """Add *backend* to the global registry (called at import time)."""
-    _registry.append(backend)
+def register(backend: AbstractBackend, first: bool = False) -> None:
+    """Add *backend* to the global registry (called at import time).
+
+    *first* puts it ahead of the backends already registered, for a backend
+    that refines another one and must win :func:`get_active` while active.
+    """
+    if first:
+        _registry.insert(0, backend)
+    else:
+        _registry.append(backend)
 
 
 def get_backends() -> List[AbstractBackend]:

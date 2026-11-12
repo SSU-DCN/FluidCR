@@ -695,6 +695,20 @@ def status_snapshot() -> Dict:
             os.path.join(own_dir, "ray", min(ray_steps, key=ray_steps.get), "latest.pt")
         )
 
+    # DeepSpeed ranks save one engine checkpoint together; each reports its
+    # step under <checkpoint dir>/deepspeed/rank<N>/. The job's step is the lowest.
+    ds_steps: Dict[str, int] = {}
+    ds_dir = os.environ.get("FLUIDCR_DEEPSPEED_DIR", "") or (
+        os.path.join(own_dir, "deepspeed") if own_dir else ""
+    )
+    if ds_dir:
+        ds_steps = world_checkpoint_steps(ds_dir)
+    if own_step is None and ds_steps:
+        own_step = min(ds_steps.values())
+        own_meta = read_checkpoint_meta(
+            os.path.join(ds_dir, min(ds_steps, key=ds_steps.get), "latest.pt")
+        )
+
     return {
         "checkpoint_dir": own_dir,
         "own_lock": bool(own_dir) and os.path.exists(os.path.join(own_dir, "lock")),
@@ -718,6 +732,7 @@ def status_snapshot() -> Dict:
         "own_checkpoint_saved_at": (own_meta or {}).get("saved_at"),
         "checkpoint_steps": world_checkpoint_steps(),
         "ray_rank_steps": ray_steps,
+        "deepspeed_rank_steps": ds_steps,
     }
 
 

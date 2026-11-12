@@ -1,0 +1,23 @@
+# One whole V100 per pod through the HAMi DRA driver.
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: fluidcr-ds-multipod-gpu
+  namespace: fluidcr-demo
+spec:
+  spec:
+    devices:
+      requests:
+        - name: gpu
+          exactly:
+            allocationMode: ExactCount
+            count: 1
+            deviceClassName: hami-core-gpu.project-hami.io
+            capacity:
+              requests:
+                cores: "100"
+                memory: 16Gi
+            selectors:
+              - cel:
+                  expression: >
+                    device.attributes["hami-core-gpu.project-hami.io"].productName.contains("V100")

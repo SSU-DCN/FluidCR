@@ -1,0 +1,134 @@
+# Rank 0 of a DeepSpeed job spread over two pods, one rank and one
+# fluidcr-launcher per pod (the shape of a multi-node job). Both pods share
+# FLUIDCR_CHECKPOINT_DIR (generation, manifest) and FLUIDCR_DEEPSPEED_DIR (the
+# engine checkpoint every rank writes its ZeRO partition into); each has its
+# own FLUIDCR_CHECKPOINT_PATH, so its own lock.
+#
+#   kubectl apply -f resource-claim-template.yaml -f training-script.yaml -f service.yaml \
+#     -f rank0-pod.yaml -f rank1-pod.yaml
+#   ../checkpoint-restore.sh multi-pod-training/rank0-pod.yaml multi-pod-training/rank1-pod.yaml
+#
+# A checkpoint request reaching either pod is enough: the ranks agree on it at
+# the next engine step, and each launcher parks when its rank exits.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: fluidcr-ds-multipod-0
+  namespace: fluidcr-demo
+  labels:
+    app: fluidcr-ds-multipod
+    fluidcr-rank: "0"
+    # Lets the patched CRI-O remap the HAMi per-pod mount on restore.
+    hami.io/dra: "true"
+spec:
+  restartPolicy: Never
+  # A hostname nodeSelector, never nodeName: nodeName skips DRA allocation.
+  nodeSelector:
+    kubernetes.io/hostname: gpu-1
+  resourceClaims:
+    - name: gpu
+      resourceClaimTemplateName: fluidcr-ds-multipod-gpu
+  containers:
+    - name: trainer
+      image: 192.168.40.246:30080/anhvt/deepspeed:0.19.9-torch2.10.0-cu128
+      imagePullPolicy: IfNotPresent
+      command: ["/bin/bash", "-c"]
+      args:
+        - |
+          set -e
+          pip install -q --no-index --no-deps --force-reinstall /checkpoint/fluidcr-deepspeed/dist/fluidcr-*.whl
+          # A new job starts training from scratch; a CRIU-restored container
+          # does not run this command again. FRESH_START=0 resumes from the
+          # files of earlier pods instead. Rank 0 clears the shared engine
+          # checkpoint before any rank can load it: no rank gets past
+          # deepspeed.init_distributed() until rank 0 is up.
+          if [ "${FRESH_START:-1}" = "1" ]; then
+            rm -rf "$(dirname "$FLUIDCR_CHECKPOINT_PATH")"
+            if [ "$RANK" = "0" ]; then rm -rf "$FLUIDCR_DEEPSPEED_DIR"; fi
+          fi
+          exec fluidcr-launcher --debug python -u /workspace/train.py
+      env:
+        - name: EPOCHS
+          value: "50"
+        - name: RANK
+          value: "0"
+        - name: LOCAL_RANK
+          value: "0"
+        - name: WORLD_SIZE
+          value: "2"
+        - name: MASTER_ADDR
+          value: fluidcr-ds-multipod-master.fluidcr-demo.svc.cluster.local
+        - name: MASTER_PORT
+          value: "29500"
+        - name: NCCL_SOCKET_IFNAME
+          value: eth0
+        - name: NCCL_IB_DISABLE
+          value: "1"
+        - name: ZERO_STAGE
+          value: "2"
+        - name: OMP_NUM_THREADS
+          value: "1"
+        # HAMi-core's cuMemCreate hook crashes on NCCL's host-memory cuMem buffers (SIGSEGV in
+        # libvgpu.so); NCCL must not use them.
+        - name: NCCL_CUMEM_HOST_ENABLE
+          value: "0"
+        # Cap the CPU ISA at AVX2 so an archive from gpu-1 (AVX-512) restores on
+        # gpu-3 (no AVX-512). Must be set when the pod is created: a restored
+        # process keeps the environment it was checkpointed with.
+        - name: GLIBC_TUNABLES
+          value: "glibc.cpu.hwcaps=-AVX512F,-AVX512BW,-AVX512CD,-AVX512DQ,-AVX512VL,-AVX512_VBMI,-AVX512_VBMI2,-AVX512_VNNI,-AVX512_BITALG,-AVX512_VPOPCNTDQ,-AVX512_IFMA,-AVX512_BF16,-AVX512_FP16"
+        - name: ATEN_CPU_CAPABILITY
+          value: "avx2"
+        - name: MKL_ENABLE_INSTRUCTIONS
+          value: "AVX2"
+        - name: OPENBLAS_CORETYPE
+          value: "Haswell"
+        - name: NPY_DISABLE_CPU_FEATURES
+          value: "AVX512F AVX512CD AVX512_SKX AVX512_CLX AVX512_CNL AVX512_ICL"
+        # Locks live in <FLUIDCR_CHECKPOINT_DIR>/rank<N>/, where `resume --all`
+        # looks for them (in every pod's: the directory is shared).
+        - name: FLUIDCR_CHECKPOINT_DIR
+          value: /checkpoint/fluidcr-deepspeed/multi-pod
+        - name: FLUIDCR_CHECKPOINT_PATH
+          value: /checkpoint/fluidcr-deepspeed/multi-pod/rank0/latest.pt
+        - name: FLUIDCR_DEEPSPEED_DIR
+          value: /checkpoint/fluidcr-deepspeed/multi-pod/deepspeed
+        - name: FLUIDCR_REGISTRY_DIR
+          value: /tmp/fluidcr-workers
+      resources:
+        requests:
+          cpu: "4"
+          memory: 16Gi
+        limits:
+          cpu: "8"
+          memory: 32Gi
+        claims:
+          - name: gpu
+      ports:
+        - name: fluidcr-ctrl
+          containerPort: 8298
+        - name: rendezvous
+          containerPort: 29500
+      readinessProbe:
+        tcpSocket:
+          port: 8298
+        initialDelaySeconds: 10
+        periodSeconds: 10
+      volumeMounts:
+        - name: workspace
+          mountPath: /workspace
+        - name: checkpoint
+          mountPath: /checkpoint
+        - name: dshm
+          mountPath: /dev/shm
+  volumes:
+    - name: workspace
+      configMap:
+        name: fluidcr-ds-multipod-script
+    - name: checkpoint
+      persistentVolumeClaim:
+        claimName: fluidcr-checkpoint-shared
+    - name: dshm
+      emptyDir:
+        medium: Memory
+        sizeLimit: 4Gi

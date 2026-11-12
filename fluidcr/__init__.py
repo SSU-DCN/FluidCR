@@ -48,6 +48,11 @@ try:
     import fluidcr.backends.pytorch  # noqa: F401
 except Exception as exc:
     log("PyTorch backend not loaded: %s" % exc, level="DEBUG")
+# DeepSpeed engines (registers a backend ahead of PyTorch's; patches on import).
+try:
+    import fluidcr.deepspeed_integration  # noqa: F401
+except Exception as exc:
+    log("DeepSpeed integration not loaded: %s" % exc, level="DEBUG")
 # Transparent HF Trainer integration (patches Trainer when transformers is imported).
 try:
     import fluidcr.hf_integration  # noqa: F401
@@ -475,7 +480,16 @@ _SIGUSR1_WATCHDOG_TIMEOUT: int = int(
 _active_watchdog_cancel: Optional[threading.Event] = None
 
 
-def _start_watchdog_thread() -> None:
+def start_checkpoint_watchdog(timeout: Optional[float] = None) -> None:
+    """Arm the force-exit watchdog for a checkpoint that is starting now.
+
+    For checkpoints saved at a step boundary rather than in the signal handler
+    (DeepSpeed), with their own *timeout*.
+    """
+    _start_watchdog_thread(timeout)
+
+
+def _start_watchdog_thread(timeout: Optional[float] = None) -> None:
     """Spawn a daemon thread that forcibly exits after the watchdog timeout.
 
     Why thread-based and not ``signal.alarm`` (SIGALRM):
@@ -499,12 +513,13 @@ def _start_watchdog_thread() -> None:
     global _active_watchdog_cancel
     cancel = threading.Event()
     _active_watchdog_cancel = cancel
+    limit = _SIGUSR1_WATCHDOG_TIMEOUT if timeout is None else timeout
 
     def _watchdog() -> None:
-        if cancel.wait(_SIGUSR1_WATCHDOG_TIMEOUT):
+        if cancel.wait(limit):
             return  # cancelled: this rank rendezvoused and is parking as a survivor
         warn(
-            f"Checkpoint watchdog fired after {_SIGUSR1_WATCHDOG_TIMEOUT}s -- "
+            f"Checkpoint watchdog fired after {limit}s -- "
             "forcing exit."
         )
         os._exit(EXIT_CODE)
@@ -650,6 +665,23 @@ def _sigusr1_handler(signum: int, frame: Any) -> None:
         return
     if _ray.is_ray_process():
         request_checkpoint()
+        return
+
+    # DeepSpeed: the engine saves at its next step boundary, where every rank
+    # agrees first (see deepspeed_integration); the watchdog is armed there.
+    from fluidcr import deepspeed_integration as _ds
+
+    if _ds.owns_checkpoint():
+        log("SIGUSR1 received. DeepSpeed: checkpoint at the next engine step boundary.")
+        request_checkpoint()
+        return
+
+    # A multi-process launcher (deepspeed, torchrun) run as the Worker: the
+    # ranks below it checkpoint, it waits for them (see fluidcr.agent).
+    from fluidcr import agent as _agent
+
+    if _agent.is_agent():
+        _agent.forward_and_exit()
         return
 
     # Thread-based watchdog: GUARANTEED to fire even if the main thread is

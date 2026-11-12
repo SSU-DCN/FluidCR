@@ -74,6 +74,15 @@ def inherited_fd(name: str) -> Optional[int]:
         os.fstat(fd)
     except (ValueError, OSError):
         return None
+    # The variable is inherited by every descendant, the descriptor only where
+    # nothing closed it: a rank spawned by a multi-process launcher (deepspeed,
+    # torchrun) sees the number, but it may name an unrelated file there.
+    try:
+        target = os.readlink(f"/proc/self/fd/{fd}")
+    except OSError:
+        return fd  # no /proc to tell; trust the variable
+    if "memfd:fluidcr-" not in target:
+        return None
     return fd
 
 

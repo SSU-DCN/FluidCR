@@ -407,15 +407,7 @@ def _checkpoint_payload() -> Dict[str, Any]:
     #   dataloader is consumed in *batches*. Convert optimizer steps -> batches
     #   using gradient_accumulation_steps so resume skips the correct number of
     #   batches within the epoch.
-    if _steps_per_epoch and _steps_per_epoch > 0:
-        batch_step = int(global_step) * int(_gradient_accumulation_steps)
-        epoch = batch_step // _steps_per_epoch
-        step_in_epoch = batch_step % _steps_per_epoch
-        payload["epoch"] = epoch
-        payload["step_in_epoch"] = step_in_epoch
-        payload["steps_per_epoch"] = _steps_per_epoch
-        if _epoch_site is not None:
-            payload["epoch_site"] = list(_epoch_site)
+    payload.update(resume_position_fields(int(global_step) * int(_gradient_accumulation_steps)))
 
     for idx, mdl in enumerate(models):
         inner = _unwrap_model(mdl)
@@ -432,6 +424,55 @@ def _checkpoint_payload() -> Dict[str, Any]:
             "state_dict": opt.state_dict(),
         })
     return payload
+
+
+def resume_position_fields(batch_step: int) -> Dict[str, Any]:
+    """Epoch-mode fields for a checkpoint taken after *batch_step* DataLoader batches.
+
+    Empty until the training DataLoader has been iterated (its length is the
+    number of batches per epoch).
+    """
+    if not _steps_per_epoch or _steps_per_epoch <= 0:
+        return {}
+    fields: Dict[str, Any] = {
+        "epoch": batch_step // _steps_per_epoch,
+        "step_in_epoch": batch_step % _steps_per_epoch,
+        "steps_per_epoch": _steps_per_epoch,
+    }
+    if _epoch_site is not None:
+        fields["epoch_site"] = list(_epoch_site)
+    return fields
+
+
+def apply_resume_position(ckpt: Dict[str, Any], fallback_skip: Optional[int] = None) -> None:
+    """Set the epoch loop and DataLoader skip from *ckpt*'s epoch-mode fields.
+
+    Without them the next training DataLoader skips *fallback_skip* batches.
+    """
+    global _dataloader_skip, _steps_per_epoch, _saved_epoch, _epoch_site
+    epoch = ckpt.get("epoch")
+    step_in_epoch = ckpt.get("step_in_epoch")
+    steps_per_epoch = ckpt.get("steps_per_epoch")
+    if (
+        epoch is not None
+        and step_in_epoch is not None
+        and steps_per_epoch is not None
+    ):
+        _saved_epoch = int(epoch)
+        _steps_per_epoch = int(steps_per_epoch)
+        _dataloader_skip = int(step_in_epoch)
+        site = ckpt.get("epoch_site")
+        if site and len(site) in (2, 3):
+            _epoch_site = (str(site[0]), int(site[1])) + tuple(str(x) for x in site[2:])
+            if not _site_is_range_loop(_epoch_site):
+                # The script changed since the save (the line moved): fall back
+                # to finding the loop by its shape, and record the new line.
+                log(f"Saved epoch loop {_epoch_site[2] if len(_epoch_site) > 2 else _epoch_site[0]}:"
+                    f"{_epoch_site[1]} is no longer a range() loop; locating it again.")
+                _epoch_site = None
+        log(f"Resuming from epoch {_saved_epoch} (step {step_in_epoch}/{steps_per_epoch})")
+    elif fallback_skip is not None:
+        _dataloader_skip = int(fallback_skip)
 
 
 def _save_checkpoint(path: str) -> None:
@@ -605,39 +646,19 @@ def _try_load_checkpoint() -> None:
             warn(f"checkpoint has optimizer[{idx}] but only {len(optimizers)} optimizer(s) tracked")
 
     # Restore step counts ---------------------------------------------------
-    global _dataloader_skip, _steps_per_epoch, _saved_epoch, _epoch_site
     step_counts = ckpt.get("step_counts", [])
     for idx, count in enumerate(step_counts):
         if idx < len(optimizers):
             optimizers[idx]._fluidcr_step = count  # type: ignore[attr-defined]
             log(f"Optimizer[{idx}] resuming from global step {count}")
 
-    # Epoch-mode: use step_in_epoch for skip (skip within current epoch only)
-    epoch = ckpt.get("epoch")
-    step_in_epoch = ckpt.get("step_in_epoch")
-    steps_per_epoch = ckpt.get("steps_per_epoch")
-    if (
-        epoch is not None
-        and step_in_epoch is not None
-        and steps_per_epoch is not None
-    ):
-        _saved_epoch = int(epoch)
-        _steps_per_epoch = int(steps_per_epoch)
-        _dataloader_skip = int(step_in_epoch)
-        site = ckpt.get("epoch_site")
-        if site and len(site) in (2, 3):
-            _epoch_site = (str(site[0]), int(site[1])) + tuple(str(x) for x in site[2:])
-            if not _site_is_range_loop(_epoch_site):
-                # The script changed since the save (the line moved): fall back
-                # to finding the loop by its shape, and record the new line.
-                log(f"Saved epoch loop {_epoch_site[2] if len(_epoch_site) > 2 else _epoch_site[0]}:"
-                    f"{_epoch_site[1]} is no longer a range() loop; locating it again.")
-                _epoch_site = None
-        log(f"Resuming from epoch {_saved_epoch} (step {step_in_epoch}/{steps_per_epoch})")
-    elif step_counts:
-        # step_counts are optimizer steps; multiply by gradient_accumulation_steps
-        # to get batch count (for Hugging Face Trainer).
-        _dataloader_skip = step_counts[0] * _gradient_accumulation_steps
+    # Epoch-mode: skip within the current epoch only. Otherwise step_counts are
+    # optimizer steps; multiply by gradient_accumulation_steps to get the batch
+    # count (for Hugging Face Trainer).
+    apply_resume_position(
+        ckpt,
+        step_counts[0] * _gradient_accumulation_steps if step_counts else None,
+    )
 
     # Restore RNG states ----------------------------------------------------
     rng = ckpt.get("rng_states")
@@ -705,6 +726,12 @@ def _maybe_coordinated_checkpoint(opt: Any) -> None:
     handled without a signalling race.
     """
     import fluidcr
+    from fluidcr import deepspeed_integration
+
+    # A DeepSpeed engine steps its optimizer from inside engine.step(); the
+    # boundary is engine.step() returning (see fluidcr.deepspeed_integration).
+    if deepspeed_integration.owns_checkpoint():
+        return
 
     if not fluidcr.distributed_checkpoint_enabled():
         return
@@ -939,6 +966,13 @@ def _apply_patches(_module: Any) -> None:
         self: optim.Optimizer, *args: Any, **kwargs: Any
     ) -> None:
         _original_optimizer_init(self, *args, **kwargs)
+
+        # Built by a DeepSpeed engine: the engine saves and restores it.
+        from fluidcr import deepspeed_integration
+
+        if deepspeed_integration.constructing_engine():
+            return
+
         _tracked_optimizers.append(weakref.ref(self))
 
         self._fluidcr_step = 0  # type: ignore[attr-defined]

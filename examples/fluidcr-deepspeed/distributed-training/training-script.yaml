@@ -1,0 +1,95 @@
+# The single-training script, run by the deepspeed launcher with one rank per
+# GPU: ZeRO-2 partitions the fp32 master weights and Adam state over the ranks.
+# It holds no FluidCR code.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fluidcr-ds-distributed-script
+  namespace: fluidcr-demo
+data:
+  train.py: |
+    import os
+    import socket
+    import time
+
+    import deepspeed
+    import torch
+    import torch.distributed as dist
+    import torch.nn as nn
+    import torch.nn.functional as F
+    from torch.utils.data import DataLoader, DistributedSampler, TensorDataset
+
+    EPOCHS = int(os.environ.get("EPOCHS", "50"))
+    MICRO_BATCH = int(os.environ.get("MICRO_BATCH", "32"))
+    GRAD_ACCUM = int(os.environ.get("GRAD_ACCUM", "2"))
+    ZERO_STAGE = int(os.environ.get("ZERO_STAGE", "2"))
+    SAMPLES = int(os.environ.get("SAMPLES", "8192"))
+    HIDDEN = int(os.environ.get("HIDDEN", "2048"))
+    STEP_DELAY = float(os.environ.get("STEP_DELAY", "0.05"))
+    LOG_EVERY = int(os.environ.get("LOG_EVERY", "20"))
+    PRECISION = os.environ.get("PRECISION", "fp16")  # fp16 or bf16 (bf16 needs Ampere or newer)
+    # "cpu": ZeRO-Offload, the optimizer state and step run on the host (DeepSpeedCPUAdam,
+    # compiled on first use).
+    OFFLOAD = os.environ.get("OFFLOAD", "none")
+
+    # Run as plain "python train.py": one rank. The deepspeed / torchrun launchers set these.
+    for key, value in (("RANK", "0"), ("LOCAL_RANK", "0"), ("WORLD_SIZE", "1"),
+                       ("MASTER_ADDR", "127.0.0.1"), ("MASTER_PORT", "29500")):
+        os.environ.setdefault(key, value)
+    deepspeed.init_distributed()
+    rank, world = dist.get_rank(), dist.get_world_size()
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    torch.cuda.set_device(local_rank)
+    print(f"[rank {rank}/{world}] host={socket.gethostname()} gpu={torch.cuda.get_device_name(local_rank)}", flush=True)
+
+    print(f"[rank {rank}/{world}] precision={PRECISION} zero_stage={ZERO_STAGE} offload={OFFLOAD}", flush=True)
+
+    # Fixed fake classification data: the same on every rank and every run.
+    gen = torch.Generator().manual_seed(1234)
+    inputs = torch.randn(SAMPLES, 512, generator=gen)
+    labels = (inputs @ torch.randn(512, 10, generator=gen)).argmax(dim=1)
+    dataset = TensorDataset(inputs, labels)
+
+    model = nn.Sequential(
+        nn.Linear(512, HIDDEN), nn.GELU(),
+        nn.Linear(HIDDEN, HIDDEN), nn.GELU(),
+        nn.Linear(HIDDEN, HIDDEN), nn.GELU(),
+        nn.Linear(HIDDEN, 10),
+    )
+
+    sampler = DistributedSampler(dataset, num_replicas=world, rank=rank, shuffle=True, seed=0)
+    loader = DataLoader(dataset, batch_size=MICRO_BATCH, sampler=sampler, drop_last=True)
+    total_steps = EPOCHS * len(loader) // GRAD_ACCUM
+
+    config = {
+        "train_micro_batch_size_per_gpu": MICRO_BATCH,
+        "gradient_accumulation_steps": GRAD_ACCUM,
+        "optimizer": {"type": "Adam", "params": {"lr": 1e-3, "weight_decay": 0.01}},
+        "scheduler": {
+            "type": "WarmupDecayLR",
+            "params": {"warmup_min_lr": 0, "warmup_max_lr": 1e-3, "warmup_num_steps": 50, "total_num_steps": total_steps},
+        },
+        "fp16": {"enabled": PRECISION == "fp16", "initial_scale_power": 12},
+        "bf16": {"enabled": PRECISION == "bf16"},
+        "zero_optimization": {"stage": ZERO_STAGE},
+        "gradient_clipping": 1.0,
+        "steps_per_print": 10**9,
+    }
+    if OFFLOAD != "none":
+        config["zero_optimization"]["offload_optimizer"] = {"device": OFFLOAD, "pin_memory": True}
+    engine, _, _, _ = deepspeed.initialize(model=model, model_parameters=model.parameters(), config=config)
+
+    for epoch in range(EPOCHS):
+        sampler.set_epoch(epoch)
+        for step, (x, y) in enumerate(loader):
+            x = x.to(engine.device, dtype=torch.bfloat16 if PRECISION == "bf16" else torch.half)
+            y = y.to(engine.device)
+            loss = F.cross_entropy(engine(x).float(), y)
+            engine.backward(loss)
+            engine.step()
+            if step % LOG_EVERY == 0:
+                print(f"[rank {rank}] Epoch {epoch} | Step {step}/{len(loader)} | global {engine.global_steps} "
+                      f"| loss {loss.item():.4f} | lr {engine.get_lr()[0]:.2e}", flush=True)
+            time.sleep(STEP_DELAY)
+
+    print(f"[rank {rank}] Training complete at global step {engine.global_steps}.", flush=True)

@@ -8,8 +8,10 @@ the ``fluidcr-launcher`` console script entrypoint.
 import ctypes
 import errno
 import os
+import signal
 import subprocess
 import sys
+import threading
 import time
 from typing import Dict, List, Optional
 
@@ -46,6 +48,57 @@ _PAYLOAD_DIR: str = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_b
 
 # Global debug flag controlled by the ``--debug`` CLI option.
 DEBUG: bool = False
+
+# Exit status for a Launcher ended by SIGTERM, the way a shell reports it.
+TERMINATED_EXIT_CODE: int = 128 + signal.SIGTERM
+
+
+# ---------------------------------------------------------------------------
+# SIGTERM
+# ---------------------------------------------------------------------------
+#
+# As PID 1 of a container the Launcher only receives a signal it has a handler
+# for: the kernel drops the rest. Without one, the SIGTERM a pod deletion sends
+# is lost and the container is SIGKILLed when the grace period (30 s by
+# default) runs out. The handler forwards the signal to a running Worker and
+# makes a parked Launcher leave at once.
+#
+# A parked Launcher leaves its lock where it is. In a migration the restored
+# pod's Launcher may wait on the very same path (same PID, shared checkpoint
+# volume), and removing it there would resume that pod without a controller.
+
+class _Terminated(Exception):
+    """Raised by the SIGTERM handler to break a parked Launcher out of its wait."""
+
+
+_term_requested: bool = False
+_worker: Optional[subprocess.Popen] = None
+_parked: bool = False
+
+
+def _forward_to_worker() -> None:
+    proc = _worker
+    if proc is None or proc.returncode is not None:
+        return
+    try:
+        os.kill(proc.pid, signal.SIGTERM)
+    except OSError:
+        pass
+
+
+def _on_sigterm(signum: int, frame) -> None:
+    global _term_requested
+    _term_requested = True
+    if _parked:
+        raise _Terminated
+    # Waiting on a Worker: forward the signal and keep waiting, so its exit is
+    # collected. The wait is restarted after this returns (PEP 475).
+    _forward_to_worker()
+
+
+def _install_sigterm_handler() -> None:
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, _on_sigterm)
 
 
 # ---------------------------------------------------------------------------
@@ -251,16 +304,23 @@ def _spawn_worker(
         spawn_env[RESUME_FD_ENV] = str(resume_fd)
         pass_fds.append(resume_fd)
 
+    global _worker
     try:
         proc = subprocess.Popen(command, env=spawn_env, pass_fds=tuple(pass_fds))
     finally:
         if resume_fd is not None:
             os.close(resume_fd)
 
+    _worker = proc
+    # A SIGTERM that arrived while the Worker was being started found no
+    # Worker to forward to.
+    if _term_requested:
+        _forward_to_worker()
     register_worker_pid(launcher_pid, proc.pid)
     try:
         _wait_through_interrupt(proc)
     finally:
+        _worker = None
         unregister_worker_pid(launcher_pid)
     return proc.returncode
 
@@ -274,16 +334,23 @@ def main(command: List[str]) -> int:
 
     Returns the final exit code to propagate to the caller.
     """
+    global _parked
     # Ensure the in-container REST control API server is running while at least
     # one Launcher is active. If the port is already in use we assume another
     # instance has started it.
     ensure_api_server_started()
+    _install_sigterm_handler()
 
     env = _build_env()
     iteration = 0
     resume_fd: Optional[int] = None
 
     while True:
+        if _term_requested:
+            # SIGTERM between the lock being removed and the next spawn.
+            _close_quietly(resume_fd)
+            _log("[Launcher] Terminated before starting the Worker.")
+            return TERMINATED_EXIT_CODE
         iteration += 1
         _log(f"[Launcher] ---- iteration {iteration} ----")
 
@@ -301,6 +368,13 @@ def main(command: List[str]) -> int:
             resume_fd = None
         _reap_orphans()
         _log(f"[Launcher] Worker exited with code {rc}")
+
+        if _term_requested:
+            # The pod is going away: whatever the Worker left in the descriptor
+            # cannot be dumped any more, so do not park on it.
+            _close_quietly(save_fd)
+            _log("[Launcher] Terminated.")
+            return 0 if rc == 0 else TERMINATED_EXIT_CODE
 
         if rc == 0:
             _close_quietly(save_fd)
@@ -329,13 +403,22 @@ def main(command: List[str]) -> int:
         _log(f"[Launcher] Lock at {LOCK_PATH}. Waiting for controller...")
 
         try:
+            _parked = True
+            if _term_requested:
+                raise _Terminated
             _wait_for_lock_removal()
+        except _Terminated:
+            # Leave the lock in place: see the SIGTERM note at the top.
+            _log("[Launcher] Terminated while parked.")
+            return TERMINATED_EXIT_CODE
         except KeyboardInterrupt:
             # The held checkpoint dies with this process, so nobody is coming
             # back for this snapshot. Left behind, the lock would still be
             # listed by `fluidcr-ctrl` as a parked job.
             _remove_lock_quietly()
             raise
+        finally:
+            _parked = False
         _log("[Launcher] Snapshot complete. Resuming...")
 
 
@@ -384,6 +467,10 @@ def main_cli() -> int:
     user_command = _normalize_command(argv)
     try:
         return main(user_command)
+    except _Terminated:
+        # Raised just outside the parked wait's own handler.
+        _log("[Launcher] Terminated.")
+        return TERMINATED_EXIT_CODE
     except KeyboardInterrupt:
         # Ctrl+C is how a run started from a terminal is meant to end, so it is
         # reported with the status a shell gives an interrupted command rather

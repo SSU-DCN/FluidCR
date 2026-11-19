@@ -45,7 +45,7 @@ import weakref
 import types
 from typing import Any, Dict, List, Optional, Tuple
 
-from fluidcr import _gpu
+from fluidcr import _children, _gpu
 from fluidcr._config import (
     CHECKPOINT_PATH,
     EXIT_CODE,
@@ -707,13 +707,7 @@ _CHILD_EXIT_TIMEOUT: float = float(os.environ.get("FLUIDCR_NOTEBOOK_CHILD_EXIT_T
 _checkpointing = False
 
 
-def _is_zombie(pid: int) -> bool:
-    try:
-        with open(f"/proc/{pid}/stat") as f:
-            stat = f.read()
-        return stat[stat.rindex(")") + 2] == "Z"
-    except (OSError, ValueError, IndexError):
-        return True
+_is_zombie = _children.is_zombie
 
 
 def _stop_children() -> None:
@@ -726,28 +720,7 @@ def _stop_children() -> None:
     container, and one that holds the GPU makes the dump unrestorable. A
     Jupyter kernel restart ends the kernel's processes the same way.
     """
-    me = os.getpid()
-    killed: List[int] = []
-    deadline = time.monotonic() + _CHILD_EXIT_TIMEOUT
-    # Repeat until nothing is left below the kernel: a child may fork while the
-    # first round of signals is on its way.
-    while time.monotonic() < deadline:
-        alive = [pid for pid in _gpu.descendants(me) if not _is_zombie(pid)]
-        if not alive:
-            break
-        for pid in alive:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except OSError:
-                pass
-        killed.extend(alive)
-        time.sleep(0.05)
-    while time.monotonic() < deadline:
-        holding = [pid for pid in killed if _gpu.holds_gpu(pid)]
-        if not holding:
-            return
-        time.sleep(0.1)
-    left = [(pid, _gpu.command_line(pid)) for pid in killed if _gpu.holds_gpu(pid)]
+    left = _children.stop_descendants(_CHILD_EXIT_TIMEOUT)
     if left:
         _report(f"WARNING -- still holding the GPU after SIGKILL: {_gpu.describe(left)}.")
 
@@ -851,8 +824,15 @@ def _checkpoint_and_exit() -> None:
     _report(f"Notebook namespace saved ({_snapshot_size() / 1e6:.1f} MB). "
             "Kernel exiting for checkpoint; it comes back on resume.")
     _flush_output()
-    _stop_children()
-    os._exit(EXIT_CODE)
+    # The namespace is saved: whatever goes wrong while stopping the children,
+    # the kernel must still leave with the checkpoint code so the Launcher
+    # parks, instead of carrying on with the cell aborted.
+    try:
+        _stop_children()
+    except BaseException as exc:
+        _report(f"WARNING -- stopping the kernel's processes failed: {exc!r}.")
+    finally:
+        os._exit(EXIT_CODE)
 
 
 def _snapshot_size() -> int:

@@ -462,6 +462,31 @@ def _release_gpu_best_effort(backend: Any) -> None:
         pass
 
 
+# How long the processes the Worker started (DataLoader workers, subprocesses)
+# get to let go of the GPU after SIGKILL, before the Worker exits anyway.
+_CHILD_EXIT_TIMEOUT: float = float(os.environ.get("FLUIDCR_CHILD_EXIT_TIMEOUT", "10"))
+
+
+def exit_for_checkpoint(code: int = EXIT_CODE) -> None:
+    """End every process this Worker started, then ``os._exit(code)``.
+
+    ``os._exit`` skips interpreter shutdown, so DataLoader workers forked after
+    CUDA was initialised would outlive the Worker with the GPU still mapped and
+    make the container dump fail (see ``fluidcr._children``). The exit happens
+    whatever the cleanup does, so the Launcher always sees *code*.
+    """
+    try:
+        from fluidcr import _children, _gpu
+
+        left = _children.stop_descendants(_CHILD_EXIT_TIMEOUT)
+        if left:
+            warn(f"still holding the GPU after SIGKILL: {_gpu.describe(left)}.")
+    except BaseException as exc:
+        warn(f"stopping the Worker's processes failed: {exc!r}")
+    finally:
+        os._exit(code)
+
+
 # Hard upper bound on how long the SIGUSR1 handler is allowed to run before we
 # forcibly terminate the process.  Anything stuck inside HAMi's libvgpu.so
 # (CUDA copies during ``save_checkpoint`` or ``release_gpu``, DataLoader
@@ -522,7 +547,7 @@ def _start_watchdog_thread(timeout: Optional[float] = None) -> None:
             f"Checkpoint watchdog fired after {limit}s -- "
             "forcing exit."
         )
-        os._exit(EXIT_CODE)
+        exit_for_checkpoint()
 
     threading.Thread(target=_watchdog, daemon=True).start()
 
@@ -616,7 +641,7 @@ def perform_checkpoint_and_exit(backend: Any = None) -> None:
     if backend is None:
         backend = get_active()
     if backend is None:
-        os._exit(EXIT_CODE)
+        exit_for_checkpoint()
 
     log("Saving checkpoint...")
     try:
@@ -642,8 +667,9 @@ def perform_checkpoint_and_exit(backend: Any = None) -> None:
 
     # ``os._exit`` skips atexit hooks (which can deadlock inside a virtual-GPU
     # interceptor when shutting down DataLoader workers or freeing the CUDA
-    # caching allocator).  The Launcher only needs the exit code.
-    os._exit(EXIT_CODE)
+    # caching allocator).  The Launcher only needs the exit code; the processes
+    # the Worker started are ended first, as the skipped hooks would have.
+    exit_for_checkpoint()
 
 
 def _sigusr1_handler(signum: int, frame: Any) -> None:
@@ -701,7 +727,7 @@ def _sigusr1_handler(signum: int, frame: Any) -> None:
     backend = get_active()
     if backend is None:
         log("SIGUSR1 received but no ML framework imported -- nothing to save.")
-        os._exit(EXIT_CODE)
+        exit_for_checkpoint()
 
     if distributed_checkpoint_enabled():
         log(

@@ -21,13 +21,16 @@ FluidCR therefore runs in two roles:
   On resume the Launcher respawns the driver, which submits the job again.
 
 * **Ray process** -- every worker of the driver's job. A training worker
-  registers when it creates its first optimizer and checks for a request at
-  every ``optimizer.step()``. Ray Train runs the training function in a
+  registers when it creates its first optimizer and starts a background
+  thread that waits for a request. Ray Train runs the training function in a
   thread, and Python runs signal handlers only on the main thread, so the
   request does not travel as a signal: it is a key in the Ray cluster's
   internal KV store (any node), mirrored by a marker file for workers on the
-  driver's own node. Every rank agrees at the same step boundary (one
-  all-reduce), saves to ``<checkpoint dir>/ray/rank<N>/latest.pt`` and exits.
+  driver's own node. With one training process the background thread holds
+  the training thread at its next call and saves at once, like a SIGUSR1 to
+  a plain FluidCR Worker (see ``checkpoint_now``). With several ranks every
+  rank agrees at the same step boundary instead (one all-reduce). Either way
+  the rank saves to ``<checkpoint dir>/ray/rank<N>/latest.pt`` and exits.
 
 The per-rank files must be on storage every node mounts at the same path.
 The Launcher's in-memory handover descriptors are never used by Ray
@@ -84,6 +87,22 @@ _WORKER_EXIT_TIMEOUT: float = float(
 
 # How often a worker looks for a request in the KV store (background thread).
 _REQUEST_POLL_INTERVAL: float = float(os.environ.get("FLUIDCR_RAY_POLL_INTERVAL", "0.5"))
+
+# How often a worker looks for the driver's marker file on its own node.
+_LOCAL_POLL_INTERVAL: float = float(os.environ.get("FLUIDCR_RAY_LOCAL_POLL_INTERVAL", "0.05"))
+
+# One training process: pause the training thread and save at once (1), or
+# wait for the next optimizer.step() (0).
+_IMMEDIATE_CHECKPOINT: bool = os.environ.get(
+    "FLUIDCR_RAY_IMMEDIATE_CHECKPOINT", "1"
+).strip().lower() not in ("0", "false", "no")
+
+# How long an immediate save waits for the training thread to stop.
+_PAUSE_GRACE: float = float(os.environ.get("FLUIDCR_RAY_PAUSE_GRACE", "0.2"))
+
+# The standard library (site-packages below it excluded), where the training
+# thread is never held.
+_STDLIB_DIR = os.path.dirname(os.__file__).replace("\\", "/") + "/"
 
 # How long an RLlib driver may take to finish the training iteration in flight.
 _RLLIB_ITERATION_TIMEOUT: float = float(os.environ.get("FLUIDCR_RLLIB_ITERATION_TIMEOUT", "600"))
@@ -403,20 +422,123 @@ def _request_names_me(raw: Optional[bytes]) -> bool:
     return _self_id() in workers
 
 
-def _watch_kv_for_request(kvj: Tuple[Any, str]) -> None:
-    """Background thread: turn the driver's KV request into the step-boundary flag."""
-    kv, job = kvj
-    key = f"{job}/request"
+def _watch_for_request(kvj: Optional[Tuple[Any, str]]) -> None:
+    """Background thread: wait for the driver's request, then serve it.
+
+    The driver marks workers on its own node with a file and names every
+    registered worker in the KV store. Looking here keeps the training loop
+    free of per-step checks.
+    """
+    marker = _request_marker(os.getpid())
+    next_kv = 0.0
     while True:
         try:
-            if _request_names_me(kv._internal_kv_get(key, namespace=_KV_NAMESPACE)):
-                import fluidcr
-
-                fluidcr.request_checkpoint()
-                return
+            asked = os.path.exists(marker)
+            if not asked and kvj is not None and time.monotonic() >= next_kv:
+                next_kv = time.monotonic() + _REQUEST_POLL_INTERVAL
+                kv, job = kvj
+                asked = _request_names_me(
+                    kv._internal_kv_get(f"{job}/request", namespace=_KV_NAMESPACE)
+                )
         except Exception:
-            pass
-        time.sleep(_REQUEST_POLL_INTERVAL)
+            asked = False
+        if asked:
+            _serve_request()
+            return
+        time.sleep(_LOCAL_POLL_INTERVAL)
+
+
+def _serve_request() -> None:
+    """Checkpoint now when this is the only training process, else at the step boundary."""
+    import fluidcr
+
+    if _IMMEDIATE_CHECKPOINT and _single_training_process() and _can_pause_threads():
+        checkpoint_now()  # does not return
+    log("Ray: checkpoint at the next optimizer-step boundary.", level="DEBUG")
+    fluidcr.request_checkpoint()
+
+
+def _single_training_process() -> bool:
+    """True unless this worker is one rank of a process group with peers.
+
+    Stopping one rank at once would leave the others inside a collective, so
+    several ranks keep agreeing on a step boundary first.
+    """
+    dist = sys.modules.get("torch.distributed")
+    if dist is None:
+        return True
+    try:
+        if dist.is_available() and dist.is_initialized():
+            return dist.get_world_size() <= 1
+    except Exception:
+        return False
+    return True
+
+
+def _can_pause_threads() -> bool:
+    """``threading.setprofile_all_threads`` exists from Python 3.12."""
+    return hasattr(threading, "setprofile_all_threads")
+
+
+def _holds_no_stdlib_lock(frame: Any) -> bool:
+    """False for frames in the Python standard library.
+
+    The training thread is never held there: it might own a lock (logging,
+    threading, import) that the save needs.
+    """
+    if frame is None:
+        return False
+    filename = frame.f_code.co_filename.replace("\\", "/")
+    if filename.startswith("<"):
+        return False
+    if filename.startswith(_STDLIB_DIR):
+        return "/site-packages/" in filename or "/dist-packages/" in filename
+    return True
+
+
+def checkpoint_now() -> None:
+    """Hold the training thread at its next call, save, and exit for the snapshot.
+
+    What a SIGUSR1 does to a plain FluidCR Worker, for a Ray worker whose
+    training runs on a thread no signal handler reaches. A profile hook on
+    every thread holds the training thread when it next calls a function --
+    not while it is inside ``optimizer.step()``, so the step in flight
+    completes first. The save then runs here, and ``os._exit`` releases the
+    GPU. Never returns.
+    """
+    import fluidcr
+    from fluidcr.backends import pytorch as pt
+
+    target = pt._training_thread
+    paused = threading.Event()
+    forever = threading.Event()
+
+    def _hold(frame: Any, event: str, _arg: Any) -> None:
+        if (
+            threading.get_ident() == target
+            and pt._step_depth == 0
+            and event in ("call", "c_call")
+            and _holds_no_stdlib_lock(frame)
+        ):
+            paused.set()
+            forever.wait()
+
+    log("Ray: checkpoint request -- pausing the training thread and saving now.")
+    try:
+        threading.setprofile_all_threads(_hold)
+        sys.setprofile(None)  # not this thread: the save would only slow down
+        # A step in flight finishes first; after it the training thread cannot
+        # start another without being held, so saving is safe even before it is.
+        deadline = time.monotonic() + _PAUSE_GRACE
+        while not paused.is_set():
+            if pt._step_depth == 0 and time.monotonic() >= deadline:
+                log("Ray: training thread busy outside optimizer.step(); saving anyway.", level="DEBUG")
+                break
+            time.sleep(0.001)
+    except Exception as exc:  # pragma: no cover - the save must still happen
+        warn(f"could not pause the training thread: {exc}")
+    fluidcr._start_watchdog_thread()
+    fluidcr.perform_checkpoint_and_exit()
 
 
 def register_training_worker() -> None:
@@ -444,10 +566,11 @@ def register_training_worker() -> None:
     kvj = _kv()
     if kvj is not None:
         _load_published_sources(kvj)
-    if kvj is not None and _kv_put(kvj, f"worker/{_self_id()}", str(rank)):
-        threading.Thread(
-            target=_watch_kv_for_request, args=(kvj,), name="fluidcr-ray-request", daemon=True
-        ).start()
+    if kvj is not None and not _kv_put(kvj, f"worker/{_self_id()}", str(rank)):
+        kvj = None
+    threading.Thread(
+        target=_watch_for_request, args=(kvj,), name="fluidcr-ray-request", daemon=True
+    ).start()
     log(f"Ray training worker registered ({_self_id()}, rank {rank}).")
 
 

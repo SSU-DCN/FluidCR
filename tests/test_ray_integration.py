@@ -79,6 +79,8 @@ def test_register_and_poll(monkeypatch, tmp_path):
     monkeypatch.setenv(ray_integration.DRIVER_ENV, "other-host:%d" % os.getpid())
     monkeypatch.setattr(ray_integration, "_REGISTRY_DIR", str(tmp_path))
     monkeypatch.setattr(ray_integration, "_registered", False)
+    # The request thread would serve the marker below inside pytest.
+    monkeypatch.setattr(ray_integration, "_watch_for_request", lambda kvj: None)
 
     assert not ray_integration.poll_checkpoint_request()
     ray_integration.register_training_worker()
@@ -155,6 +157,9 @@ def test_kv_channel_reaches_workers_on_other_nodes(monkeypatch, tmp_path):
     monkeypatch.setattr(ray_integration, "_REGISTRY_DIR", str(tmp_path))
     monkeypatch.setattr(ray_integration, "_REQUEST_POLL_INTERVAL", 0.01)
     monkeypatch.setattr(ray_integration, "_registered", False)
+    # Serve the request as the step-boundary flag: an immediate save would
+    # end the pytest process (see test_single_training_process_saves_at_once).
+    monkeypatch.setattr(ray_integration, "_IMMEDIATE_CHECKPOINT", False)
     monkeypatch.setenv(ray_integration.DRIVER_ENV, "head-pod:1")
     monkeypatch.setenv("RANK", "1")
     fluidcr.clear_migration_flags()
@@ -267,7 +272,7 @@ def test_ctrl_counts_gpu_held_by_a_descendant(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_single_ray_process_checkpoints_at_step_boundary(monkeypatch, tmp_path):
+def test_step_boundary_checkpoint_when_requested(monkeypatch, tmp_path):
     torch = pytest.importorskip("torch")
     from fluidcr.backends import pytorch as pt
 
@@ -288,13 +293,126 @@ def test_single_ray_process_checkpoints_at_step_boundary(monkeypatch, tmp_path):
     pt._maybe_coordinated_checkpoint(opt)
     assert calls == []
 
+    # No per-step look at the marker any more: the request thread sets the flag.
     (tmp_path / f"{os.getpid()}.checkpoint").write_text("1")
+    pt._maybe_coordinated_checkpoint(opt)
+    assert calls == []
+
+    fluidcr.request_checkpoint()
     try:
         with pytest.raises(SystemExit):
             pt._maybe_coordinated_checkpoint(opt)
     finally:
         fluidcr.clear_migration_flags()
     assert len(calls) == 1
+
+
+def test_several_ranks_keep_the_step_boundary(monkeypatch):
+    fluidcr.clear_migration_flags()
+    monkeypatch.setattr(ray_integration, "_single_training_process", lambda: False)
+    monkeypatch.setattr(ray_integration, "checkpoint_now", lambda: pytest.fail("saved at once"))
+    try:
+        ray_integration._serve_request()
+        assert fluidcr.checkpoint_requested()
+    finally:
+        fluidcr.clear_migration_flags()
+
+
+def test_immediate_checkpoint_can_be_turned_off(monkeypatch):
+    fluidcr.clear_migration_flags()
+    monkeypatch.setattr(ray_integration, "_IMMEDIATE_CHECKPOINT", False)
+    monkeypatch.setattr(ray_integration, "checkpoint_now", lambda: pytest.fail("saved at once"))
+    try:
+        ray_integration._serve_request()
+        assert fluidcr.checkpoint_requested()
+    finally:
+        fluidcr.clear_migration_flags()
+
+
+# A single Ray training process: the training loop runs on a secondary thread,
+# like Ray Train's training function. The request arrives through the marker
+# file while the thread is somewhere the old design never looked: evaluating
+# without optimizer steps, or inside a slow optimizer.step().
+IMMEDIATE_WORKER = r"""
+import json, os, sys, threading, time
+import torch
+import fluidcr
+from fluidcr import ray_integration
+
+phase = sys.argv[1]
+marker = os.path.join(sys.argv[2], f"{os.getpid()}.checkpoint")
+
+class SlowSGD(torch.optim.SGD):
+    # Updates its two parameters with a pause in between: a checkpoint taken
+    # inside it would see them disagree.
+    def step(self, closure=None):
+        a, b = self.param_groups[0]["params"]
+        with torch.no_grad():
+            a.add_(1.0)
+            if phase == "in-step" and int(a.item()) == 3:
+                open(marker, "w").write("1")
+            time.sleep(0.3)
+            b.add_(1.0)
+
+a = torch.nn.Parameter(torch.zeros(1))
+b = torch.nn.Parameter(torch.zeros(1))
+holder = torch.nn.Module()
+holder.a, holder.b = a, b
+opt = SlowSGD([a, b], lr=0.1)
+evals = [0]
+
+def train():
+    for _ in range(3):
+        opt.step()
+    print("STEPPED", opt._fluidcr_step, flush=True)
+    if phase == "eval":
+        open(marker, "w").write("1")
+        while True:  # evaluation: no optimizer.step() ever again
+            with torch.no_grad():
+                holder.a * 2
+            evals[0] += 1
+    while True:
+        opt.step()
+
+t = threading.Thread(target=train, daemon=True)
+t.start()
+t.join(30)
+print("NOT STOPPED", flush=True)
+sys.exit(3)
+"""
+
+
+@pytest.mark.skipif(not hasattr(__import__("threading"), "setprofile_all_threads"),
+                    reason="needs Python 3.12+")
+@pytest.mark.parametrize("phase", ["eval", "in-step"])
+def test_single_training_process_saves_at_once(tmp_path, phase):
+    torch = pytest.importorskip("torch")
+    registry = tmp_path / "registry"
+    script = tmp_path / "worker.py"
+    script.write_text(IMMEDIATE_WORKER)
+    job = tmp_path / "ckpt" / "job"
+    env = dict(os.environ)
+    env["PYTHONPATH"] = REPO_ROOT
+    env[ray_integration.DRIVER_ENV] = "driver-host:1"  # a Ray process, not the driver
+    env["FLUIDCR_RAY_REGISTRY_DIR"] = str(registry)
+    env["FLUIDCR_CHECKPOINT_PATH"] = str(job / "latest.pt")
+    env.pop("RANK", None)
+
+    start = time.time()
+    out = subprocess.run(
+        [sys.executable, "-u", str(script), phase, str(registry)],
+        env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60,
+    )
+    elapsed = time.time() - start
+    assert out.returncode == 99, out.stdout
+    assert "NOT STOPPED" not in out.stdout
+    saved = torch.load(job / "ray" / "rank0" / "latest.pt", weights_only=False)
+    a, b = (v.item() for v in saved["models"][0]["state_dict"].values())
+    steps = saved["step_counts"][0]
+    # Never half a step: both parameters moved once per counted step.
+    assert a == b == steps, (a, b, steps, out.stdout)
+    assert steps == 3, out.stdout
+    assert elapsed < 20, elapsed
 
 
 # ---------------------------------------------------------------------------

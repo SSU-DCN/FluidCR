@@ -72,6 +72,14 @@ _scope_start: tuple = (0, 0)
 # the handover (set by the notebook mode for the cell it re-runs).
 _pending_checkpoint: Optional[Dict[str, Any]] = None
 
+# The thread that trains (created the optimizer, steps it), and how many
+# optimizer steps it is inside right now. A checkpoint taken from another
+# thread (see ray_integration.checkpoint_now) holds the training thread
+# outside optimizer.step(), so parameters and optimizer state are never saved
+# half updated.
+_training_thread: Optional[int] = None
+_step_depth: int = 0
+
 # ---------------------------------------------------------------------------
 # Utility helpers
 # ---------------------------------------------------------------------------
@@ -740,9 +748,8 @@ def _maybe_coordinated_checkpoint(opt: Any) -> None:
 
     from fluidcr import ray_integration
 
-    if ray_integration.poll_checkpoint_request():
-        fluidcr.request_checkpoint()
-
+    # A Ray worker's request arrives through its background thread
+    # (ray_integration._watch_for_request), which sets the same flag.
     if not dist.is_available() or not dist.is_initialized() or dist.get_world_size() == 1:
         # A single process: no peer to agree with, the step boundary is enough.
         # Ray Train builds a process group even for one worker; skipping the
@@ -861,8 +868,14 @@ def _install_step_counter(opt: Any) -> None:
     # optimizer.step.__func__ when wrapping step; assigning a plain function
     # breaks with AttributeError on newer torch.
     def _counted_step(o: Any, *a: Any, **kw: Any) -> Any:
-        result = _orig_step(*a, **kw)
-        o._fluidcr_step += 1
+        global _training_thread, _step_depth
+        _training_thread = threading.get_ident()
+        _step_depth += 1
+        try:
+            result = _orig_step(*a, **kw)
+            o._fluidcr_step += 1
+        finally:
+            _step_depth -= 1
         # Coordinated-checkpoint rendezvous: a lockstep point across all
         # ranks where the backward all-reduce is done and no training
         # collective is in flight (no-op unless FLUIDCR_DISTRIBUTED=1).
@@ -981,6 +994,8 @@ def _apply_patches(_module: Any) -> None:
         # A Ray training worker announces itself to the driver (no-op elsewhere).
         from fluidcr import ray_integration
 
+        global _training_thread
+        _training_thread = threading.get_ident()
         ray_integration.register_training_worker()
 
         # Auto-resume on first optimizer creation

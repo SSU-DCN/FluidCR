@@ -129,7 +129,13 @@ def is_agent() -> bool:
     if has_training_state():
         return False
     handlers, others = _scan()
-    return bool(handlers or others)
+    # Ranks that already saved and exited count too: their exit is the verdict.
+    return bool(handlers or others or _ended_children())
+
+
+def is_forwarding() -> bool:
+    """True once this process started forwarding a checkpoint to its ranks."""
+    return _forwarding
 
 
 _RUNNING = object()
@@ -169,12 +175,67 @@ def _wait(pids: List[int], timeout: float) -> Dict[int, Optional[int]]:
     return codes
 
 
+def _ended_children() -> List[int]:
+    """Direct children that exited and were not reaped yet (zombies)."""
+    me = os.getpid()
+    return sorted(
+        pid for pid, ppid in _gpu.process_table().items()
+        if ppid == me and _state(pid) == "Z"
+    )
+
+
+def _verdict(pids: List[int], codes: Dict[int, Any]) -> int:
+    """The snapshot code when every pid exited with it, else a failure code."""
+    rc = EXIT_CODE
+    for pid in pids:
+        if pid not in codes or codes[pid] is _RUNNING:
+            warn(f"PID {pid} did not exit within {TIMEOUT:.0f}s of the checkpoint request.")
+            rc = 1
+        elif codes[pid] not in (None, EXIT_CODE):
+            warn(f"PID {pid} exited with {codes[pid]} instead of {EXIT_CODE} while checkpointing.")
+            if rc == EXIT_CODE:
+                rc = codes[pid] if codes[pid] and codes[pid] > 0 else 1
+    return rc
+
+
 def _kill_descendants() -> None:
     for pid in reversed(_gpu.descendants(os.getpid())):
         try:
             os.kill(pid, signal.SIGKILL)
         except OSError:
             pass
+
+
+def notify_parent() -> None:
+    """Tell the agent that started this rank that it is about to checkpoint.
+
+    A rank can decide to checkpoint without its agent having been asked: the
+    request reached another node, and the ranks agreed on it at a step
+    boundary. Signalling the parent makes it forward and wait (it is a no-op
+    for one already doing so) instead of treating the rank's exit as a failure.
+
+    Only an agent is signalled: never the Launcher (a direct Worker's parent),
+    and never a process without a SIGUSR1 handler, for which the signal is fatal.
+    """
+    parent = os.getppid()
+    if parent <= 1 or not _catches_sigusr1(parent):
+        return
+    launcher = os.environ.get("FLUIDCR_LAUNCHER_PID", "")
+    if launcher == str(parent):
+        return
+    cmd = _cmdline(parent)
+    if b"fluidcr-launcher" in cmd or b"fluidcr.launcher" in cmd:
+        return
+    # Only a launcher that kills its ranks on a non-zero exit needs this:
+    # torchrun (its ranks carry TORCHELASTIC_RUN_ID) and DeepSpeed's. Any other
+    # parent -- a script using multiprocessing, a test runner -- is left alone.
+    if not os.environ.get("TORCHELASTIC_RUN_ID") and b"deepspeed" not in cmd:
+        return
+    log(f"Rank {os.getpid()}: telling launcher process {parent} about the checkpoint.")
+    try:
+        os.kill(parent, signal.SIGUSR1)
+    except OSError:
+        pass
 
 
 def forward_and_exit() -> None:
@@ -184,11 +245,20 @@ def forward_and_exit() -> None:
         return
     _forwarding = True
 
-    found = targets()
+    # A rank that checkpointed on its own (see notify_parent) may already have
+    # exited, unreaped while this handler keeps the launcher's monitor loop
+    # from running: its exit code is the verdict, not a missing rank.
+    found, ended = targets(), _ended_children()
     deadline = time.monotonic() + STARTUP_WAIT
-    while not found and time.monotonic() < deadline:
+    while not found and not ended and time.monotonic() < deadline:
         time.sleep(0.5)
-        found = targets()
+        found, ended = targets(), _ended_children()
+    if not found and ended:
+        codes = _wait(ended, TIMEOUT)
+        rc = _verdict(ended, codes)
+        log(f"Launcher process {os.getpid()}: ranks done ({codes}); exiting with {rc}.")
+        _kill_descendants()
+        os._exit(rc)
     if not found:
         # Nothing below has FluidCR loaded yet: there is no state newer than the
         # last checkpoint, which the next Worker resumes from.
@@ -204,16 +274,9 @@ def forward_and_exit() -> None:
         except OSError:
             pass
 
-    codes = _wait(found, TIMEOUT)
-    rc = EXIT_CODE
-    for pid in found:
-        if pid not in codes:
-            warn(f"PID {pid} did not exit within {TIMEOUT:.0f}s of the checkpoint request.")
-            rc = 1
-        elif codes[pid] not in (None, EXIT_CODE):
-            warn(f"PID {pid} exited with {codes[pid]} instead of {EXIT_CODE} while checkpointing.")
-            if rc == EXIT_CODE:
-                rc = codes[pid] if codes[pid] and codes[pid] > 0 else 1
+    pids = found + [pid for pid in _ended_children() if pid not in found]
+    codes = _wait(pids, TIMEOUT)
+    rc = _verdict(pids, codes)
     log(f"Launcher process {os.getpid()}: ranks done ({codes}); exiting with {rc}.")
     _kill_descendants()
     os._exit(rc)

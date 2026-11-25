@@ -25,6 +25,7 @@ from fluidcr._config import (
     release_checkpoint_handover,
     warn,
 )
+from fluidcr import _safepoint
 from fluidcr.backends import AbstractBackend, register
 
 # ---------------------------------------------------------------------------
@@ -72,13 +73,10 @@ _scope_start: tuple = (0, 0)
 # the handover (set by the notebook mode for the cell it re-runs).
 _pending_checkpoint: Optional[Dict[str, Any]] = None
 
-# The thread that trains (created the optimizer, steps it), and how many
-# optimizer steps it is inside right now. A checkpoint taken from another
-# thread (see ray_integration.checkpoint_now) holds the training thread
-# outside optimizer.step(), so parameters and optimizer state are never saved
-# half updated.
+# The thread that trains (created the optimizer, steps it). Whether it is
+# inside optimizer.step() right now is tracked by fluidcr._safepoint, so
+# parameters and optimizer state are never saved half updated.
 _training_thread: Optional[int] = None
-_step_depth: int = 0
 
 # ---------------------------------------------------------------------------
 # Utility helpers
@@ -800,6 +798,11 @@ def _maybe_coordinated_checkpoint(opt: Any) -> None:
     world_size = dist.get_world_size()
 
     if rank_is_target(rank, targets):
+        # The request may have reached another node only: the launcher process
+        # above this rank (torchrun) must wait for its exit, not fail on it.
+        from fluidcr import agent
+
+        agent.notify_parent()
         if is_full(targets, world_size):
             log("Coordinated full checkpoint: this rank saves and exits.")
         else:
@@ -868,14 +871,15 @@ def _install_step_counter(opt: Any) -> None:
     # optimizer.step.__func__ when wrapping step; assigning a plain function
     # breaks with AttributeError on newer torch.
     def _counted_step(o: Any, *a: Any, **kw: Any) -> Any:
-        global _training_thread, _step_depth
+        global _training_thread
         _training_thread = threading.get_ident()
-        _step_depth += 1
+        _safepoint.enter_update()
         try:
             result = _orig_step(*a, **kw)
             o._fluidcr_step += 1
         finally:
-            _step_depth -= 1
+            # Serves a checkpoint requested during this step (one process).
+            _safepoint.exit_update()
         # Coordinated-checkpoint rendezvous: a lockstep point across all
         # ranks where the backward all-reduce is done and no training
         # collective is in flight (no-op unless FLUIDCR_DISTRIBUTED=1).

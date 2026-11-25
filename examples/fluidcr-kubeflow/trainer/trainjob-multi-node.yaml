@@ -1,0 +1,45 @@
+# Two node pods, one process and one GPU each, DDP over NCCL between the pods.
+# A checkpoint request reaches every pod; the two ranks agree on the next
+# optimizer-step boundary, save and exit, and both launchers park.
+#
+#   kubectl apply -f resource-claim-templates.yaml -f training-script.yaml \
+#                 -f training-runtime.yaml -f trainjob-multi-node.yaml
+#
+# The pods prefer gpu-1 but are not pinned to it: a restore may then place
+# each pod on its own node (fluidcr-kubeflow restore --place 1=gpu-3).
+apiVersion: trainer.kubeflow.org/v1alpha1
+kind: TrainJob
+metadata:
+  name: fluidcr-kf-multi
+  namespace: fluidcr-demo
+spec:
+  runtimeRef:
+    name: fluidcr-torch-distributed
+    kind: TrainingRuntime
+  trainer:
+    numNodes: 2
+    numProcPerNode: 1
+    args: ["/workspace/train.py"]
+    env:
+      - name: EPOCHS
+        value: "200"
+  runtimePatches:
+    - manager: fluidcr-demo/placement
+      trainingRuntimeSpec:
+        template:
+          spec:
+            replicatedJobs:
+              - name: node
+                template:
+                  spec:
+                    template:
+                      spec:
+                        affinity:
+                          nodeAffinity:
+                            preferredDuringSchedulingIgnoredDuringExecution:
+                              - weight: 100
+                                preference:
+                                  matchExpressions:
+                                    - key: kubernetes.io/hostname
+                                      operator: In
+                                      values: ["gpu-1"]

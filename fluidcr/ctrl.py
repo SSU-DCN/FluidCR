@@ -709,6 +709,16 @@ def status_snapshot() -> Dict:
             os.path.join(ds_dir, min(ds_steps, key=ds_steps.get), "latest.pt")
         )
 
+    # Ranks below torchrun save one file each under <checkpoint dir>/torchrun/rank<N>/.
+    torchrun_steps: Dict[str, int] = {}
+    if own_dir:
+        torchrun_steps = world_checkpoint_steps(os.path.join(own_dir, "torchrun"))
+    if own_step is None and torchrun_steps:
+        own_step = min(torchrun_steps.values())
+        own_meta = read_checkpoint_meta(
+            os.path.join(own_dir, "torchrun", min(torchrun_steps, key=torchrun_steps.get), "latest.pt")
+        )
+
     return {
         "checkpoint_dir": own_dir,
         "own_lock": bool(own_dir) and os.path.exists(os.path.join(own_dir, "lock")),
@@ -733,6 +743,7 @@ def status_snapshot() -> Dict:
         "checkpoint_steps": world_checkpoint_steps(),
         "ray_rank_steps": ray_steps,
         "deepspeed_rank_steps": ds_steps,
+        "torchrun_rank_steps": torchrun_steps,
     }
 
 

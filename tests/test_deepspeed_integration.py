@@ -217,6 +217,9 @@ _STUB_ENGINE = textwrap.dedent("""
         def backward(self, loss):
             (loss / self.gas).backward()
 
+        def gradient_accumulation_steps(self):
+            return self.gas
+
         def step(self):
             if (self.micro_steps + 1) % self.gas == 0:
                 self.optimizer.step()
@@ -242,7 +245,8 @@ _STUB_ENGINE = textwrap.dedent("""
 """)
 
 # 16 batches per epoch, 2 micro-batches per optimizer step. SIGNAL_AT is an odd
-# micro step: the checkpoint has to wait for the accumulation boundary.
+# micro step: one rank saves at once, as of the last accumulation boundary (or
+# waits for the next one with FLUIDCR_IMMEDIATE_CHECKPOINT=0).
 _TRAIN = textwrap.dedent("""
     import os, signal
     import torch
@@ -264,7 +268,11 @@ _TRAIN = textwrap.dedent("""
             loss = ((engine(x) - y) ** 2).mean()
             engine.backward(loss)
             engine.step()
-            if engine.micro_steps == signal_at:
+            # Once: a save before the boundary brings micro step 21 back.
+            marker = os.path.join(os.path.dirname(os.environ["FLUIDCR_CHECKPOINT_PATH"]), "signalled")
+            if engine.micro_steps == signal_at and not os.path.exists(marker):
+                os.makedirs(os.path.dirname(marker), exist_ok=True)
+                open(marker, "w").close()
                 os.kill(os.getpid(), signal.SIGUSR1)
     print("FINAL", engine.global_steps, engine.micro_steps,
           [round(v, 6) for v in model.weight.flatten().tolist()], flush=True)
@@ -282,9 +290,10 @@ def _stub_and_script(tmp_path):
     return stub, script
 
 
-def _run_to_completion(tmp_path, stub, script, signal_at):
+def _run_to_completion(tmp_path, stub, script, signal_at, extra_env=None):
     proc, log = _start_launcher(
-        tmp_path, [str(script)], {"SIGNAL_AT": str(signal_at)}, pythonpath=[str(stub)]
+        tmp_path, [str(script)], {"SIGNAL_AT": str(signal_at), **(extra_env or {})},
+        pythonpath=[str(stub)],
     )
     try:
         lock = tmp_path / "job" / "lock"
@@ -308,6 +317,7 @@ def _final(text):
 
 
 def test_deepspeed_engine_resumes_where_it_stopped(tmp_path, stubbed):
+    """One rank: saved at once, mid accumulation window."""
     stub, script = stubbed
     (tmp_path / "ref").mkdir()
     (tmp_path / "run").mkdir()
@@ -316,22 +326,35 @@ def test_deepspeed_engine_resumes_where_it_stopped(tmp_path, stubbed):
 
     # The optimizer built inside the engine is the engine's, not FluidCR's.
     assert "TRACKED_OPTIMIZERS 0" in text
-    # Saved at the boundary after micro step 21: global step 11, micro 22.
-    assert "DeepSpeed checkpoint at global step 11" in text
-    assert "DeepSpeed rank 0 resuming from global step 11" in text
-    assert "Resuming from epoch 1 (step 6/16)" in text
+    # Saved after micro step 21, as of the last boundary: global step 10, micro 20.
+    assert "DeepSpeed checkpoint now, one rank (global step 10)" in text
+    assert "DeepSpeed rank 0 resuming from global step 10" in text
+    assert "Resuming from epoch 1 (step 4/16)" in text
     resumed = text.split("Snapshot complete")[-1]
-    assert "EPOCH 1 STEP 3" not in resumed  # batches before the save are skipped
+    assert "EPOCH 1 STEP 3" not in resumed  # batches before the boundary are skipped
     assert "EPOCH 2 STEP 0 MICRO 32" in resumed
     assert "EPOCH 0" not in resumed  # the epoch loop resumes, not restarts
-    # Same weights as an uninterrupted run.
+    # Same weights as an uninterrupted run: micro-batch 21 was done again.
     assert _final(text) == _final(reference)
     assert _final(text).startswith("FINAL 32 64 ")
 
     root = tmp_path / "run" / "job" / "deepspeed"
-    assert (root / "fluidcr-latest").read_text() == "fluidcr-step11"
-    assert (root / "fluidcr-step11" / "fluidcr-rank0.pt").is_file()
+    assert (root / "fluidcr-latest").read_text() == "fluidcr-step10"
+    assert (root / "fluidcr-step10" / "fluidcr-rank0.pt").is_file()
     assert (root / "rank0" / "latest.pt.meta.json").is_file()
+
+
+def test_deepspeed_engine_waits_for_the_boundary_without_immediate(tmp_path, stubbed):
+    stub, script = stubbed
+    (tmp_path / "ref").mkdir()
+    (tmp_path / "run").mkdir()
+    reference = _run_to_completion(tmp_path / "ref", stub, script, 0)
+    text = _run_to_completion(tmp_path / "run", stub, script, 21,
+                              {"FLUIDCR_IMMEDIATE_CHECKPOINT": "0"})
+    # Saved at the boundary after micro step 21: global step 11, micro 22.
+    assert "DeepSpeed checkpoint at global step 11" in text
+    assert "Resuming from epoch 1 (step 6/16)" in text
+    assert _final(text) == _final(reference)
 
 
 def test_status_reports_deepspeed_rank_steps(tmp_path, monkeypatch, stubbed):

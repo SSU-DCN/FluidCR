@@ -20,6 +20,10 @@ In a process that built an engine through ``deepspeed.initialize``:
   all-reduce (every ``FLUIDCR_DEEPSPEED_POLL_STEPS`` boundaries), so all of
   them enter the save's collectives at the same step. SIGUSR1 only records the
   request.
+- With one rank, SIGUSR1 saves at once, or as soon as an ``engine.step()`` in
+  progress returns (see fluidcr._safepoint). The data position saved is that of
+  the last optimizer boundary: micro-batches of an unfinished
+  gradient-accumulation window are done again after the restore.
 - The save is ``engine.save_checkpoint`` (each rank writes its own ZeRO
   partition) into ``<checkpoint dir>/deepspeed/fluidcr-step<N>/``, next to a
   per-rank FluidCR file with the RNG states and the DataLoader position. Rank 0
@@ -42,6 +46,7 @@ import threading
 import weakref
 from typing import Any, List, Optional, Tuple
 
+from fluidcr import _safepoint
 from fluidcr._config import log, release_checkpoint_handover, warn
 from fluidcr.backends import AbstractBackend, register
 
@@ -135,6 +140,19 @@ def _world_size() -> int:
     return dist.get_world_size() if dist is not None else 1
 
 
+def _accumulation_steps(engine: Any) -> int:
+    gas = getattr(engine, "gradient_accumulation_steps", 1)
+    try:
+        return max(1, int(gas() if callable(gas) else gas))
+    except Exception:
+        return 1
+
+
+def single_rank() -> bool:
+    """True when the engines of this process have no peer rank."""
+    return _world_size() <= 1
+
+
 def _barrier() -> None:
     dist = _dist()
     if dist is not None and dist.get_world_size() > 1:
@@ -192,7 +210,11 @@ def _save_engine(engine: Any, idx: int) -> None:
     rank = _rank()
     world = _world_size()
     global_steps = int(engine.global_steps)
+    # Batches consumed up to the last optimizer boundary: a save between two
+    # boundaries (one rank, see checkpoint_now) does not keep the gradients
+    # accumulated since, so those micro-batches are done again.
     micro_steps = int(engine.micro_steps)
+    micro_steps -= micro_steps % _accumulation_steps(engine)
     tag = f"{TAG_PREFIX}{global_steps}"
     os.makedirs(os.path.join(root, tag), exist_ok=True)
 
@@ -325,6 +347,23 @@ def _at_step_boundary(engine: Any) -> None:
         return
     log(f"DeepSpeed checkpoint at global step {int(engine.global_steps)} "
         f"(rank {_rank()} of {_world_size()}).")
+    if _world_size() > 1:
+        # The launcher process above this rank (torchrun, deepspeed's) may not
+        # have been asked: make it wait for this exit (see fluidcr.agent).
+        from fluidcr import agent
+
+        agent.notify_parent()
+    fluidcr.start_checkpoint_watchdog(SAVE_TIMEOUT)
+    fluidcr.perform_checkpoint_and_exit(_BACKEND)
+
+
+def checkpoint_now() -> None:
+    """One rank: save the engines now and exit (outside ``engine.step()``)."""
+    import fluidcr
+
+    engines = _live_engines()
+    step = int(engines[0][1].global_steps) if engines else 0
+    log(f"DeepSpeed checkpoint now, one rank (global step {step}).")
     fluidcr.start_checkpoint_watchdog(SAVE_TIMEOUT)
     fluidcr.perform_checkpoint_and_exit(_BACKEND)
 
@@ -365,7 +404,12 @@ def _apply_patches(module: Any) -> None:
     @functools.wraps(original_step)
     def _patched_step(self: Any, *args: Any, **kwargs: Any) -> Any:
         before = self.global_steps
-        result = original_step(self, *args, **kwargs)
+        _safepoint.enter_update()
+        try:
+            result = original_step(self, *args, **kwargs)
+        finally:
+            # Serves a one-rank checkpoint requested during this step.
+            _safepoint.exit_update()
         if self.global_steps != before and any(e is self for _, e in _live_engines()):
             _at_step_boundary(self)
         return result

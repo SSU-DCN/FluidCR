@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fluidcr"
-version = "0.3.15"
+version = "0.3.17"
 description = "FluidCR: Heterogeneous GPU Migration framework for deep learning (PyTorch today, TensorFlow-ready)"
 readme = "README.md"
 requires-python = ">=3.6"
@@ -31,6 +31,7 @@ Homepage = "https://github.com/lehuannhatrang/FluidCR"
 [project.scripts]
 fluidcr-launcher = "fluidcr.launcher:main_cli"
 fluidcr-ctrl = "fluidcr.ctrl:main_cli"
+fluidcr-kubeflow = "fluidcr.kubeflow.cli:main_cli"
 
 [tool.setuptools]
 py-modules = ["sitecustomize"]

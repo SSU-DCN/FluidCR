@@ -38,6 +38,7 @@ import sys
 import threading
 from typing import Any, Iterable, Iterator, Optional, Tuple
 
+from fluidcr import _safepoint
 from fluidcr._config import CHECKPOINT_PATH, EXIT_CODE, checkpoint_path, log, warn
 from fluidcr._hook import install_hook
 from fluidcr.backends import get_active, get_backends
@@ -675,11 +676,12 @@ def perform_checkpoint_and_exit(backend: Any = None) -> None:
 def _sigusr1_handler(signum: int, frame: Any) -> None:
     """Checkpoint on SIGUSR1.
 
-    Single-GPU: save and exit immediately.
-    Distributed (``FLUIDCR_DISTRIBUTED=1``): record the request only and return.
-    Touching NCCL/CUDA from this async handler would corrupt the communicator
-    (see the module note above); the optimizer-step hook performs the actual
-    coordinated save once every rank has agreed.
+    When the save happens follows one rule for every framework (see
+    fluidcr._safepoint): one training process saves now, or as soon as the
+    weight update in progress returns; several ranks
+    (``FLUIDCR_DISTRIBUTED=1``, Ray, DeepSpeed) only record the request here
+    and agree on the next update boundary. Touching NCCL/CUDA collectives from
+    this async handler would corrupt the communicator.
     """
     # Ray: the driver fans the request out to its training workers and tears
     # the local Ray instance down itself, on its own timeout; a training worker
@@ -693,11 +695,17 @@ def _sigusr1_handler(signum: int, frame: Any) -> None:
         request_checkpoint()
         return
 
-    # DeepSpeed: the engine saves at its next step boundary, where every rank
-    # agrees first (see deepspeed_integration); the watchdog is armed there.
+    # DeepSpeed: one rank saves now or when engine.step() returns; several
+    # ranks agree at the next engine step boundary (see deepspeed_integration),
+    # where the watchdog is armed.
     from fluidcr import deepspeed_integration as _ds
 
     if _ds.owns_checkpoint():
+        if _safepoint.IMMEDIATE and _ds.single_rank():
+            log("SIGUSR1 received. DeepSpeed, one rank: checkpoint "
+                + ("after the engine step in progress." if _safepoint.in_update() else "now."))
+            _safepoint.serve(_ds.checkpoint_now)
+            return
         log("SIGUSR1 received. DeepSpeed: checkpoint at the next engine step boundary.")
         request_checkpoint()
         return
@@ -706,8 +714,20 @@ def _sigusr1_handler(signum: int, frame: Any) -> None:
     # ranks below it checkpoint, it waits for them (see fluidcr.agent).
     from fluidcr import agent as _agent
 
-    if _agent.is_agent():
+    # Already forwarding: a second request (a rank's notify_parent) changes nothing.
+    if _agent.is_forwarding() or _agent.is_agent():
         _agent.forward_and_exit()
+        return
+
+    # Jupyter kernel run as the Worker (FLUIDCR_NOTEBOOK=1): the checkpoint is
+    # the whole user namespace, saved whether or not torch was imported. No
+    # watchdog: it would end the kernel halfway through the snapshot.
+    from fluidcr import notebook as _notebook
+
+    if _notebook.attached():
+        if _safepoint.in_update():
+            _notebook._report("SIGUSR1 received inside optimizer.step(); saving when it returns.")
+        _safepoint.serve(_notebook.checkpoint_and_exit)
         return
 
     # Thread-based watchdog: GUARANTEED to fire even if the main thread is
@@ -716,20 +736,15 @@ def _sigusr1_handler(signum: int, frame: Any) -> None:
     # next collective hangs, and this watchdog still forces the exit code.
     _start_watchdog_thread()
 
-    # Jupyter kernel run as the Worker (FLUIDCR_NOTEBOOK=1): the checkpoint is
-    # the whole user namespace, saved whether or not torch was imported.
-    from fluidcr import notebook as _notebook
-
-    if _notebook.attached():
-        _notebook.checkpoint_and_exit()
-        return
-
     backend = get_active()
     if backend is None:
         log("SIGUSR1 received but no ML framework imported -- nothing to save.")
         exit_for_checkpoint()
 
-    if distributed_checkpoint_enabled():
+    # Several ranks: record the request; the optimizer-step hook saves once
+    # every rank has agreed. A rank alone in its process group (torchrun with
+    # one process, a TrainJob with one node and one process) has no peer.
+    if distributed_checkpoint_enabled() and not _safepoint.single_training_process():
         log(
             "SIGUSR1 received. Distributed mode: deferring to the next "
             "optimizer-step boundary for a coordinated checkpoint."
@@ -737,8 +752,9 @@ def _sigusr1_handler(signum: int, frame: Any) -> None:
         request_checkpoint()
         return
 
-    log("SIGUSR1 received.")
-    perform_checkpoint_and_exit(backend)
+    log("SIGUSR1 received. One training process: checkpoint "
+        + ("after the optimizer step in progress." if _safepoint.in_update() else "now."))
+    _safepoint.serve(lambda: perform_checkpoint_and_exit(backend))
 
 
 if hasattr(signal, "SIGUSR1"):
@@ -756,6 +772,16 @@ for _backend in get_backends():
 from fluidcr import ray_integration as _ray_integration  # noqa: E402
 
 _ray_integration.install()
+
+# Loaded now, not first inside the SIGUSR1 handler: ranks that agreed on a
+# checkpoint signal their agent almost together (agent.notify_parent), and a
+# second handler run during that first import would find the module half-built.
+from fluidcr import agent as _agent_module  # noqa: E402,F401
+
+# One checkpoint file per rank below torchrun (see fluidcr.torchrun).
+from fluidcr import torchrun as _torchrun  # noqa: E402
+
+_torchrun.install()
 
 # Jupyter kernel as the Worker; a no-op unless FLUIDCR_NOTEBOOK is set.
 from fluidcr import notebook as _notebook_mode  # noqa: E402

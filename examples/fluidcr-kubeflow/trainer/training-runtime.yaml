@@ -1,0 +1,142 @@
+# Kubeflow Trainer v2 torch runtime with FluidCR. Every node pod runs
+#
+#   fluidcr-launcher torchrun <trainer.args of the TrainJob>
+#
+# torchrun reads the PET_* variables the Trainer's torch plugin injects into
+# container "node" (nodes, processes per node, node rank, master address), so
+# a TrainJob only names its script:
+#
+#   trainer:
+#     args: ["/workspace/train.py"]
+#
+# Checkpoint files go to the shared claim, one directory per TrainJob and node:
+#
+#   /checkpoint/fluidcr-kubeflow/jobs/<trainjob>/            FLUIDCR_CHECKPOINT_DIR (manifest, generation)
+#   /checkpoint/fluidcr-kubeflow/jobs/<trainjob>/node<i>/     launcher lock of node pod i
+#   /checkpoint/fluidcr-kubeflow/jobs/<trainjob>/node<i>/torchrun/rank<r>/latest.pt
+#
+# Checkpoint and restore with fluidcr-kubeflow (see checkpoint-restore.sh).
+apiVersion: trainer.kubeflow.org/v1alpha1
+kind: TrainingRuntime
+metadata:
+  name: fluidcr-torch-distributed
+  namespace: fluidcr-demo
+  labels:
+    trainer.kubeflow.org/framework: torch
+spec:
+  mlPolicy:
+    numNodes: 1
+    torch: {}
+  template:
+    spec:
+      replicatedJobs:
+        - name: node
+          template:
+            metadata:
+              labels:
+                trainer.kubeflow.org/trainjob-ancestor-step: trainer
+            spec:
+              # A failed node pod is not retried: a fresh container would start
+              # the job over (a restored one never runs the command again).
+              backoffLimit: 0
+              template:
+                metadata:
+                  labels:
+                    # Lets the patched CRI-O remap the HAMi per-pod mount on restore.
+                    hami.io/dra: "true"
+                spec:
+                  restartPolicy: Never
+                  resourceClaims:
+                    - name: gpu
+                      resourceClaimTemplateName: fluidcr-kf-gpu
+                  containers:
+                    - name: node
+                      image: 192.168.40.246:30080/anhvt/kernel-pytorch-gpu:3.2.3-cu128
+                      imagePullPolicy: IfNotPresent
+                      command:
+                        - /bin/bash
+                        - -c
+                        - |
+                          set -e
+                          pip install -q --no-index --no-deps --force-reinstall /checkpoint/fluidcr-kubeflow/dist/fluidcr-*.whl
+                          # A new pod starts its node from scratch; a CRIU-restored
+                          # container does not run this command again. FRESH_START=0
+                          # resumes a new pod from the files of an earlier one.
+                          if [ "${FRESH_START:-1}" = "1" ]; then
+                            rm -rf "$(dirname "$FLUIDCR_CHECKPOINT_PATH")"
+                          fi
+                          exec fluidcr-launcher --debug torchrun "$@"
+                        - fluidcr-launcher
+                      env:
+                        # The TrainJob (JobSet) name and the node index, for the paths below.
+                        - name: TRAINJOB_NAME
+                          valueFrom:
+                            fieldRef:
+                              fieldPath: metadata.labels['jobset.sigs.k8s.io/jobset-name']
+                        - name: NODE_INDEX
+                          valueFrom:
+                            fieldRef:
+                              fieldPath: metadata.annotations['batch.kubernetes.io/job-completion-index']
+                        - name: FLUIDCR_CHECKPOINT_DIR
+                          value: /checkpoint/fluidcr-kubeflow/jobs/$(TRAINJOB_NAME)
+                        - name: FLUIDCR_CHECKPOINT_PATH
+                          value: /checkpoint/fluidcr-kubeflow/jobs/$(TRAINJOB_NAME)/node$(NODE_INDEX)/latest.pt
+                        # Several ranks agree on a checkpoint at an optimizer-step
+                        # boundary; a job of one process stops at once.
+                        - name: FLUIDCR_DISTRIBUTED
+                          value: "1"
+                        - name: FLUIDCR_REGISTRY_DIR
+                          value: /tmp/fluidcr-workers
+                        - name: OMP_NUM_THREADS
+                          value: "1"
+                        - name: NCCL_SOCKET_IFNAME
+                          value: eth0
+                        - name: NCCL_IB_DISABLE
+                          value: "1"
+                        # HAMi-core's cuMemCreate hook crashes on NCCL's host-memory
+                        # cuMem buffers (SIGSEGV in libvgpu.so).
+                        - name: NCCL_CUMEM_HOST_ENABLE
+                          value: "0"
+                        # Cap the CPU ISA at AVX2 so an archive from gpu-1 (AVX-512)
+                        # restores on gpu-3 (no AVX-512). Set when the pod is created:
+                        # a restored process keeps the environment it was dumped with.
+                        - name: GLIBC_TUNABLES
+                          value: "glibc.cpu.hwcaps=-AVX512F,-AVX512BW,-AVX512CD,-AVX512DQ,-AVX512VL,-AVX512_VBMI,-AVX512_VBMI2,-AVX512_VNNI,-AVX512_BITALG,-AVX512_VPOPCNTDQ,-AVX512_IFMA,-AVX512_BF16,-AVX512_FP16"
+                        - name: ATEN_CPU_CAPABILITY
+                          value: "avx2"
+                        - name: MKL_ENABLE_INSTRUCTIONS
+                          value: "AVX2"
+                        - name: OPENBLAS_CORETYPE
+                          value: "Haswell"
+                        - name: NPY_DISABLE_CPU_FEATURES
+                          value: "AVX512F AVX512CD AVX512_SKX AVX512_CLX AVX512_CNL AVX512_ICL"
+                      ports:
+                        - name: fluidcr-ctrl
+                          containerPort: 8298
+                      resources:
+                        requests:
+                          cpu: "2"
+                          memory: 8Gi
+                        limits:
+                          cpu: "4"
+                          memory: 16Gi
+                        claims:
+                          - name: gpu
+                      volumeMounts:
+                        - name: workspace
+                          mountPath: /workspace
+                        - name: checkpoint
+                          mountPath: /checkpoint
+                        - name: dshm
+                          mountPath: /dev/shm
+                  volumes:
+                    - name: workspace
+                      configMap:
+                        name: fluidcr-kf-train-script
+                    - name: checkpoint
+                      persistentVolumeClaim:
+                        claimName: fluidcr-checkpoint-shared
+                    - name: dshm
+                      emptyDir:
+                        medium: Memory
+                        sizeLimit: 4Gi

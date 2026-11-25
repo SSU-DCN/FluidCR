@@ -1,0 +1,38 @@
+# One node, one process, one GPU on gpu-1 (V100). A checkpoint stops it at once.
+#
+#   kubectl apply -f resource-claim-templates.yaml -f training-script.yaml \
+#                 -f training-runtime.yaml -f trainjob-single.yaml
+#
+# The runtime's claim takes a V100 or the RTX 5090, so the node decides the
+# GPU. Patching claims in a TrainJob needs the Trainer's alpha feature gate
+# TrainJobDynamicResourceAllocation, the node selector does not.
+apiVersion: trainer.kubeflow.org/v1alpha1
+kind: TrainJob
+metadata:
+  name: fluidcr-kf-single
+  namespace: fluidcr-demo
+spec:
+  runtimeRef:
+    name: fluidcr-torch-distributed
+    kind: TrainingRuntime
+  trainer:
+    numNodes: 1
+    numProcPerNode: 1
+    args: ["/workspace/train.py"]
+    env:
+      - name: EPOCHS
+        value: "200"
+  runtimePatches:
+    - manager: fluidcr-demo/placement
+      trainingRuntimeSpec:
+        template:
+          spec:
+            replicatedJobs:
+              - name: node
+                template:
+                  spec:
+                    template:
+                      spec:
+                        # A hostname nodeSelector, never nodeName (that skips DRA allocation).
+                        nodeSelector:
+                          kubernetes.io/hostname: gpu-1

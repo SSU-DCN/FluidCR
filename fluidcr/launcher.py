@@ -124,6 +124,8 @@ def _build_env() -> Dict[str, str]:
     else:
         env["PYTHONPATH"] = _PAYLOAD_DIR
     env["FLUIDCR_CHECKPOINT_PATH"] = CHECKPOINT_PATH
+    # Lets a rank tell its parent apart from the Launcher (fluidcr.agent.notify_parent).
+    env["FLUIDCR_LAUNCHER_PID"] = str(os.getpid())
 
     # Propagate logging verbosity to the Worker via FLUIDCR_LOG_LEVEL so that
     # ``fluidcr._config.log()`` respects the launcher's ``--debug`` flag.

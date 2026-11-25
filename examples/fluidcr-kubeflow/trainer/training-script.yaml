@@ -1,0 +1,66 @@
+# A plain PyTorch DDP script for torchrun: an MLP on fixed fake data, a
+# DistributedSampler, AdamW and a cosine LR schedule. It holds no FluidCR code.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fluidcr-kf-train-script
+  namespace: fluidcr-demo
+data:
+  train.py: |
+    import os
+    import socket
+    import time
+
+    import torch
+    import torch.distributed as dist
+    import torch.nn as nn
+    import torch.nn.functional as F
+    from torch.utils.data import DataLoader, DistributedSampler, TensorDataset
+
+    EPOCHS = int(os.environ.get("EPOCHS", "50"))
+    BATCH = int(os.environ.get("BATCH", "64"))
+    HIDDEN = int(os.environ.get("HIDDEN", "2048"))
+    SAMPLES = int(os.environ.get("SAMPLES", "16384"))
+    STEP_DELAY = float(os.environ.get("STEP_DELAY", "0.05"))
+    LOG_EVERY = int(os.environ.get("LOG_EVERY", "20"))
+
+    dist.init_process_group("nccl")
+    rank, world = dist.get_rank(), dist.get_world_size()
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(local_rank)
+    device = torch.device("cuda", local_rank)
+    print(f"[rank {rank}/{world}] host={socket.gethostname()} gpu={torch.cuda.get_device_name(local_rank)}", flush=True)
+
+    # Fixed fake classification data: the same on every rank and every run.
+    gen = torch.Generator().manual_seed(1234)
+    inputs = torch.randn(SAMPLES, 512, generator=gen)
+    labels = (inputs @ torch.randn(512, 10, generator=gen)).argmax(dim=1)
+    dataset = TensorDataset(inputs, labels)
+    sampler = DistributedSampler(dataset, num_replicas=world, rank=rank, shuffle=True, seed=0)
+    loader = DataLoader(dataset, batch_size=BATCH, sampler=sampler)
+
+    model = nn.Sequential(
+        nn.Linear(512, HIDDEN), nn.ReLU(),
+        nn.Linear(HIDDEN, HIDDEN), nn.ReLU(),
+        nn.Linear(HIDDEN, 10),
+    ).to(device)
+    model = nn.parallel.DistributedDataParallel(model, device_ids=[local_rank])
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=EPOCHS * len(loader))
+
+    for epoch in range(EPOCHS):
+        sampler.set_epoch(epoch)
+        for step, (x, y) in enumerate(loader):
+            x, y = x.to(device), y.to(device)
+            loss = F.cross_entropy(model(x), y)
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+            scheduler.step()
+            if step % LOG_EVERY == 0:
+                print(f"[rank {rank}/{world}] Epoch {epoch} | Step {step}/{len(loader)} | "
+                      f"loss {loss.item():.4f} | lr {scheduler.get_last_lr()[0]:.3e}", flush=True)
+            time.sleep(STEP_DELAY)
+
+    print(f"[rank {rank}/{world}] training finished", flush=True)
+    dist.destroy_process_group()

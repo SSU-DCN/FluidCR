@@ -52,7 +52,7 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from fluidcr import _config
+from fluidcr import _config, _safepoint
 from fluidcr._config import EXIT_CODE, RESUME_FD_ENV, SAVE_FD_ENV, log, warn
 
 # "<hostname>:<pid>" of the driver; set when it imports ray and handed to every
@@ -91,11 +91,10 @@ _REQUEST_POLL_INTERVAL: float = float(os.environ.get("FLUIDCR_RAY_POLL_INTERVAL"
 # How often a worker looks for the driver's marker file on its own node.
 _LOCAL_POLL_INTERVAL: float = float(os.environ.get("FLUIDCR_RAY_LOCAL_POLL_INTERVAL", "0.05"))
 
-# One training process: pause the training thread and save at once (1), or
-# wait for the next optimizer.step() (0).
-_IMMEDIATE_CHECKPOINT: bool = os.environ.get(
-    "FLUIDCR_RAY_IMMEDIATE_CHECKPOINT", "1"
-).strip().lower() not in ("0", "false", "no")
+# One training process: pause the training thread and save at once (True), or
+# wait for the next optimizer.step() (False). Shared with every framework:
+# FLUIDCR_IMMEDIATE_CHECKPOINT, or the older FLUIDCR_RAY_IMMEDIATE_CHECKPOINT.
+_IMMEDIATE_CHECKPOINT: bool = _safepoint.IMMEDIATE
 
 # How long an immediate save waits for the training thread to stop.
 _PAUSE_GRACE: float = float(os.environ.get("FLUIDCR_RAY_PAUSE_GRACE", "0.2"))
@@ -462,17 +461,10 @@ def _single_training_process() -> bool:
     """True unless this worker is one rank of a process group with peers.
 
     Stopping one rank at once would leave the others inside a collective, so
-    several ranks keep agreeing on a step boundary first.
+    several ranks keep agreeing on a step boundary first. A Ray task without a
+    process group is one process.
     """
-    dist = sys.modules.get("torch.distributed")
-    if dist is None:
-        return True
-    try:
-        if dist.is_available() and dist.is_initialized():
-            return dist.get_world_size() <= 1
-    except Exception:
-        return False
-    return True
+    return _safepoint.single_training_process(unknown=True)
 
 
 def _can_pause_threads() -> bool:
@@ -516,7 +508,7 @@ def checkpoint_now() -> None:
     def _hold(frame: Any, event: str, _arg: Any) -> None:
         if (
             threading.get_ident() == target
-            and pt._step_depth == 0
+            and not _safepoint.in_update()
             and event in ("call", "c_call")
             and _holds_no_stdlib_lock(frame)
         ):
@@ -531,7 +523,7 @@ def checkpoint_now() -> None:
         # start another without being held, so saving is safe even before it is.
         deadline = time.monotonic() + _PAUSE_GRACE
         while not paused.is_set():
-            if pt._step_depth == 0 and time.monotonic() >= deadline:
+            if not _safepoint.in_update() and time.monotonic() >= deadline:
                 log("Ray: training thread busy outside optimizer.step(); saving anyway.", level="DEBUG")
                 break
             time.sleep(0.001)

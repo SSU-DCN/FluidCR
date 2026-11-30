@@ -1,0 +1,73 @@
+# Kubeflow Trainer's torch runtime without FluidCR, for comparison with
+# ../training-runtime.yaml. It follows the upstream ClusterTrainingRuntime
+# torch-distributed (mlPolicy.torch, one ReplicatedJob "node", container
+# "node"); what differs is only what this cluster needs:
+#
+# - the image: the upstream pytorch/pytorch:*-cuda13.4 has no sm_70 build, so
+#   it does not run on the V100s; kernel-pytorch-gpu has torch 2.10.0+cu128;
+# - the GPU through a HAMi DRA claim (fluidcr-demo is excluded from the HAMi
+#   webhook), and NCCL_CUMEM_HOST_ENABLE=0 for HAMi-core;
+# - the training script from the shared ConfigMap, and a larger /dev/shm.
+#
+# The TrainJob gives the command (torchrun ...); the Trainer injects the PET_*
+# variables torchrun reads.
+apiVersion: trainer.kubeflow.org/v1alpha1
+kind: TrainingRuntime
+metadata:
+  name: torch-distributed-plain
+  namespace: fluidcr-demo
+  labels:
+    trainer.kubeflow.org/framework: torch
+spec:
+  mlPolicy:
+    numNodes: 1
+    torch: {}
+  template:
+    spec:
+      replicatedJobs:
+        - name: node
+          template:
+            metadata:
+              labels:
+                trainer.kubeflow.org/trainjob-ancestor-step: trainer
+            spec:
+              template:
+                spec:
+                  resourceClaims:
+                    - name: gpu
+                      resourceClaimTemplateName: fluidcr-kf-gpu
+                  containers:
+                    - name: node
+                      image: 192.168.40.246:30080/anhvt/kernel-pytorch-gpu:3.2.3-cu128
+                      imagePullPolicy: IfNotPresent
+                      env:
+                        - name: OMP_NUM_THREADS
+                          value: "1"
+                        - name: NCCL_SOCKET_IFNAME
+                          value: eth0
+                        - name: NCCL_IB_DISABLE
+                          value: "1"
+                        - name: NCCL_CUMEM_HOST_ENABLE
+                          value: "0"
+                      resources:
+                        requests:
+                          cpu: "2"
+                          memory: 8Gi
+                        limits:
+                          cpu: "4"
+                          memory: 16Gi
+                        claims:
+                          - name: gpu
+                      volumeMounts:
+                        - name: workspace
+                          mountPath: /workspace
+                        - name: dshm
+                          mountPath: /dev/shm
+                  volumes:
+                    - name: workspace
+                      configMap:
+                        name: fluidcr-kf-train-script
+                    - name: dshm
+                      emptyDir:
+                        medium: Memory
+                        sizeLimit: 4Gi

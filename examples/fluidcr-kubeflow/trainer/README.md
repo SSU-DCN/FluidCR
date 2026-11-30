@@ -1,5 +1,7 @@
 # FluidCR with Kubeflow Trainer
 
+[Tiếng Việt](README.vi.md)
+
 FluidCR checkpoints and restores Kubeflow Trainer v2 TrainJobs with CRIU,
 without changes to the training script: a running job is parked, its node
 pods are dumped, and the TrainJob comes back from the archives on the same
@@ -23,6 +25,8 @@ types, continuing from the step it saved.
 | [trainjob-single.yaml](trainjob-single.yaml) | TrainJob `fluidcr-kf-single`: 1 node x 1 process, pinned to gpu-1 |
 | [trainjob-multi-node.yaml](trainjob-multi-node.yaml) | TrainJob `fluidcr-kf-multi`: 2 nodes x 1 process, DDP over NCCL between the pods, prefers gpu-1 |
 | [fluidcr-kubeflow.sh](fluidcr-kubeflow.sh) | Runs `fluidcr-kubeflow` from this checkout in namespace `fluidcr-demo` |
+| [without-fluidcr/training-runtime.yaml](without-fluidcr/training-runtime.yaml) | TrainingRuntime `torch-distributed-plain`: the upstream torch runtime without FluidCR, for comparison |
+| [without-fluidcr/trainjob.yaml](without-fluidcr/trainjob.yaml) | TrainJob `plain-kf-ddp`: 2 nodes x 1 process on gpu-1, command `torchrun /workspace/train.py` |
 
 The cluster side lives in the FluidCR package (`fluidcr/kubeflow/`, command
 `fluidcr-kubeflow`); it needs only `kubectl`, and `ssh` to move archives.
@@ -116,6 +120,54 @@ FluidCR settings in the runtime (container `node`):
 | `FLUIDCR_DISTRIBUTED` | `1` | Several ranks agree on the step boundary; one process stops at once |
 | `FRESH_START` | `1` (default) | A new node pod clears its node directory; a restored container never runs the command again. `0` resumes a new pod from the files of an earlier one |
 | `FLUIDCR_IMMEDIATE_CHECKPOINT` | `1` (default) | `0`: one process also waits for the next optimizer step |
+
+## Kubeflow Trainer without FluidCR
+
+[without-fluidcr/](without-fluidcr/) runs the same script on the Trainer's own
+torch runtime, to see how the Trainer works before FluidCR is added. The
+runtime follows the upstream `torch-distributed`; only the image (the upstream
+CUDA 13 PyTorch image has no V100 build), the HAMi claim and the NCCL settings
+differ.
+
+```bash
+cd examples/fluidcr-kubeflow/trainer
+kubectl apply -f resource-claim-templates.yaml -f training-script.yaml \
+              -f without-fluidcr/training-runtime.yaml -f without-fluidcr/trainjob.yaml
+L=jobset.sigs.k8s.io/jobset-name=plain-kf-ddp
+
+# What the Trainer built from the TrainJob
+kubectl get trainjob,jobset -n fluidcr-demo
+kubectl get jobs,pods,svc -n fluidcr-demo -l $L -o wide
+kubectl get jobset -n fluidcr-demo plain-kf-ddp -o yaml     # runtime + TrainJob + PET_* merged
+
+# Inside a node pod: hostname, PET_* variables, torchrun and its rank
+P0=$(kubectl get pods -n fluidcr-demo -l $L,batch.kubernetes.io/job-completion-index=0 -o name)
+kubectl exec -n fluidcr-demo $P0 -c node -- bash -c 'hostname; env | grep ^PET_; ps -eo pid,ppid,cmd'
+kubectl logs -n fluidcr-demo $P0 -f
+
+# Suspend and resume: the pods are deleted, the new ones start from epoch 0
+kubectl patch trainjob -n fluidcr-demo plain-kf-ddp --type=merge -p '{"spec":{"suspend":true}}'
+kubectl get pods -n fluidcr-demo -l $L
+kubectl patch trainjob -n fluidcr-demo plain-kf-ddp --type=merge -p '{"spec":{"suspend":false}}'
+
+# One node pod lost: the Job replaces it, the other rank waits in NCCL
+kubectl delete -n fluidcr-demo $(kubectl get pods -n fluidcr-demo -l $L,batch.kubernetes.io/job-completion-index=1 -o name)
+kubectl get job -n fluidcr-demo plain-kf-ddp-node-0 -o jsonpath='{.status}'
+
+kubectl delete trainjob -n fluidcr-demo plain-kf-ddp
+```
+
+Seen on 2026-11-30 (Trainer v2.4.0):
+
+| Step | Result |
+|---|---|
+| Create | TrainJob -> JobSet `plain-kf-ddp` -> Job `plain-kf-ddp-node-0` (Indexed, 2 completions, `backoffLimit: 6`, `restartPolicy: OnFailure`) -> pods `node-0-0`, `node-0-1`; headless Service `plain-kf-ddp` (port 29500) |
+| Node pod | Hostname `plain-kf-ddp-node-0-0`; `PET_NNODES=2`, `PET_NPROC_PER_NODE=1`, `PET_NODE_RANK=0`, `PET_MASTER_ADDR=plain-kf-ddp-node-0-0.plain-kf-ddp`, `PET_MASTER_PORT=29500`; torchrun is PID 1, the rank its child |
+| Suspend at epoch 6, resume | Pods deleted, JobSet suspended; after the resume the new pods train from epoch 0 step 0. The TrainJob condition is `Suspended=False, Resumed` |
+| Delete node pod 1 | The Job counts one failure and creates a new pod 1, whose container restarts once (`OnFailure`); rank 0 stays in the collective of the lost rank with no progress. NCCL's timeout (10 min by default, not waited for here) then fails it, and the ranks start over from the image command |
+
+The same three events with FluidCR: `fluidcr-kubeflow checkpoint` first, and
+the restore continues from the saved step (see [With FluidCR](#with-fluidcr)).
 
 ## Architecture
 

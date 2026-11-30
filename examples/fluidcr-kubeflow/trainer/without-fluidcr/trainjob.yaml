@@ -1,0 +1,35 @@
+# A TrainJob on the runtime without FluidCR: 2 node pods x 1 process on gpu-1,
+# DDP over NCCL between the pods. The command is torchrun itself; the PET_*
+# variables give it the node count, the node rank and node pod 0's address.
+#
+#   kubectl apply -f ../resource-claim-templates.yaml -f ../training-script.yaml \
+#                 -f training-runtime.yaml -f trainjob.yaml
+apiVersion: trainer.kubeflow.org/v1alpha1
+kind: TrainJob
+metadata:
+  name: plain-kf-ddp
+  namespace: fluidcr-demo
+spec:
+  runtimeRef:
+    name: torch-distributed-plain
+    kind: TrainingRuntime
+  trainer:
+    numNodes: 2
+    numProcPerNode: 1
+    command: ["torchrun", "/workspace/train.py"]
+    env:
+      - name: EPOCHS
+        value: "20"
+  runtimePatches:
+    - manager: fluidcr-demo/placement
+      trainingRuntimeSpec:
+        template:
+          spec:
+            replicatedJobs:
+              - name: node
+                template:
+                  spec:
+                    template:
+                      spec:
+                        nodeSelector:
+                          kubernetes.io/hostname: gpu-1

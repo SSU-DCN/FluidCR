@@ -20,7 +20,7 @@ import pytest
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO_ROOT)
 
-from fluidcr import _config, agent  # noqa: E402
+from fluidcr import _config, agent, launcher  # noqa: E402
 
 LAUNCHER = "import sys; from fluidcr.launcher import main_cli; sys.exit(main_cli())"
 
@@ -39,7 +39,7 @@ def test_inherited_fd_rejects_a_reused_descriptor_number(monkeypatch, tmp_path):
 
 
 def test_inherited_fd_accepts_the_launchers_memfd(monkeypatch):
-    fd = os.memfd_create("fluidcr-checkpoint")
+    fd = launcher._memfd_create("fluidcr-checkpoint")
     try:
         monkeypatch.setenv(_config.SAVE_FD_ENV, str(fd))
         assert _config.inherited_fd(_config.SAVE_FD_ENV) == fd

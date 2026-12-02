@@ -37,7 +37,7 @@ def _import_dynamo_with_real_range():
 _import_dynamo_with_real_range()
 
 import fluidcr  # noqa: E402
-from fluidcr import _ast_scan, notebook  # noqa: E402
+from fluidcr import _ast_scan, launcher, notebook  # noqa: E402
 from fluidcr._config import RESUME_FD_ENV, SAVE_FD_ENV  # noqa: E402
 from fluidcr.backends import pytorch as pt  # noqa: E402
 
@@ -83,7 +83,7 @@ class Shell:
 @pytest.fixture
 def handover(monkeypatch):
     """One memfd shared by the dying kernel (save) and the respawned one (resume)."""
-    fd = os.memfd_create("fluidcr-test")
+    fd = launcher._memfd_create("fluidcr-test")
     monkeypatch.setenv(SAVE_FD_ENV, str(fd))
     monkeypatch.delenv(RESUME_FD_ENV, raising=False)
     monkeypatch.setattr(notebook, "RERUN", False)
@@ -322,7 +322,7 @@ def test_second_generation_keeps_restored_variables(monkeypatch, handover):
     gen1.user_ns_hidden.update(gen1.user_ns)  # what init_code() does
     gen1.user_ns["c"] = 3
     # The Launcher hands every spawn a fresh descriptor to save into.
-    fd2 = os.memfd_create("fluidcr-test-gen1")
+    fd2 = launcher._memfd_create("fluidcr-test-gen1")
     monkeypatch.setenv(SAVE_FD_ENV, str(fd2))
     notebook.save()
 
@@ -473,8 +473,8 @@ def test_probe_leaves_tensor_data_out():
 @pytest.mark.filterwarnings("ignore:This process .* is multi-threaded:DeprecationWarning")
 def test_forked_child_drops_the_snapshot_descriptors(monkeypatch):
     """EG forks its server_listener before the kernel loads the snapshot."""
-    resume = os.memfd_create("fluidcr-test-resume")
-    save = os.memfd_create("fluidcr-test-save")
+    resume = launcher._memfd_create("fluidcr-test-resume")
+    save = launcher._memfd_create("fluidcr-test-save")
     monkeypatch.setenv(RESUME_FD_ENV, str(resume))
     monkeypatch.setenv(SAVE_FD_ENV, str(save))
     read, write = os.pipe()

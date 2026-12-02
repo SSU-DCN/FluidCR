@@ -111,7 +111,44 @@ def _get_fluidcr_progress_callback():
         return None
 
     class FluidCRProgressCallback(ProgressCallback):
-        """ProgressCallback that initializes bar and HF state at FluidCR-restored step."""
+        """ProgressCallback that initializes bar and HF state at FluidCR-restored step.
+
+        Also holds the step open across its bookkeeping. FluidCR's safepoint
+        covers the inside of optimizer.step(), but the Trainer advances the LR
+        scheduler and state.global_step after that call returns. A checkpoint
+        request arriving in between would be saved with an optimizer one step
+        ahead of its scheduler and of the step counter, so the hold runs from
+        just before the optimizer step to the end of the step's bookkeeping.
+        """
+
+        _holding = False
+
+        def on_pre_optimizer_step(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
+            from fluidcr import _safepoint
+
+            _safepoint.enter_update()
+            self._holding = True
+            return control
+
+        def _release(self) -> None:
+            from fluidcr import _safepoint
+
+            if self._holding:
+                self._holding = False
+                # May not return: this is where a request that arrived during
+                # the step is served, now that the step is fully recorded.
+                _safepoint.exit_update()
+
+        def on_step_end(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
+            control = super().on_step_end(args, state, control, **kwargs)
+            self._release()
+            return control
+
+        def on_train_end(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
+            # A step that ended by raising never reached on_step_end; the hold
+            # must not outlive training, or no checkpoint could ever be served.
+            self._release()
+            return super().on_train_end(args, state, control, **kwargs)
 
         def on_train_begin(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
             from fluidcr import global_step

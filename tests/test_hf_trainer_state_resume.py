@@ -33,6 +33,7 @@ def fresh_state(monkeypatch):
     monkeypatch.setattr(pt, "_dataloader_skip", 0)
     monkeypatch.setattr(pt, "_steps_per_epoch", None)
     monkeypatch.setattr(pt, "_saved_epoch", 0)
+    monkeypatch.setattr(hf_integration, "_pending_trainer_state", None)
     yield
 
 

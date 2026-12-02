@@ -134,11 +134,59 @@ def _live_refs(ref_list: List[weakref.ref]) -> List[Any]:
     return alive
 
 
+def _is_fsdp(model: Any) -> bool:
+    """True for a FullyShardedDataParallel wrapper, without importing FSDP."""
+    return any(
+        base.__name__ == "FullyShardedDataParallel"
+        for base in type(model).__mro__
+    )
+
+
 def _unwrap_model(model: Any) -> Any:
-    """Unwrap ``DataParallel`` / ``DistributedDataParallel``."""
-    while hasattr(model, "module"):
+    """Unwrap ``DataParallel`` / ``DistributedDataParallel``.
+
+    FSDP is left wrapped on purpose. It also exposes ``.module``, but it has
+    replaced that module's parameters with one flat tensor, so unwrapping it
+    yields ``{'_flat_param': ...}`` -- and under FULL_SHARD only this rank's
+    piece of it. The state dict has to come from the wrapper; see
+    :func:`_model_state_dict`.
+    """
+    while hasattr(model, "module") and not _is_fsdp(model):
         model = model.module
     return model
+
+
+def _model_state_dict(model: Any) -> Dict[str, Any]:
+    """The parameters of *model* under their own names, whatever wraps it.
+
+    For FSDP that means asking the wrapper for a full state dict, which
+    gathers the shards back into the tensors the training script declared.
+    """
+    if not _is_fsdp(model):
+        return model.state_dict()
+
+    from torch.distributed.fsdp import FullStateDictConfig, FullyShardedDataParallel, StateDictType
+
+    config = FullStateDictConfig(offload_to_cpu=True, rank0_only=False)
+    with FullyShardedDataParallel.state_dict_type(
+        model, StateDictType.FULL_STATE_DICT, config
+    ):
+        return model.state_dict()
+
+
+def _load_model_state_dict(model: Any, state: Dict[str, Any]) -> None:
+    """Put *state* back on *model*, re-sharding it when FSDP owns the model."""
+    if not _is_fsdp(model):
+        model.load_state_dict(state)
+        return
+
+    from torch.distributed.fsdp import FullStateDictConfig, FullyShardedDataParallel, StateDictType
+
+    config = FullStateDictConfig(offload_to_cpu=True, rank0_only=False)
+    with FullyShardedDataParallel.state_dict_type(
+        model, StateDictType.FULL_STATE_DICT, config
+    ):
+        model.load_state_dict(state)
 
 
 def _has_parameters(module: Any) -> bool:
@@ -525,7 +573,7 @@ def _checkpoint_payload() -> Dict[str, Any]:
         payload["models"].append({
             "idx": idx,
             "cls": type(inner).__qualname__,
-            "state_dict": inner.state_dict(),
+            "state_dict": _model_state_dict(inner),
         })
 
     for idx, opt in enumerate(optimizers):
@@ -871,7 +919,7 @@ def _apply_checkpoint_payload(ckpt: Dict[str, Any]) -> None:
         if idx < len(models):
             inner = _unwrap_model(models[idx])
             try:
-                inner.load_state_dict(entry["state_dict"])
+                _load_model_state_dict(inner, entry["state_dict"])
                 log(f"Restored model[{idx}] ({entry['cls']})")
             except Exception as exc:
                 failures.append(f"model[{idx}] ({entry['cls']}): {exc}")
@@ -1142,6 +1190,65 @@ def _release_gpu() -> None:
 # ---------------------------------------------------------------------------
 
 
+# Whether an optimizer's update is being held open for its scheduler, and
+# whether its scheduler was seen not to step per update (a per-epoch schedule,
+# say) and so must never be waited for again, are recorded on the optimizer
+# itself: keying them by id() would let a later optimizer inherit them when the
+# interpreter reuses the address.
+_HOLD_ATTR = "_fluidcr_scheduler_hold"
+_NO_HOLD_ATTR = "_fluidcr_no_scheduler_hold"
+
+
+def _schedulers_of(opt: Any) -> List[Any]:
+    return [s for s in _live_refs(_tracked_schedulers) if getattr(s, "optimizer", None) is opt]
+
+
+def _hold_for_scheduler(opt: Any) -> None:
+    """Keep the update open while *opt*'s scheduler is a step behind it.
+
+    A hand-written loop writes ``opt.step()`` then ``sched.step()``. Between
+    the two the optimizer has taken one more step than the scheduler, and a
+    checkpoint saved there resumes on a learning rate that is permanently one
+    step stale. Nothing is held when no scheduler follows this optimizer.
+    """
+    if getattr(opt, _NO_HOLD_ATTR, False):
+        return
+    behind = [
+        s for s in _schedulers_of(opt)
+        if getattr(s, "last_epoch", None) is not None
+        and s.last_epoch < getattr(opt, "_fluidcr_step", 0)
+    ]
+    if not behind:
+        return
+    _safepoint.enter_update()
+    setattr(opt, _HOLD_ATTR, True)
+
+
+def _release_scheduler_hold(opt: Any, stepped: bool = True) -> None:
+    """Drop the hold taken for *opt*, if one is outstanding.
+
+    *stepped* is False when the release is the next optimizer step forcing it
+    rather than the scheduler arriving: this loop does not advance its
+    scheduler once per update, so waiting for it would hold every checkpoint of
+    an epoch. It is not waited for again.
+    """
+    if not getattr(opt, _HOLD_ATTR, False):
+        return
+    setattr(opt, _HOLD_ATTR, False)
+    if not stepped:
+        setattr(opt, _NO_HOLD_ATTR, True)
+        log("scheduler for this optimizer does not step every update; "
+            "checkpoints will not wait for it", level="DEBUG")
+    _safepoint.exit_update()
+
+
+def _release_scheduler_holds_for(sched: Any) -> None:
+    """The scheduler stepped: whatever optimizer was waiting on it is complete."""
+    opt = getattr(sched, "optimizer", None)
+    if opt is not None:
+        _release_scheduler_hold(opt)
+
+
 def _install_step_counter(opt: Any) -> None:
     """Per-instance step() wrapper that counts optimizer steps in ``_fluidcr_step``."""
     _orig_step = opt.step
@@ -1154,12 +1261,14 @@ def _install_step_counter(opt: Any) -> None:
         _training_thread = threading.get_ident()
         _safepoint.enter_update()
         global _batches_at_last_update
+        _release_scheduler_hold(o, stepped=False)
         try:
             result = _orig_step(*a, **kw)
             o._fluidcr_step += 1
             # The run's data position: the batches that went into the update
             # that just completed, whatever number of them there were.
             _batches_at_last_update = _batches_consumed
+            _hold_for_scheduler(o)
         finally:
             # Serves a checkpoint requested during this step (one process).
             _safepoint.exit_update()
@@ -1305,6 +1414,18 @@ def _apply_patches(_module: Any) -> None:
         _adopt_pending_scheduler_state(self)
 
     _LRScheduler.__init__ = _patched_scheduler_init  # type: ignore[method-assign]
+
+    _original_scheduler_step = _LRScheduler.step
+
+    @functools.wraps(_original_scheduler_step)
+    def _patched_scheduler_step(self: Any, *args: Any, **kwargs: Any) -> Any:
+        result = _original_scheduler_step(self, *args, **kwargs)
+        # The update its optimizer took is now fully recorded. May not return:
+        # this is where a request made during the update is served.
+        _release_scheduler_holds_for(self)
+        return result
+
+    _LRScheduler.step = _patched_scheduler_step  # type: ignore[method-assign]
 
     # -- amp.GradScaler.__init__ --------------------------------------------
     _GradScaler = torch.amp.GradScaler

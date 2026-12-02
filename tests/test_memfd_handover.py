@@ -118,7 +118,7 @@ def test_next_worker_loads_the_bytes_the_previous_one_saved(paths, tmp_path):
 
 def test_the_handover_is_released_once_the_weights_are_loaded(monkeypatch):
     """The Worker drops the descriptor, so the memory does not outlive the load."""
-    fd = os.memfd_create("fluidcr-test")
+    fd = launcher._memfd_create("fluidcr-test")
     os.write(fd, PAYLOAD)
     monkeypatch.setenv(_config.RESUME_FD_ENV, str(fd))
 

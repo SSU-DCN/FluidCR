@@ -47,6 +47,16 @@ class AbstractBackend(abc.ABC):
     def global_step(self, optimizer: Any = None) -> int:
         """Return the current global training step."""
 
+    def estimated_checkpoint_bytes(self) -> int:
+        """Roughly what the next checkpoint will weigh, 0 when unknown.
+
+        Used to size the watchdog that force-exits a checkpoint taking too
+        long: a flat budget is either generous for a small model or far too
+        short for a large one. Not abstract -- a backend that cannot tell
+        keeps the flat budget.
+        """
+        return 0
+
     @abc.abstractmethod
     def is_active(self) -> bool:
         """Return ``True`` if this backend's framework has been imported."""

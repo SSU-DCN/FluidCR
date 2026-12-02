@@ -63,6 +63,41 @@ _STDLIB_DIR = os.path.dirname(os.__file__).replace("\\", "/") + "/"
 # For Hugging Face Trainer: optimizer steps -> batches (step_count * gradient_accumulation_steps).
 _gradient_accumulation_steps: int = 1
 
+# LR schedulers and AMP grad scalers, tracked the same way as optimizers.
+#
+# Neither can be restored where the optimizer is: on a migration target either
+# may be built after the optimizer, by which time the checkpoint read has
+# already happened. Their states are handed to whatever exists and
+# parked for the rest -- see _adopt_pending_scheduler_state and
+# _adopt_pending_scaler_state.
+_tracked_schedulers: List[weakref.ref] = []
+_tracked_scalers: List[weakref.ref] = []
+_pending_scheduler_states: Optional[List[Any]] = None
+_pending_scaler_states: Optional[List[Any]] = None
+
+# Where the run is in its data, counted rather than inferred. Deriving it as
+# optimizer_steps * gradient_accumulation_steps is wrong whenever a step did
+# not consume exactly that many batches -- an fp16 scaler overflow skips the
+# update but not the batches, and the last window of an epoch is short.
+_batches_consumed: int = 0
+_batches_at_last_update: Optional[int] = None
+
+# True once a wrapper around the DataLoader is doing the counting. accelerate's
+# DataLoaderShard holds one batch back to spot the end of the epoch, so the
+# loader underneath it always runs ahead of what the training loop was handed;
+# only the outermost iterator reports the real position.
+_outer_counting: bool = False
+
+# State that belongs to a framework layered on torch (today: the Hugging Face
+# Trainer's TrainerState). Each entry is a (collect, apply) pair; "extras" in
+# the checkpoint is whatever they return, keyed by name.
+_state_providers: Dict[str, tuple] = {}
+
+
+def register_state_provider(name: str, collect: Any, apply: Any) -> None:
+    """Have *collect* run on every save and *apply* on every restore, under *name*."""
+    _state_providers[name] = (collect, apply)
+
 # Index into (_tracked_models, _tracked_optimizers) from which save and load
 # match objects by position. A script tracks everything from the start; the
 # notebook mode moves it to the start of the running cell, since earlier cells
@@ -72,6 +107,12 @@ _scope_start: tuple = (0, 0)
 # Checkpoint payload to load on the next optimizer creation instead of reading
 # the handover (set by the notebook mode for the cell it re-runs).
 _pending_checkpoint: Optional[Dict[str, Any]] = None
+
+# What the epoch peek deserialized, held for the restore that follows it. The
+# Hugging Face Trainer asks for the saved epoch before the optimizer that
+# triggers the restore exists; reading the payload again there would mean
+# deserializing an LLM's weights and optimizer state twice.
+_cached_checkpoint: Optional[Dict[str, Any]] = None
 
 # The thread that trains (created the optimizer, steps it). Whether it is
 # inside optimizer.step() right now is tracked by fluidcr._safepoint, so
@@ -320,6 +361,63 @@ def _note_dataloader_iteration(loader: Any) -> None:
         _epoch_site = _discover_epoch_site()
 
 
+def _is_training_loader(loader: Any) -> bool:
+    """Whether batches from *loader* advance the run's data position.
+
+    The training loader is the one whose epoch length the run is measured in.
+    An eval loader of a different length must not move the position.
+    """
+    length = _loader_len(loader)
+    return _steps_per_epoch is None or length is None or length == _steps_per_epoch
+
+
+class _CountingIterator:
+    """*iterator*, counting the batches handed out, and otherwise transparent.
+
+    A generator would do the counting just as well but would not be the
+    iterator it wrapped: DataLoader iterators carry state other code reads off
+    them (``_workers``, ``_index_sampler``), including FluidCR's own child
+    cleanup. Everything but iteration is forwarded.
+    """
+
+    __slots__ = ("_fluidcr_inner",)
+
+    def __init__(self, iterator: Any) -> None:
+        object.__setattr__(self, "_fluidcr_inner", iterator)
+
+    def __iter__(self) -> "_CountingIterator":
+        return self
+
+    def __next__(self) -> Any:
+        global _batches_consumed
+        batch = next(self._fluidcr_inner)
+        _batches_consumed += 1
+        return batch
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(object.__getattribute__(self, "_fluidcr_inner"), name)
+
+    def __len__(self) -> int:
+        return len(self._fluidcr_inner)
+
+
+def _counting(iterator: Any) -> Any:
+    """Wrap *iterator* so the batches it hands out are counted."""
+    return _CountingIterator(iter(iterator))
+
+
+def count_wrapped_loader(build_iterator: Any) -> Any:
+    """Count at the iterator *build_iterator* returns, not at the loader under it.
+
+    The flag goes up before the iterator is built, because building it is what
+    reaches the DataLoader underneath -- which must not count the same batches
+    a second time.
+    """
+    global _outer_counting
+    _outer_counting = True
+    return _counting(build_iterator())
+
+
 def _install_dataloader_patch(dataloader_cls: Any) -> None:
     """Route every way of iterating a DataLoader (plain for, enumerate, iter, next)
     through the epoch bookkeeping and the post-restore batch skip."""
@@ -330,14 +428,15 @@ def _install_dataloader_patch(dataloader_cls: Any) -> None:
         global _dataloader_skip
         _note_dataloader_iteration(self)
         iterator = original_iter(self)
+        training = _is_training_loader(self) and not _outer_counting
         skip = _dataloader_skip
         if skip > 0:
             length = _loader_len(self)
             if length is None or _steps_per_epoch is None or length == _steps_per_epoch:
                 _dataloader_skip = 0
                 log("Resuming dataloader -- skipping %d batches." % skip)
-                return itertools.islice(iterator, skip, None)
-        return iterator
+                iterator = itertools.islice(iterator, skip, None)
+        return _counting(iterator) if training else iterator
 
     dataloader_cls.__iter__ = _patched_iter
 
@@ -400,20 +499,26 @@ def _checkpoint_payload() -> Dict[str, Any]:
     payload: Dict[str, Any] = {
         "models": [],
         "optimizers": [],
+        "lr_schedulers": [],
+        "grad_scalers": [],
+        "extras": {},
         "step_counts": step_counts,
         "rng_states": _collect_rng_states(),
     }
 
     # Epoch-mode: save epoch and step_in_epoch for transparent resume.
     #
-    # IMPORTANT:
-    # - For "classic" training loops (optimizer.step() once per batch),
-    #   global_step == batch_step so this matches the intuitive definition.
-    # - For Hugging Face Trainer, global_step counts *optimizer* steps, while the
-    #   dataloader is consumed in *batches*. Convert optimizer steps -> batches
-    #   using gradient_accumulation_steps so resume skips the correct number of
-    #   batches within the epoch.
-    payload.update(resume_position_fields(int(global_step) * int(_gradient_accumulation_steps)))
+    # The position is the number of DataLoader batches that went into the last
+    # completed update, counted as the loader hands them out. Only when nothing
+    # was counted (a framework that owns its own iteration) is it derived from
+    # optimizer steps * gradient_accumulation_steps -- which is wrong whenever
+    # an update did not consume exactly that many batches.
+    batch_step = (
+        _batches_at_last_update
+        if _batches_at_last_update is not None
+        else int(global_step) * int(_gradient_accumulation_steps)
+    )
+    payload.update(resume_position_fields(batch_step))
 
     for idx, mdl in enumerate(models):
         inner = _unwrap_model(mdl)
@@ -429,7 +534,53 @@ def _checkpoint_payload() -> Dict[str, Any]:
             "cls": type(opt).__qualname__,
             "state_dict": opt.state_dict(),
         })
+
+    for idx, sched in enumerate(_live_refs(_tracked_schedulers)):
+        payload["lr_schedulers"].append({
+            "idx": idx,
+            "cls": type(sched).__qualname__,
+            "state_dict": sched.state_dict(),
+        })
+
+    for idx, scaler in enumerate(_live_refs(_tracked_scalers)):
+        # A scaler that never scaled anything has no state to save, and asking
+        # a disabled one for its state_dict returns an empty dict.
+        if not scaler.is_enabled():
+            continue
+        payload["grad_scalers"].append({
+            "idx": idx,
+            "state_dict": scaler.state_dict(),
+        })
+
+    for name, (collect, _apply) in _state_providers.items():
+        value = collect()
+        if value is not None:
+            payload["extras"][name] = value
+
     return payload
+
+
+def estimated_checkpoint_bytes() -> int:
+    """Roughly what the next checkpoint will weigh, without building it.
+
+    Walking the live tensors is cheap; serializing them to find out is not,
+    and the number is wanted *before* the save, to size the watchdog that
+    guards it.
+    """
+    total = 0
+    try:
+        for model in _root_models():
+            inner = _unwrap_model(model)
+            for tensor in list(inner.parameters()) + list(inner.buffers()):
+                total += tensor.numel() * tensor.element_size()
+        for opt in _scoped_optimizers():
+            for state in getattr(opt, "state", {}).values():
+                for value in state.values():
+                    if hasattr(value, "numel") and hasattr(value, "element_size"):
+                        total += value.numel() * value.element_size()
+    except Exception as exc:  # pragma: no cover - an estimate is never worth failing over
+        log(f"could not size the checkpoint: {exc}", level="DEBUG")
+    return total
 
 
 def resume_position_fields(batch_step: int) -> Dict[str, Any]:
@@ -456,6 +607,7 @@ def apply_resume_position(ckpt: Dict[str, Any], fallback_skip: Optional[int] = N
     Without them the next training DataLoader skips *fallback_skip* batches.
     """
     global _dataloader_skip, _steps_per_epoch, _saved_epoch, _epoch_site
+    global _batches_consumed, _batches_at_last_update
     epoch = ckpt.get("epoch")
     step_in_epoch = ckpt.get("step_in_epoch")
     steps_per_epoch = ckpt.get("steps_per_epoch")
@@ -467,6 +619,11 @@ def apply_resume_position(ckpt: Dict[str, Any], fallback_skip: Optional[int] = N
         _saved_epoch = int(epoch)
         _steps_per_epoch = int(steps_per_epoch)
         _dataloader_skip = int(step_in_epoch)
+        # The count is the run's total: every batch of the epochs already done
+        # plus the ones done in this one. Seeding only the latter would put the
+        # next checkpoint back in epoch 0.
+        _batches_consumed = _saved_epoch * _steps_per_epoch + int(step_in_epoch)
+        _batches_at_last_update = _batches_consumed
         site = ckpt.get("epoch_site")
         if site and len(site) in (2, 3):
             _epoch_site = (str(site[0]), int(site[1])) + tuple(str(x) for x in site[2:])
@@ -564,11 +721,16 @@ def peek_checkpoint_epoch_resume() -> Optional[tuple]:
 
     Returns (epoch, steps_trained_in_current_epoch) if epoch-mode data exists,
     else None. Used by HF Trainer before optimizer exists.
+
+    What it reads is kept for the restore that follows, so the payload is
+    deserialized once per resume rather than once per reader.
     """
+    global _cached_checkpoint
     try:
         ckpt = _read_checkpoint()
     except Exception:
         return None
+    _cached_checkpoint = ckpt
     if ckpt is None:
         return None
     epoch = ckpt.get("epoch")
@@ -581,6 +743,65 @@ def peek_checkpoint_epoch_resume() -> Optional[tuple]:
     ):
         return (int(epoch), int(step_in_epoch))
     return None
+
+
+def _strict_resume() -> bool:
+    """Whether a checkpoint that cannot be applied should end the run.
+
+    On by default. The alternative -- carrying on with freshly initialised
+    weights -- costs whatever the job had already spent, and looks like success
+    from the outside.
+    """
+    return os.environ.get("FLUIDCR_STRICT_RESUME", "1").strip().lower() not in {"0", "false", "no"}
+
+
+def _report_restore_failures(failures: List[str]) -> None:
+    """Raise, or warn and leave the run at step 0, depending on FLUIDCR_STRICT_RESUME."""
+    detail = "; ".join(failures)
+    if _strict_resume():
+        raise RuntimeError(
+            f"FluidCR could not restore the checkpoint: {detail}. "
+            "Training would continue from freshly initialised weights while "
+            "reporting the saved step, so it is stopped here. Set "
+            "FLUIDCR_STRICT_RESUME=0 to carry on from step 0 instead."
+        )
+    warn(
+        f"checkpoint not restored: {detail}. Continuing from step 0 "
+        "(FLUIDCR_STRICT_RESUME=0)."
+    )
+
+
+def _adopt_pending_scheduler_state(sched: Any) -> None:
+    """Give *sched* the state the checkpoint saved for the scheduler in its position.
+
+    Schedulers are matched by construction order, the way models and optimizers
+    are matched by position. ``load_state_dict`` only writes the scheduler's own
+    attributes, so the learning rate it was last on is pushed back onto the
+    optimizer here -- that is the rate the first update after a restore uses.
+    """
+    if not _pending_scheduler_states:
+        return
+    state = _pending_scheduler_states.pop(0)
+    sched.load_state_dict(state)
+    last_lr = state.get("_last_lr")
+    if last_lr:
+        for group, lr in zip(sched.optimizer.param_groups, last_lr):
+            group["lr"] = lr
+        sched._last_lr = list(last_lr)
+    log(f"Restored {type(sched).__qualname__} at last_epoch={sched.last_epoch}")
+
+
+def _adopt_pending_scaler_state(scaler: Any) -> None:
+    """Give *scaler* the scale the checkpoint saved for the scaler in its position.
+
+    Without this an fp16 run restarts at ``init_scale`` and overflows its way
+    back down, throwing away a few updates on every migration.
+    """
+    if not _pending_scaler_states:
+        return
+    state = _pending_scaler_states.pop(0)
+    scaler.load_state_dict(state)
+    log(f"Restored GradScaler at scale={state.get('scale')}")
 
 
 def _try_load_checkpoint() -> None:
@@ -603,11 +824,15 @@ def _try_load_checkpoint() -> None:
         if inherited_fd(RESUME_FD_ENV) is not None
         else checkpoint_path()
     )
-    global _pending_checkpoint
+    global _pending_checkpoint, _cached_checkpoint
     try:
         if _pending_checkpoint is not None:
             ckpt, _pending_checkpoint = _pending_checkpoint, None
             origin = "the notebook snapshot"
+        elif _cached_checkpoint is not None:
+            # Already deserialized by the epoch peek; origin is unchanged,
+            # since it is still the handover or the file it came from.
+            ckpt, _cached_checkpoint = _cached_checkpoint, None
         else:
             ckpt = _read_checkpoint()
     except Exception as exc:
@@ -623,6 +848,22 @@ def _try_load_checkpoint() -> None:
     if ckpt is None:
         return
 
+    _apply_checkpoint_payload(ckpt)
+    log(f"Checkpoint resumed from {origin}")
+
+
+def _apply_checkpoint_payload(ckpt: Dict[str, Any]) -> None:
+    """Put the state in *ckpt* back on the objects this process has built.
+
+    Models and optimizers exist by the time this runs. LR schedulers and grad
+    scalers may not -- the HF Trainer builds its scaler before the optimizer
+    and its scheduler after -- so each is given its state now if it exists and
+    picks it up on construction otherwise.
+    """
+    global _pending_scheduler_states, _pending_scaler_states
+
+    failures: List[str] = []
+
     # Restore models --------------------------------------------------------
     models = _root_models()
     for entry in ckpt.get("models", []):
@@ -633,9 +874,12 @@ def _try_load_checkpoint() -> None:
                 inner.load_state_dict(entry["state_dict"])
                 log(f"Restored model[{idx}] ({entry['cls']})")
             except Exception as exc:
-                warn(f"model[{idx}] restore failed: {exc}")
+                failures.append(f"model[{idx}] ({entry['cls']}): {exc}")
         else:
-            warn(f"checkpoint has model[{idx}] but only {len(models)} root model(s) tracked")
+            failures.append(
+                f"model[{idx}]: the checkpoint has it but only "
+                f"{len(models)} root model(s) are tracked"
+            )
 
     # Restore optimizers ----------------------------------------------------
     optimizers = _scoped_optimizers()
@@ -644,12 +888,29 @@ def _try_load_checkpoint() -> None:
         if idx < len(optimizers):
             try:
                 optimizers[idx].load_state_dict(entry["state_dict"])
-                _move_optimizer_state_to_device(optimizers[idx])
-                log(f"Restored optimizer[{idx}] ({entry['cls']})")
             except Exception as exc:
-                warn(f"optimizer[{idx}] restore failed: {exc}")
+                failures.append(f"optimizer[{idx}] ({entry['cls']}): {exc}")
+                continue
+            try:
+                # Placement only: the state is already restored, so a failure
+                # here is not a reason to end the run.
+                _move_optimizer_state_to_device(optimizers[idx])
+            except Exception as exc:
+                warn(f"optimizer[{idx}] state left on its saved device: {exc}")
+            log(f"Restored optimizer[{idx}] ({entry['cls']})")
         else:
-            warn(f"checkpoint has optimizer[{idx}] but only {len(optimizers)} optimizer(s) tracked")
+            failures.append(
+                f"optimizer[{idx}]: the checkpoint has it but only "
+                f"{len(optimizers)} optimizer(s) are tracked"
+            )
+
+    if failures:
+        _report_restore_failures(failures)
+        # Tolerated: the weights are whatever the script built, so the run is at
+        # step 0. Claiming the saved step here is what turns a failed restore
+        # into a job that silently retrains from scratch while reporting
+        # progress it does not have.
+        return
 
     # Restore step counts ---------------------------------------------------
     step_counts = ckpt.get("step_counts", [])
@@ -666,6 +927,25 @@ def _try_load_checkpoint() -> None:
         step_counts[0] * _gradient_accumulation_steps if step_counts else None,
     )
 
+    # Schedulers and grad scalers -------------------------------------------
+    # Which of the two exists yet depends on the framework: the HF Trainer
+    # builds the scaler in its constructor (before the optimizer, so before
+    # this runs) and the scheduler after it. Hand the state to whatever is
+    # already there, and park the rest for _adopt_pending_* to pick up.
+    _pending_scheduler_states = [e["state_dict"] for e in ckpt.get("lr_schedulers", [])]
+    _pending_scaler_states = [e["state_dict"] for e in ckpt.get("grad_scalers", [])]
+    for sched in _live_refs(_tracked_schedulers):
+        _adopt_pending_scheduler_state(sched)
+    for scaler in _live_refs(_tracked_scalers):
+        _adopt_pending_scaler_state(scaler)
+
+    for name, value in ckpt.get("extras", {}).items():
+        provider = _state_providers.get(name)
+        if provider is None:
+            warn(f"checkpoint carries '{name}' state but nothing claims it")
+            continue
+        provider[1](value)
+
     # Restore RNG states ----------------------------------------------------
     rng = ckpt.get("rng_states")
     if rng:
@@ -674,8 +954,6 @@ def _try_load_checkpoint() -> None:
             log("RNG states restored (torch/CUDA/Python/NumPy)")
         except Exception as exc:
             warn(f"RNG state restore failed: {exc}")
-
-    log(f"Checkpoint resumed from {origin}")
 
 
 # ---------------------------------------------------------------------------
@@ -826,7 +1104,16 @@ def _active_backend_for_exit() -> Any:
 
 
 def _release_gpu() -> None:
-    """Best-effort CUDA teardown before exit."""
+    """Best-effort CUDA teardown before exit.
+
+    The weights are not moved to the host. The only caller exits the process
+    moments later (``perform_checkpoint_and_exit``), so a device-to-host pass
+    over every parameter would be copied and then freed unread -- half a second
+    for a 0.5B model, and proportionally more for an LLM, spent inside the
+    window the checkpoint watchdog is counting. What CRIU needs is that no
+    surviving process holds an NVIDIA device file, which the exit itself
+    provides; see fluidcr._gpu and the same choice in the DeepSpeed backend.
+    """
     import torch
 
     if not torch.cuda.is_available():
@@ -836,14 +1123,6 @@ def _release_gpu() -> None:
         torch.cuda.synchronize()
     except Exception:
         pass
-
-    for ref in _tracked_models:
-        m = ref()
-        if m is not None:
-            try:
-                m.cpu()
-            except Exception:
-                pass
 
     try:
         torch.cuda.empty_cache()
@@ -874,9 +1153,13 @@ def _install_step_counter(opt: Any) -> None:
         global _training_thread
         _training_thread = threading.get_ident()
         _safepoint.enter_update()
+        global _batches_at_last_update
         try:
             result = _orig_step(*a, **kw)
             o._fluidcr_step += 1
+            # The run's data position: the batches that went into the update
+            # that just completed, whatever number of them there were.
+            _batches_at_last_update = _batches_consumed
         finally:
             # Serves a checkpoint requested during this step (one process).
             _safepoint.exit_update()
@@ -911,6 +1194,7 @@ def _apply_patches(_module: Any) -> None:
             return
         _patched = True
 
+    import torch
     import torch.nn as nn
     import torch.optim as optim
 
@@ -1007,6 +1291,35 @@ def _apply_patches(_module: Any) -> None:
 
     optim.Optimizer.__init__ = _patched_optimizer_init  # type: ignore[method-assign]
 
+    # -- lr_scheduler.LRScheduler.__init__ ----------------------------------
+    # Every stock scheduler routes through this base constructor, and all of
+    # them call it last, so the instance is complete by the time the saved
+    # state is applied.
+    _LRScheduler = optim.lr_scheduler.LRScheduler
+    _original_scheduler_init = _LRScheduler.__init__
+
+    @functools.wraps(_original_scheduler_init)
+    def _patched_scheduler_init(self: Any, *args: Any, **kwargs: Any) -> None:
+        _original_scheduler_init(self, *args, **kwargs)
+        _tracked_schedulers.append(weakref.ref(self))
+        _adopt_pending_scheduler_state(self)
+
+    _LRScheduler.__init__ = _patched_scheduler_init  # type: ignore[method-assign]
+
+    # -- amp.GradScaler.__init__ --------------------------------------------
+    _GradScaler = torch.amp.GradScaler
+    _original_scaler_init = _GradScaler.__init__
+
+    @functools.wraps(_original_scaler_init)
+    def _patched_scaler_init(self: Any, *args: Any, **kwargs: Any) -> None:
+        _original_scaler_init(self, *args, **kwargs)
+        if not self.is_enabled():
+            return
+        _tracked_scalers.append(weakref.ref(self))
+        _adopt_pending_scaler_state(self)
+
+    _GradScaler.__init__ = _patched_scaler_init  # type: ignore[method-assign]
+
     if os.environ.get("FLUIDCR_DISABLE_DATALOADER_PATCH", "").strip().lower() in {"1", "true", "yes"}:
         log("FLUIDCR_DISABLE_DATALOADER_PATCH set; leaving DataLoader iteration unmodified.", level="INFO")
     else:
@@ -1059,6 +1372,9 @@ class PyTorchBackend(AbstractBackend):
 
     def start_epoch(self) -> int:
         return start_epoch()
+
+    def estimated_checkpoint_bytes(self) -> int:
+        return estimated_checkpoint_bytes()
 
     def is_active(self) -> bool:
         return "torch" in sys.modules

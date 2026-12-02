@@ -143,7 +143,10 @@ def find_training_loop_sites(
                         )
                     )
 
-    if cache_key is not None and sites:
+    # Cached even when empty: this is consulted on every range() call of a
+    # resumed run, and the files that have no training loop in them are the
+    # library files it is called from most.
+    if cache_key is not None:
         _scan_cache[cache_key] = tuple(sites)
 
     return sites

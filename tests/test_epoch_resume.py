@@ -47,6 +47,10 @@ def fresh_state(monkeypatch):
     monkeypatch.setattr(pt, "_epoch_range_patch_consumed", False)
     monkeypatch.setattr(pt, "_tracked_optimizers", [])
     monkeypatch.setattr(pt, "_tracked_models", [])
+    monkeypatch.setattr(pt, "_batches_consumed", 0)
+    monkeypatch.setattr(pt, "_batches_at_last_update", None)
+    monkeypatch.setattr(pt, "_outer_counting", False)
+    monkeypatch.setattr(pt, "_cached_checkpoint", None)
     monkeypatch.setattr(FakeLoader, "__iter__", FakeLoader.__iter__)
     monkeypatch.setattr(StreamLoader, "__iter__", StreamLoader.__iter__)
     pt._install_dataloader_patch(FakeLoader)
@@ -241,6 +245,9 @@ def test_the_checkpoint_carries_the_epoch_site_and_a_restore_reads_it(tmp_path, 
 
         def state_dict(self):
             return {}
+
+        def load_state_dict(self, state):
+            """A restore that cannot put the optimizer back now stops the run."""
 
     optimizer = Optimizer()
     saved = {}

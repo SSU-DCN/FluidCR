@@ -2,19 +2,104 @@
 fluidcr.hf_integration -- Transparent Hugging Face Trainer integration.
 
 When transformers.trainer is imported, patches the Trainer class so that:
-- FluidCRProgressCallback replaces the default ProgressCallback (resume-aware progress bar)
+- FluidCRProgressCallback replaces the default ProgressCallback, and restores
+  TrainerState -- step, epoch, loss history, best metric -- after a migration
 - gradient_accumulation_steps is set for correct batch skip on resume
+- the saved epoch reaches _init_training_state, so the epoch loop resumes
+
+The LR scheduler and the AMP grad scaler are not handled here: the PyTorch
+backend saves and restores their state_dicts, which is exact for every
+scheduler rather than only for the closed-form ones.
 
 No changes to user training scripts are required.
-Disable with FLUIDCR_DISABLE_HF_INTEGRATION=1.
+Disable with FLUIDCR_DISABLE_HF_INTEGRATION=1, and add get_fluidcr_callback()
+by hand if you still want the progress and state restore.
 """
 
 import functools
 import os
-from typing import Any
+import weakref
+from typing import Any, Optional
 
-from fluidcr._config import log
+from fluidcr._config import log, warn
 from fluidcr._hook import install_hook
+
+# The Trainer currently running, and the TrainerState a restore is holding for
+# it. The state cannot be applied where the checkpoint is read (that happens
+# inside Optimizer.__init__, before the Trainer has built its state), so it
+# waits here until on_train_begin.
+_active_trainer: Optional[Any] = None
+_pending_trainer_state: Optional[dict] = None
+
+# What a Trainer knows about a run that the weights do not carry. Fields absent
+# from a given transformers version are simply skipped.
+_TRAINER_STATE_FIELDS = (
+    "global_step",
+    "epoch",
+    "log_history",
+    "total_flos",
+    "num_input_tokens_seen",
+    "best_metric",
+    "best_model_checkpoint",
+    "best_global_step",
+)
+
+
+def collect_trainer_state() -> Optional[dict]:
+    """The running Trainer's state, or None when no Trainer is training."""
+    trainer = _active_trainer() if _active_trainer is not None else None
+    state = getattr(trainer, "state", None)
+    if state is None:
+        return None
+    collected = {
+        field: getattr(state, field)
+        for field in _TRAINER_STATE_FIELDS
+        if hasattr(state, field)
+    }
+    # _globalstep_last_logged is deliberately not saved: whatever it was, the
+    # restore has to set it to the restored step (see adopt_trainer_state).
+    collected["_total_loss_scalar"] = getattr(trainer, "_total_loss_scalar", 0.0)
+    return collected
+
+
+def park_trainer_state(state: dict) -> None:
+    """Hold *state* until the Trainer that will use it reaches on_train_begin."""
+    global _pending_trainer_state
+    _pending_trainer_state = state
+
+
+def adopt_trainer_state(saved: dict, trainer: Any) -> None:
+    """Put *saved* back on *trainer*, so the run continues its own history.
+
+    Without this the loss curve restarts empty and the first loss logged after
+    a restore is divided by the whole run instead of by the logging interval.
+    """
+    global _pending_trainer_state
+
+    state = trainer.state
+    for field in _TRAINER_STATE_FIELDS:
+        if field in saved and hasattr(state, field):
+            setattr(state, field, saved[field])
+    # Always the restored step, never the saved value. The running loss HF
+    # divides by this is a local of the training loop, so it restarts at zero
+    # in the new process; carrying a stale denominator over makes the first
+    # loss logged after a restore a fraction of the real one.
+    trainer._globalstep_last_logged = state.global_step
+    trainer._total_loss_scalar = saved.get("_total_loss_scalar", 0.0)
+    _pending_trainer_state = None
+    log("Restored TrainerState (global_step=%s, %d log entries)"
+        % (state.global_step, len(getattr(state, "log_history", []) or [])))
+
+
+def _register_state_provider() -> None:
+    """Have the PyTorch backend carry the TrainerState in its checkpoint."""
+    try:
+        from fluidcr.backends import pytorch as _pt
+    except ImportError:  # pragma: no cover - torch not installed
+        return
+    _pt.register_state_provider(
+        "hf_trainer_state", collect_trainer_state, park_trainer_state
+    )
 
 
 def _get_fluidcr_progress_callback():
@@ -32,37 +117,32 @@ def _get_fluidcr_progress_callback():
             from fluidcr import global_step
 
             step = global_step()
+            trainer = getattr(self, "trainer", None)
             if step > 0:
-                # Sync Trainer global_step with FluidCR optimizer step
+                # Sync Trainer global_step with FluidCR optimizer step. The LR
+                # scheduler is not touched here: the PyTorch backend saves and
+                # restores its state_dict, which is exact for every scheduler
+                # rather than only for the closed-form ones.
                 state.global_step = step
 
-                # Try to set state.epoch and LR scheduler to match the resumed step
                 try:
                     from fluidcr.backends import pytorch as _pt
 
                     steps_per_epoch = getattr(_pt, "_steps_per_epoch", None) or 0
                     grad_accum = getattr(_pt, "_gradient_accumulation_steps", 1) or 1
                     if steps_per_epoch > 0:
-                        total_batches = step * grad_accum
                         # HF's TrainerState.epoch is a float like 3.4
-                        state.epoch = total_batches / steps_per_epoch
-
-                    # Fast-forward LR scheduler if available
-                    trainer = getattr(self, "trainer", None)
-                    sched = getattr(trainer, "lr_scheduler", None) if trainer is not None else None
-                    if sched is not None and hasattr(sched, "last_epoch"):
-                        try:
-                            sched.last_epoch = step - 1
-                            sched.step()
-                        except Exception:
-                            pass
+                        state.epoch = (step * grad_accum) / steps_per_epoch
                 except Exception:
-                    # Best-effort only; never break training if this fails.
                     pass
 
                 log("Restored Trainer state.global_step = %d" % step)
             else:
                 log("FluidCRProgressCallback: fresh run (global_step=0)", level="DEBUG")
+
+            if trainer is not None and _pending_trainer_state is not None:
+                adopt_trainer_state(_pending_trainer_state, trainer)
+                state.global_step = trainer.state.global_step
 
             if state.is_world_process_zero:
                 self.training_bar = tqdm(
@@ -76,6 +156,19 @@ def _get_fluidcr_progress_callback():
     return FluidCRProgressCallback
 
 
+def get_fluidcr_callback() -> Any:
+    """The callback that restores Trainer progress after a FluidCR restore.
+
+    Normally not needed: Trainer is patched on import and installs this itself.
+    Use it when that was turned off with FLUIDCR_DISABLE_HF_INTEGRATION=1 and
+    the script adds the callback by hand.
+    """
+    callback_cls = _get_fluidcr_progress_callback()
+    if callback_cls is None:
+        raise ImportError("transformers and tqdm are required for get_fluidcr_callback()")
+    return callback_cls()
+
+
 def _apply_trainer_patches(trainer_module: Any) -> None:
     """Patch Trainer for FluidCR: callback, gradient accumulation, epoch-mode resume."""
     Trainer = getattr(trainer_module, "Trainer", None)
@@ -84,7 +177,13 @@ def _apply_trainer_patches(trainer_module: Any) -> None:
 
     _original_init = Trainer.__init__
     _original_init_training_state = getattr(Trainer, "_init_training_state", None)
-    if _original_init_training_state is None:
+    _original_set_initial_values = getattr(Trainer, "set_initial_training_values", None)
+    if _original_init_training_state is None or _original_set_initial_values is None:
+        warn(
+            "this transformers version has no Trainer._init_training_state / "
+            "set_initial_training_values, so FluidCR cannot restore the Trainer's "
+            "progress; checkpointing still works but the resumed run reports step 0"
+        )
         return
 
     @functools.wraps(_original_init)
@@ -93,6 +192,10 @@ def _apply_trainer_patches(trainer_module: Any) -> None:
         try:
             from fluidcr import set_gradient_accumulation_steps
             from fluidcr.hf_integration import _get_fluidcr_progress_callback
+
+            global _active_trainer
+            _active_trainer = weakref.ref(self)
+            _register_state_provider()
 
             args_obj = getattr(self, "args", None)
             if args_obj is not None and hasattr(args_obj, "gradient_accumulation_steps"):
@@ -110,34 +213,45 @@ def _apply_trainer_patches(trainer_module: Any) -> None:
 
                 # Give callbacks a back-reference to the Trainer.
                 # Transformers' callbacks don't always store this themselves,
-                # but we need it to fast-forward lr_scheduler on resume.
+                # and the restore needs it to put TrainerState back.
                 for cb in self.callback_handler.callbacks:
                     try:
                         setattr(cb, "trainer", self)
                     except Exception:
                         pass
         except Exception as exc:
-            log("FluidCR HF integration skipped: %s" % exc, level="DEBUG")
+            # Loud on purpose: without this patch the run still checkpoints,
+            # but it resumes with the progress bar and TrainerState at zero and
+            # with gradient_accumulation_steps unset, which is a wrong batch
+            # position rather than an obvious failure.
+            warn(f"Hugging Face Trainer integration not installed: {exc}")
+
+    @functools.wraps(_original_set_initial_values)
+    def _patched_set_initial_values(self: Any, args_obj: Any, dataloader: Any) -> tuple:
+        # The epoch length, from the dataloader the Trainer has already built.
+        #
+        # It has to be the *training* loader and it has to be known before the
+        # first checkpoint: _note_dataloader_iteration would otherwise take it
+        # from whichever loader is iterated first, which is the eval one when
+        # eval_on_start is set. Reading it here costs nothing -- calling
+        # get_train_dataloader() again would build a second sampler, collator
+        # and worker pool on every run.
+        try:
+            from fluidcr.backends import pytorch as _pt
+
+            if _pt._steps_per_epoch is None and hasattr(dataloader, "__len__"):
+                _pt.set_steps_per_epoch(len(dataloader))
+                log("FluidCR: steps_per_epoch=%d from the train dataloader" % len(dataloader),
+                    level="DEBUG")
+        except Exception:
+            pass
+        return _original_set_initial_values(self, args_obj, dataloader)
 
     @functools.wraps(_original_init_training_state)
     def _patched_init_training_state(
         self: Any, max_steps: Any, num_update_steps_per_epoch: Any,
         num_train_epochs: Any, resume_from_checkpoint: Any, trial: Any
     ) -> tuple:
-        # Ensure steps_per_epoch is set for epoch-mode checkpoint (Trainer uses iter(), not enumerate)
-        try:
-            from fluidcr.backends import pytorch as _pt
-            if _pt._steps_per_epoch is None:
-                try:
-                    dl = self.get_train_dataloader()
-                    if hasattr(dl, "__len__"):
-                        _pt.set_steps_per_epoch(len(dl))
-                        log("FluidCR: set steps_per_epoch=%d from train dataloader" % len(dl), level="DEBUG")
-                except Exception:
-                    pass
-        except ImportError:
-            pass
-
         result = _original_init_training_state(
             self, max_steps, num_update_steps_per_epoch,
             num_train_epochs, resume_from_checkpoint, trial
@@ -157,6 +271,7 @@ def _apply_trainer_patches(trainer_module: Any) -> None:
 
     Trainer.__init__ = _patched_init  # type: ignore[method-assign]
     Trainer._init_training_state = _patched_init_training_state  # type: ignore[method-assign]
+    Trainer.set_initial_training_values = _patched_set_initial_values  # type: ignore[method-assign]
     log("FluidCR: Trainer patched for transparent checkpoint resume", level="DEBUG")
 
 

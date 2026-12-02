@@ -177,8 +177,21 @@ def _iter_proxy(obj, *args, **kwargs):
             if _pt._dataloader_skip > 0:
                 skip = _pt._dataloader_skip
                 _pt._dataloader_skip = 0
+                # The framework is already resuming this loader itself (the
+                # Trainer's resume_from_checkpoint wraps it in accelerate's
+                # SkipDataLoader). Skipping again would drop twice the batches.
+                if getattr(obj, "skip_batches", 0):
+                    log("Dataloader already resumes %d batches itself -- "
+                        "leaving FluidCR's skip of %d unused."
+                        % (obj.skip_batches, skip))
+                    # Still counted: declining to skip is not declining to
+                    # track, and the next checkpoint needs the position.
+                    return _pt.count_wrapped_loader(lambda: _original_iter(obj))
                 log("Resuming dataloader (iter) -- skipping %d batches." % skip)
-                return itertools.islice(obj, skip, None)
+                return _pt.count_wrapped_loader(
+                    lambda: itertools.islice(obj, skip, None)
+                )
+            return _pt.count_wrapped_loader(lambda: _original_iter(obj))
         except ImportError:
             pass
     return _original_iter(obj)
@@ -236,6 +249,14 @@ def _range_for_caller(caller, args, kwargs):
         return _original_range(*args, **kwargs)
 
     if _pt._saved_epoch <= 0 or _pt._epoch_range_patch_consumed:
+        return _original_range(*args, **kwargs)
+
+    # Only the user's own code owns an epoch loop. Libraries have loops of the
+    # same shape -- transformers has several -- and rewriting one changes that
+    # library's output and burns the one-shot patch. The check is also what
+    # keeps a resumed run fast: it answers before the AST scan, for every
+    # range() call that torch, transformers and accelerate make per step.
+    if caller is None or not _pt._is_user_frame_file(caller.f_code.co_filename):
         return _original_range(*args, **kwargs)
 
     # The epoch loop recorded while training (any loop shape: range(n), range(1, n + 1),
@@ -497,6 +518,38 @@ _SIGUSR1_WATCHDOG_TIMEOUT: int = int(
     os.environ.get("FLUIDCR_CHECKPOINT_WATCHDOG_TIMEOUT", "60")
 )
 
+# Write rate the watchdog budget assumes when it has no measurement: slow
+# enough to cover a shared network volume, which is where every multi-rank job
+# writes (the Launcher's memfd is only inherited by a single-process worker).
+SLOWEST_CHECKPOINT_WRITE_BYTES_PER_SEC: float = float(
+    os.environ.get("FLUIDCR_CHECKPOINT_WRITE_BYTES_PER_SEC", 200 * 1000 * 1000)
+)
+
+
+def checkpoint_watchdog_timeout(estimated_bytes: Optional[float] = None) -> float:
+    """How long the checkpoint may take before the watchdog forces an exit.
+
+    The flat budget guards the parts that do not scale -- the GPU release, the
+    DataLoader workers letting go -- so it is the floor. On top of it the
+    payload needs long enough to reach the volume, which for an LLM is the
+    dominant term: 60 s is under a tenth of what a 7B model takes.
+
+    An explicitly configured timeout is honoured as-is: an operator that set a
+    number meant that number.
+    """
+    configured = os.environ.get("FLUIDCR_CHECKPOINT_WATCHDOG_TIMEOUT")
+    if configured:
+        return float(configured)
+    if not estimated_bytes:
+        return float(_SIGUSR1_WATCHDOG_TIMEOUT)
+    rate = float(
+        os.environ.get(
+            "FLUIDCR_CHECKPOINT_WRITE_BYTES_PER_SEC",
+            SLOWEST_CHECKPOINT_WRITE_BYTES_PER_SEC,
+        )
+    )
+    return float(_SIGUSR1_WATCHDOG_TIMEOUT) + estimated_bytes / rate
+
 
 # The currently-armed watchdog's cancel switch. A survivor (partial migration)
 # that safely rendezvouses at the step boundary and then parks indefinitely must
@@ -513,6 +566,20 @@ def start_checkpoint_watchdog(timeout: Optional[float] = None) -> None:
     (DeepSpeed), with their own *timeout*.
     """
     _start_watchdog_thread(timeout)
+
+
+def _watchdog_limit(timeout: Optional[float]) -> float:
+    """The limit to arm the watchdog with, sized to the checkpoint when it can be."""
+    if timeout is not None:
+        return float(timeout)
+    estimate = None
+    try:
+        backend = get_active()
+        if backend is not None:
+            estimate = backend.estimated_checkpoint_bytes()
+    except Exception:  # pragma: no cover - fall back to the flat budget
+        estimate = None
+    return checkpoint_watchdog_timeout(estimate)
 
 
 def _start_watchdog_thread(timeout: Optional[float] = None) -> None:
@@ -539,7 +606,7 @@ def _start_watchdog_thread(timeout: Optional[float] = None) -> None:
     global _active_watchdog_cancel
     cancel = threading.Event()
     _active_watchdog_cancel = cancel
-    limit = _SIGUSR1_WATCHDOG_TIMEOUT if timeout is None else timeout
+    limit = _watchdog_limit(timeout)
 
     def _watchdog() -> None:
         if cancel.wait(limit):

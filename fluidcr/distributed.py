@@ -178,16 +178,24 @@ def write_checkpoint_meta(
     step_counts: Optional[List[int]] = None,
     rank: Optional[int] = None,
     world_size: Optional[int] = None,
+    payload_location: str = "file",
 ) -> str:
-    """Record which training step *checkpoint_path* holds. Returns the sidecar path.
+    """Record which training step this rank reached. Returns the sidecar path.
 
-    Written atomically and AFTER the .pt itself, and only when the payload went
-    to the volume rather than into the Launcher's memory, so a sidecar that
-    exists always describes a complete checkpoint file that is there.
+    This is the only way a torch-free reader -- ``fluidcr-ctrl``, the operator
+    -- learns the step, and so the only way a restore can check that the ranks
+    it is about to resume agree with each other. It is written atomically and
+    AFTER the payload.
+
+    ``payload_location`` says where that payload is: ``"file"`` next to this
+    sidecar, or ``"handover"`` in the Launcher's memory, where there is no file
+    to read. Without it a sidecar beside an empty directory would look like a
+    complete checkpoint.
     """
     payload: Dict[str, Any] = {
         "global_step": int(global_step),
         "step_counts": [int(c) for c in (step_counts or [])],
+        "payload": payload_location,
         "saved_at": time.time(),
         "generation": read_generation(),
     }

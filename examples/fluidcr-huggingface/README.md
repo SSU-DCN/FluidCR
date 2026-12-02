@@ -137,6 +137,12 @@ What that covers:
   of the model's 131,584 elements, under the key `_flat_param`, and a save and
   restore at the same world size produced a model that was neither what was
   saved nor a fresh one.
+- **The metadata beside a checkpoint describes that checkpoint.** The sidecar
+  `fluidcr-ctrl` and the operator read says which step the rank reached and
+  where the payload went -- `"payload": "file"` next to it, or
+  `"payload": "handover"` in the Launcher's memory. It used to be written
+  against the volume path even when the payload went into memory, so the
+  rank-agreement check could confirm a checkpoint nobody could read.
 - **Failures are loud.** A checkpoint that cannot be applied ends the run
   instead of carrying on from freshly initialised weights while reporting the
   saved step (`FLUIDCR_STRICT_RESUME=0` to opt out). Ranks compare where they
@@ -159,7 +165,6 @@ working; each is recorded so it is an accepted risk rather than a surprise.
 | Restore peaks at about twice the checkpoint in host memory | `torch.load` materialises the whole payload while the handover is still held. 168 GB for a 7B full-parameter run. `torch.load(..., mmap=True)` would bound it. | Read from the code, peak RSS not measured |
 | Every DDP rank writes a full copy | The model and optimizer are identical across ranks, so an 8-rank 7B job writes 8x what it needs. A shared rank-0 payload plus small per-rank files would fix it, behind an opt-in flag -- the "identical across ranks" assumption holds for AdamW and SGD but not for every optimizer. | No |
 | DeepSpeed `PipelineEngine` | FluidCR declines to adopt it and warns once at start-up, then the generic hooks take over. Optimizers built inside `deepspeed.initialize` are not tracked, so the checkpoint holds the model weights and **no optimizer state and no step**: the job comes back with trained weights but from step 0. The refusal should use the `refused` file, which `fluidcr-ctrl checkpoint --wait` reports, instead of producing an incomplete checkpoint. | Read from the code; not run, no DeepSpeed in the image used here |
-| `fluidcr-ctrl status` reports `own_global_step: null` on the in-memory handover | The metadata sidecar is now written only beside a checkpoint file that exists, which is correct but leaves single-process jobs without a step to report. The sidecar could record that the payload is in the handover instead. | Observed in the `local/` example |
 
 Narrower, and left alone deliberately:
 

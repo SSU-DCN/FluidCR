@@ -40,8 +40,14 @@ def fresh_state(monkeypatch):
     yield model, opt
 
 
-def test_no_sidecar_is_left_beside_a_file_that_was_not_written(fresh_state, tmp_path, monkeypatch):
-    """On the handover path the payload is in memory, not at this path."""
+def test_the_sidecar_says_the_payload_is_not_a_file_here(fresh_state, tmp_path, monkeypatch):
+    """On the handover path the payload is in memory, not at this path.
+
+    The sidecar is the only way a torch-free reader -- fluidcr-ctrl, the
+    operator -- learns which step this rank reached, so it is still written.
+    What it must not do is let anyone read it as proof that a checkpoint file
+    is there.
+    """
     fd = launcher._memfd_create("fluidcr-test-save")
     monkeypatch.setenv(_config.SAVE_FD_ENV, str(fd))
     path = str(tmp_path / "latest.pt")
@@ -49,9 +55,21 @@ def test_no_sidecar_is_left_beside_a_file_that_was_not_written(fresh_state, tmp_
     pt._save_checkpoint(path)
 
     assert not os.path.exists(path)
-    assert not os.path.exists(path + ".meta.json"), (
-        "a sidecar here claims a checkpoint the controller cannot read"
-    )
+    with open(path + ".meta.json") as fh:
+        meta = json.load(fh)
+    assert meta["payload"] == "handover"
+    assert meta["global_step"] == 0
+
+
+def test_a_checkpoint_on_the_volume_says_so(fresh_state, tmp_path, monkeypatch):
+    monkeypatch.delenv(_config.SAVE_FD_ENV, raising=False)
+    monkeypatch.setattr(pt, "inherited_fd", lambda name: None)
+    path = str(tmp_path / "latest.pt")
+
+    pt._save_checkpoint(path)
+
+    with open(path + ".meta.json") as fh:
+        assert json.load(fh)["payload"] == "file"
 
 
 def test_a_checkpoint_on_the_volume_still_gets_its_sidecar(fresh_state, tmp_path, monkeypatch):

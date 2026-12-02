@@ -770,19 +770,19 @@ def _save_checkpoint(path: str) -> None:
         torch.save(payload, tmp_path)
         os.replace(tmp_path, path)
 
-    # Sidecar last, and only beside a file that exists: a reader that finds one
-    # can rely on the .pt being there and complete. It is the only way an
-    # external controller (or any torch-free process) learns which step this
-    # rank is at, and so the only way a restore can check that the ranks agree
-    # -- a sidecar next to nothing would have that check confirm a checkpoint
-    # nobody can read. When the payload went into the Launcher's memory there
-    # is no file here, and the Launcher is the one holding it.
-    if not on_the_volume:
-        return
+    # Sidecar last, saying where the payload it describes ended up: beside it
+    # on the volume, or in the Launcher's memory, where there is no file to
+    # read. It is the only way an external controller (or any torch-free
+    # process) learns which step this rank is at, and so the only way a restore
+    # can check that the ranks agree -- but a reader must not take it as proof
+    # that a checkpoint file is there.
     try:
         from fluidcr.distributed import write_checkpoint_meta
 
-        write_checkpoint_meta(path, global_step, step_counts)
+        write_checkpoint_meta(
+            path, global_step, step_counts,
+            payload_location="file" if on_the_volume else "handover",
+        )
     except Exception as exc:  # pragma: no cover - never fail a save over metadata
         warn(f"could not write checkpoint metadata sidecar for {path}: {exc}")
 

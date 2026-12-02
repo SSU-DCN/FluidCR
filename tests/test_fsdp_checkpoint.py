@@ -111,3 +111,21 @@ def test_a_lora_model_under_fsdp_is_saved_through_fsdp(one_rank_group):
     assert fmt is None
     assert "_flat_param" not in state
     assert any("lora" in key for key in state)
+
+
+def test_the_resume_consensus_runs_on_the_backends_own_device(one_rank_group, monkeypatch):
+    """NCCL refuses a CPU tensor, and the collective must not pick one.
+
+    This is the same trap device_map="auto" sets for the checkpoint rendezvous:
+    taking the device from the first parameter can hand NCCL a CPU tensor,
+    which raises on every step and is then swallowed.
+    """
+    monkeypatch.setenv("FLUIDCR_DISTRIBUTED", "1")
+
+    pt.check_resume_consensus(5)  # one rank, so it must agree with itself
+
+
+def test_the_collective_device_matches_an_nccl_group(one_rank_group):
+    device = pt.collective_device()
+
+    assert device.type == "cuda"

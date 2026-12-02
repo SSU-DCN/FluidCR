@@ -68,16 +68,26 @@ _original_enumerate = _builtins.enumerate
 
 
 def _is_dataloader_type(cls: type) -> bool:
-    """True for ``torch.utils.data.DataLoader`` and its subclasses."""
+    """True for a DataLoader, including the wrappers accelerate puts around one.
+
+    Subclasses of ``torch.utils.data.DataLoader`` count -- Ray Train's
+    ``prepare_data_loader`` returns one. So do accelerate's wrappers, which are
+    *not* subclasses: they hold a DataLoader rather than extending it, and
+    ``DataLoaderShard`` keeps one batch back to spot the end of the epoch. The
+    loader underneath is patched either way, but only the outermost one knows
+    how many batches the training loop has actually been handed.
+    """
     try:
         mro = cls.__mro__
     except AttributeError:
         return False
-    return any(
+    if any(
         base.__name__ == "DataLoader"
         and base.__module__ == "torch.utils.data.dataloader"
         for base in mro
-    )
+    ):
+        return True
+    return "accelerate" in getattr(cls, "__module__", "") and "DataLoader" in cls.__name__
 
 
 def _make_enumerate_proxy():
@@ -108,11 +118,25 @@ def _make_enumerate_proxy():
                             pass
                     if skip > 0:
                         _pt._dataloader_skip = 0
+                        if getattr(iterable, "skip_batches", 0):
+                            log("Dataloader already resumes %d batches itself -- "
+                                "leaving FluidCR's skip of %d unused."
+                                % (iterable.skip_batches, skip))
+                            return original(
+                                _pt.count_wrapped_loader(lambda: _original_iter(iterable)),
+                                start,
+                            )
                         log("Resuming dataloader -- skipping %d batches." % skip)
                         return original(
-                            itertools.islice(iterable, skip, None),
+                            _pt.count_wrapped_loader(
+                                lambda: itertools.islice(iterable, skip, None)
+                            ),
                             start=start + skip,
                         )
+                    return original(
+                        _pt.count_wrapped_loader(lambda: _original_iter(iterable)),
+                        start,
+                    )
 
             return original(iterable, start)
 

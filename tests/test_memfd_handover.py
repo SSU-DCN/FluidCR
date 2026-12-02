@@ -90,7 +90,10 @@ def test_next_worker_loads_the_bytes_the_previous_one_saved(paths, tmp_path):
     script = _worker_script(
         tmp_path,
         "if os.environ.get('ROUND') == '1':\n"
-        "    os.write(_config.inherited_fd(_config.SAVE_FD_ENV), PAYLOAD)\n"
+        "    from fluidcr.launcher import _seal_checkpoint\n"
+        "    fd = _config.inherited_fd(_config.SAVE_FD_ENV)\n"
+        "    os.write(fd, PAYLOAD)\n"
+        "    _seal_checkpoint(fd)\n"
         "    raise SystemExit(99)\n"
         "with _config.open_checkpoint() as stream:\n"
         "    assert stream is not None, 'no checkpoint was handed to round 2'\n"
@@ -201,6 +204,7 @@ def test_an_empty_descriptor_means_the_worker_saved_elsewhere(monkeypatch):
     empty = launcher._memfd_create("fluidcr-test-empty")
     try:
         os.write(written, PAYLOAD)
+        launcher._seal_checkpoint(written)
         assert launcher._checkpoint_held(written) is True
         assert launcher._checkpoint_held(empty) is False
         assert launcher._checkpoint_held(None) is False

@@ -127,3 +127,24 @@ def test_a_second_checkpoint_after_a_restore_keeps_the_epoch():
     payload = pt._checkpoint_payload()
 
     assert (payload["epoch"], payload["step_in_epoch"]) == (2, 4)
+
+
+def test_enumerate_over_a_lookahead_wrapper_counts_what_was_handed_out():
+    """enumerate() does not go through FluidCR's iter() proxy.
+
+    The skip still lands, because the loader underneath is patched and the
+    wrapper's one-batch lag cancels it out. The count does not: it is taken
+    from the loader underneath, which runs a batch ahead of the training loop.
+    """
+    accelerate_loader = pytest.importorskip("accelerate.data_loader")
+    _loader, _model, opt = training_setup()
+    shard = accelerate_loader.DataLoaderShard(list(range(20)), batch_size=2)
+
+    handed_out = 0
+    for _i, _batch in enumerate(shard):
+        handed_out += 1
+        if handed_out == 4:
+            break
+    opt.step()
+
+    assert pt._batches_at_last_update == handed_out

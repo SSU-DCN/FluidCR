@@ -225,11 +225,26 @@ def _open_memfd(tag: str) -> Optional[int]:
         return None
 
 
+# Written by the Worker once its payload is completely in the descriptor, and
+# the only thing that tells the Launcher the bytes are whole. A save cut short
+# -- the watchdog firing mid-write, the cgroup running out of memory -- leaves
+# a descriptor that is not empty but ends in the middle of a pickle.
+_SEAL = b"FLUIDCR-CHECKPOINT-END\n"
+
+
+def _seal_checkpoint(fd: int) -> None:
+    """Mark the payload in *fd* as completely written."""
+    os.lseek(fd, 0, os.SEEK_END)
+    os.write(fd, _SEAL)
+
+
 def _checkpoint_held(fd: Optional[int]) -> bool:
-    """True when *fd* holds a checkpoint the Worker actually wrote.
+    """True when *fd* holds a checkpoint the Worker finished writing.
 
     An empty descriptor means the Worker saved somewhere else -- it had no
-    descriptor to use, or it exited without checkpointing at all.
+    descriptor to use, or it exited without checkpointing at all. A descriptor
+    with bytes but no seal means the save started and did not finish; handing
+    that to the next Worker gives it a truncated pickle to load.
     """
     if fd is None:
         return False
@@ -239,8 +254,40 @@ def _checkpoint_held(fd: Optional[int]) -> bool:
         return False
     if size == 0:
         return False
-    _log(f"[Launcher] Checkpoint held in memory ({size / (1024 * 1024):.1f} MB).")
+    if size <= len(_SEAL):
+        _log("[Launcher] Checkpoint in memory is too short to be complete.")
+        return False
+    try:
+        os.lseek(fd, size - len(_SEAL), os.SEEK_SET)
+        tail = os.read(fd, len(_SEAL))
+    except OSError:
+        return False
+    finally:
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+        except OSError:
+            pass
+    if tail != _SEAL:
+        _log(f"[Launcher] Checkpoint in memory is unfinished "
+             f"({size / (1024 * 1024):.1f} MB, no end marker); ignoring it.")
+        return False
+    payload = size - len(_SEAL)
+    _log(f"[Launcher] Checkpoint held in memory ({payload / (1024 * 1024):.1f} MB).")
     return True
+
+
+def _strip_seal(fd: int) -> None:
+    """Drop the end marker, so the next Worker reads exactly what was saved.
+
+    The seal has done its job once the Launcher has checked it; leaving it on
+    would put bytes after the payload that the Worker never wrote.
+    """
+    try:
+        size = os.fstat(fd).st_size
+        if size >= len(_SEAL):
+            os.ftruncate(fd, size - len(_SEAL))
+    except OSError:
+        pass
 
 
 def _close_quietly(fd: Optional[int]) -> None:
@@ -395,6 +442,7 @@ def main(command: List[str]) -> int:
         # lock, it is what CRIU carries in the snapshot, and the same descriptor
         # is handed to the Worker that comes back -- no copy in between.
         if _checkpoint_held(save_fd):
+            _strip_seal(save_fd)
             resume_fd = save_fd
         else:
             # Nothing in the descriptor: the Worker saved to CHECKPOINT_PATH

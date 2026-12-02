@@ -181,8 +181,9 @@ def write_checkpoint_meta(
 ) -> str:
     """Record which training step *checkpoint_path* holds. Returns the sidecar path.
 
-    Written atomically and AFTER the .pt itself, so a sidecar that exists always
-    describes a complete checkpoint file.
+    Written atomically and AFTER the .pt itself, and only when the payload went
+    to the volume rather than into the Launcher's memory, so a sidecar that
+    exists always describes a complete checkpoint file that is there.
     """
     payload: Dict[str, Any] = {
         "global_step": int(global_step),

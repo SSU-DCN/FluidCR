@@ -83,3 +83,19 @@ def test_the_position_is_still_counted_on_a_loader_that_skips_itself():
     opt.step()
 
     assert pt._batches_at_last_update == 3
+
+
+def test_enumerate_resumes_an_accelerate_loader_like_iter_does():
+    """The two builtins must agree on what a DataLoader is.
+
+    enumerate() walks the MRO looking for torch's DataLoader; accelerate's
+    wrappers do not subclass it, so enumerate missed them while iter() -- which
+    matches on the module and class name -- did not. A hand-written loop using
+    enumerate over a prepared loader then resumed at the wrong batch.
+    """
+    loader = accelerate_loader.DataLoaderShard(list(range(20)), batch_size=1)
+
+    seen = [int(b[0]) for _i, b in enumerate(loader)]
+
+    assert seen[0] == 8
+    assert len(seen) == 12

@@ -749,6 +749,7 @@ def _save_checkpoint(path: str) -> None:
         os.makedirs(ckpt_dir, exist_ok=True)
 
     fd = inherited_fd(SAVE_FD_ENV)
+    on_the_volume = fd is None
     if fd is not None:
         # Anonymous memory the Launcher opened before spawning us. It survives
         # this process, so the weights reach the Launcher's heap without a round
@@ -758,15 +759,26 @@ def _save_checkpoint(path: str) -> None:
         os.ftruncate(fd, 0)
         with os.fdopen(os.dup(fd), "wb") as fh:
             torch.save(payload, fh)
+        # The seal is what tells the Launcher the bytes are whole. A save cut
+        # short leaves the payload without it, and the Launcher ignores the
+        # descriptor rather than handing a truncated pickle to the next Worker.
+        from fluidcr.launcher import _seal_checkpoint
+
+        _seal_checkpoint(fd)
     else:
         tmp_path = path + ".tmp"
         torch.save(payload, tmp_path)
         os.replace(tmp_path, path)
 
-    # Sidecar last: a reader that finds it can rely on the .pt being complete.
-    # This is the only way an external controller (or any torch-free process) can
-    # learn which step this rank is at, and therefore the only way a restore can
-    # verify that the ranks it is about to resume agree with each other.
+    # Sidecar last, and only beside a file that exists: a reader that finds one
+    # can rely on the .pt being there and complete. It is the only way an
+    # external controller (or any torch-free process) learns which step this
+    # rank is at, and so the only way a restore can check that the ranks agree
+    # -- a sidecar next to nothing would have that check confirm a checkpoint
+    # nobody can read. When the payload went into the Launcher's memory there
+    # is no file here, and the Launcher is the one holding it.
+    if not on_the_volume:
+        return
     try:
         from fluidcr.distributed import write_checkpoint_meta
 
@@ -841,6 +853,94 @@ def peek_checkpoint_epoch_resume() -> Optional[tuple]:
     ):
         return (int(epoch), int(step_in_epoch))
     return None
+
+
+def collective_device() -> Any:
+    """The device a collective on the default process group has to live on.
+
+    Taken from the backend rather than from the model: NCCL refuses a CPU
+    tensor outright, and the model's first parameter is not a reliable guide --
+    under ``device_map="auto"`` it can be on the host while the group is NCCL,
+    which makes every collective raise.
+    """
+    import torch
+    import torch.distributed as dist
+
+    try:
+        backend = dist.get_backend()
+    except Exception:
+        backend = ""
+    if "nccl" in str(backend).lower() and torch.cuda.is_available():
+        return torch.device("cuda", torch.cuda.current_device())
+    return torch.device("cpu")
+
+
+# Whether the ranks have already compared where they are. Checked once, at the
+# first rendezvous of this process.
+_resume_consensus_done: bool = False
+
+
+def check_resume_consensus_once(opt: Any) -> None:
+    """Compare where the ranks are, the first time they all meet.
+
+    Not from the restore path: a survivor of a partial migration keeps running
+    and never re-reads a checkpoint, so a collective there would block on a
+    peer that is not coming. The rendezvous inside the optimizer step is the
+    one point every rank reaches in lockstep -- a restored rank, a survivor
+    that rebuilt in place, and a rank that found no checkpoint at all.
+    """
+    global _resume_consensus_done
+    if _resume_consensus_done:
+        return
+    _resume_consensus_done = True
+    check_resume_consensus(int(getattr(opt, "_fluidcr_step", 0)))
+
+
+def check_resume_consensus(resumed_step: int) -> None:
+    """Make every rank agree on the step it is at, or end the job.
+
+    Each rank reads its own checkpoint, and a rank that finds none starts from
+    zero -- right for a fresh job, wrong for one rank of a migration. Its peers
+    resume at step N while it starts over, and from then on they issue
+    different numbers of collectives: the job hangs rather than failing, and
+    one rank quietly retrains from scratch.
+
+    A no-op outside distributed mode, and before the process group exists.
+    """
+    import fluidcr
+
+    if not fluidcr.distributed_checkpoint_enabled():
+        return
+    import torch
+    import torch.distributed as dist
+
+    if not (dist.is_available() and dist.is_initialized()):
+        return
+
+    try:
+        device = collective_device()
+        highest = torch.tensor([resumed_step], dtype=torch.int64, device=device)
+        lowest = highest.clone()
+        dist.all_reduce(highest, op=dist.ReduceOp.MAX)
+        dist.all_reduce(lowest, op=dist.ReduceOp.MIN)
+        lowest_step, highest_step = int(lowest.item()), int(highest.item())
+    except Exception as exc:
+        # The collective could not be issued at all. That says nothing about
+        # whether the ranks agree, so it must not end the run the way a real
+        # disagreement does -- the rendezvous beside it treats a failed
+        # all-reduce the same way.
+        warn(f"could not check that the ranks resumed from the same step: {exc}")
+        return
+    if highest_step == lowest_step:
+        return
+    raise RuntimeError(
+        "FluidCR ranks disagree about where this run is resuming from: "
+        f"this rank is at step {resumed_step}, and across the job the steps "
+        f"range from {lowest_step} to {highest_step}. A rank "
+        "whose checkpoint is missing or unreadable would otherwise train from "
+        "scratch while its peers continue, and the job would hang on the next "
+        "collective instead of failing here."
+    )
 
 
 def _strict_resume() -> bool:
@@ -1065,14 +1165,15 @@ def _apply_checkpoint_payload(ckpt: Dict[str, Any]) -> None:
 
 
 def _device_for_optimizer(opt: Any) -> Any:
-    """Device of the optimizer's first parameter (where the flag tensor lives)."""
-    import torch
+    """Where the rendezvous flag tensor lives.
 
-    for group in opt.param_groups:
-        for p in group["params"]:
-            if isinstance(p, torch.Tensor):
-                return p.device
-    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    The process group's backend decides, not the optimizer's parameters. Under
+    ``device_map="auto"`` the first parameter can sit on the host while the
+    group is NCCL, and the all_reduce then raises on every optimizer step --
+    swallowed by the caller, so the checkpoint request is simply never served
+    and the job never parks.
+    """
+    return collective_device()
 
 
 def _coordinate_checkpoint_request(device: Any, requested: bool) -> bool:
@@ -1132,6 +1233,12 @@ def _maybe_coordinated_checkpoint(opt: Any) -> None:
             log("Checkpoint at the optimizer-step boundary.")
             fluidcr.perform_checkpoint_and_exit(_active_backend_for_exit())
         return
+
+    # Every rank is here, in lockstep: a restored one, a survivor that rebuilt
+    # in place, and one that found no checkpoint at all. The only point in the
+    # run where they can be compared without blocking on a peer that is not
+    # coming (see check_resume_consensus_once).
+    check_resume_consensus_once(opt)
 
     device = _device_for_optimizer(opt)
     try:

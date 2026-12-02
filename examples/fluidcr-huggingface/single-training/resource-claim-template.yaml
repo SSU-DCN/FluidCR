@@ -1,0 +1,48 @@
+# One whole V100 on gpu-1 through the HAMi DRA driver.
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: fluidcr-hf-single-gpu
+  namespace: fluidcr-demo
+spec:
+  spec:
+    devices:
+      requests:
+        - name: gpu
+          exactly:
+            allocationMode: ExactCount
+            count: 1
+            deviceClassName: hami-core-gpu.project-hami.io
+            capacity:
+              requests:
+                cores: "100"
+                memory: 16Gi
+            selectors:
+              - cel:
+                  expression: >
+                    device.attributes["hami-core-gpu.project-hami.io"].productName.contains("V100")
+---
+# The same claim for a restore on gpu-3, which has the RTX 5090. The image
+# carries sm_70 and sm_120 kernels, so one archive restores on either node.
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: fluidcr-hf-single-gpu-5090
+  namespace: fluidcr-demo
+spec:
+  spec:
+    devices:
+      requests:
+        - name: gpu
+          exactly:
+            allocationMode: ExactCount
+            count: 1
+            deviceClassName: hami-core-gpu.project-hami.io
+            capacity:
+              requests:
+                cores: "100"
+                memory: 16Gi
+            selectors:
+              - cel:
+                  expression: >
+                    device.attributes["hami-core-gpu.project-hami.io"].productName.contains("5090")

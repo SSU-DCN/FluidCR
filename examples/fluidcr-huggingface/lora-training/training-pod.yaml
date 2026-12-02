@@ -1,0 +1,124 @@
+# A LoRA finetune on one GPU under fluidcr-launcher.
+#
+#   kubectl apply -f resource-claim-template.yaml -f training-script.yaml -f training-pod.yaml
+#   kubectl exec -n fluidcr-demo fluidcr-hf-lora -- fluidcr-ctrl checkpoint --rank all --wait
+#   kubectl exec -n fluidcr-demo fluidcr-hf-lora -- fluidcr-ctrl resume --all
+apiVersion: v1
+kind: Pod
+metadata:
+  name: fluidcr-hf-lora
+  namespace: fluidcr-demo
+  labels:
+    app: fluidcr-hf-lora
+    # Lets the patched CRI-O remap the HAMi per-pod mount on restore.
+    hami.io/dra: "true"
+spec:
+  restartPolicy: Never
+  # A hostname nodeSelector, never nodeName: nodeName skips DRA allocation.
+  nodeSelector:
+    kubernetes.io/hostname: gpu-1
+  resourceClaims:
+    - name: gpu
+      resourceClaimTemplateName: fluidcr-hf-lora-gpu
+  containers:
+    - name: trainer
+      # torch 2.10 + transformers 5.x, with sm_70 and sm_120 kernels, so an
+      # archive taken on the V100 node restores on the RTX 5090 node.
+      image: 192.168.40.246:30080/anhvt/kernel-huggingface-gpu:3.2.3-cu128
+      imagePullPolicy: IfNotPresent
+      command: ["/bin/bash", "-c"]
+      args:
+        - |
+          set -e
+          pip install -q --no-index --no-deps --force-reinstall /checkpoint/fluidcr-huggingface/dist/fluidcr-*.whl
+          pip install -q peft
+          # A new pod starts training from scratch; a CRIU-restored container
+          # does not run this command again. FRESH_START=0 resumes from the
+          # files of an earlier pod instead.
+          if [ "${FRESH_START:-1}" = "1" ]; then rm -rf "$(dirname "$FLUIDCR_CHECKPOINT_PATH")"; fi
+          exec fluidcr-launcher --debug python -u /workspace/train.py
+      env:
+        # Model and run size. MODEL_ID="" builds a small randomly initialised
+        # model instead, for a cluster with no access to the Hugging Face hub.
+        - name: MODEL_ID
+          value: "Qwen/Qwen2.5-0.5B"
+        - name: MAX_STEPS
+          value: "400"
+        # Train a LoRA adapter rather than the whole model. FluidCR then saves
+        # the adapter alone: on Qwen2.5-0.5B that is about 13 MB instead of a
+        # gigabyte, because the frozen base comes back from the hub cache.
+        - name: LORA
+          value: "1"
+        - name: PRECISION
+          value: "bf16"
+        - name: BATCH
+          value: "2"
+        - name: GRAD_ACCUM
+          value: "2"
+        # Slow enough to interrupt by hand and watch what happens.
+        - name: STEP_DELAY
+          value: "0.3"
+        # The model is downloaded once into the shared claim and reused by
+        # every pod and every restore.
+        - name: HF_HOME
+          value: /checkpoint/fluidcr-huggingface/hf-cache
+        - name: OUTPUT_DIR
+          value: /tmp/hf-out
+        - name: OMP_NUM_THREADS
+          value: "1"
+        # Cap the CPU ISA at AVX2 so an archive from gpu-1 (AVX-512) restores on
+        # gpu-3 (no AVX-512). Must be set when the pod is created: a restored
+        # process keeps the environment it was checkpointed with.
+        - name: GLIBC_TUNABLES
+          value: "glibc.cpu.hwcaps=-AVX512F,-AVX512BW,-AVX512CD,-AVX512DQ,-AVX512VL,-AVX512_VBMI,-AVX512_VBMI2,-AVX512_VNNI,-AVX512_BITALG,-AVX512_VPOPCNTDQ,-AVX512_IFMA,-AVX512_BF16,-AVX512_FP16"
+        - name: ATEN_CPU_CAPABILITY
+          value: "avx2"
+        - name: MKL_ENABLE_INSTRUCTIONS
+          value: "AVX2"
+        - name: OPENBLAS_CORETYPE
+          value: "Haswell"
+        - name: NPY_DISABLE_CPU_FEATURES
+          value: "AVX512F AVX512CD AVX512_SKX AVX512_CLX AVX512_CNL AVX512_ICL"
+        # The lock lives in <FLUIDCR_CHECKPOINT_DIR>/job/, where `resume --all`
+        # looks for it.
+        - name: FLUIDCR_CHECKPOINT_DIR
+          value: /checkpoint/fluidcr-huggingface/single
+        - name: FLUIDCR_CHECKPOINT_PATH
+          value: /checkpoint/fluidcr-huggingface/single/job/latest.pt
+        - name: FLUIDCR_REGISTRY_DIR
+          value: /tmp/fluidcr-workers
+      resources:
+        requests:
+          cpu: "4"
+          memory: 16Gi
+        limits:
+          cpu: "8"
+          memory: 32Gi
+        claims:
+          - name: gpu
+      ports:
+        - name: fluidcr-ctrl
+          containerPort: 8298
+      readinessProbe:
+        tcpSocket:
+          port: 8298
+        initialDelaySeconds: 10
+        periodSeconds: 10
+      volumeMounts:
+        - name: workspace
+          mountPath: /workspace
+        - name: checkpoint
+          mountPath: /checkpoint
+        - name: dshm
+          mountPath: /dev/shm
+  volumes:
+    - name: workspace
+      configMap:
+        name: fluidcr-hf-lora-script
+    - name: checkpoint
+      persistentVolumeClaim:
+        claimName: fluidcr-checkpoint-shared
+    - name: dshm
+      emptyDir:
+        medium: Memory
+        sizeLimit: 2Gi

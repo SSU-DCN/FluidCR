@@ -147,3 +147,24 @@ def test_a_scheduler_that_does_not_step_every_update_does_not_hold_forever(plain
     opt.step()
 
     assert not _safepoint.in_update()
+
+
+def test_the_update_depth_comes_back_to_zero_and_never_below(plain_loop):
+    """Below zero, in_update() reads False while a step is running.
+
+    A checkpoint served then would land in the middle of the weight update,
+    which is the one thing the safepoint exists to prevent.
+    """
+    _model, opt, sched = plain_loop
+
+    for _ in range(3):
+        opt.step()
+        sched.step()
+    with_scheduler = _safepoint._depth
+
+    for _ in range(3):
+        opt.step()  # the scheduler stops following
+    without_scheduler = _safepoint._depth
+
+    assert with_scheduler == 0
+    assert without_scheduler == 0

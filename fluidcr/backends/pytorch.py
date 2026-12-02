@@ -156,37 +156,75 @@ def _unwrap_model(model: Any) -> Any:
     return model
 
 
-def _model_state_dict(model: Any) -> Dict[str, Any]:
-    """The parameters of *model* under their own names, whatever wraps it.
+PEFT_ADAPTER = "peft-adapter"
 
-    For FSDP that means asking the wrapper for a full state dict, which
-    gathers the shards back into the tensors the training script declared.
+
+def _is_peft(model: Any) -> bool:
+    """True for a PEFT-wrapped model, without importing peft."""
+    return any(base.__name__ == "PeftModel" for base in type(model).__mro__)
+
+
+def _peft_adapter_state(model: Any) -> Optional[Dict[str, Any]]:
+    """*model*'s adapter, when it accounts for everything the run is training.
+
+    None when it does not -- a base parameter left trainable is off the usual
+    LoRA contract, but dropping it from the checkpoint without saying so would
+    lose training that did happen.
     """
-    if not _is_fsdp(model):
-        return model.state_dict()
+    try:
+        from peft import get_peft_model_state_dict
+    except ImportError:  # pragma: no cover - peft is optional
+        return None
+    adapter = get_peft_model_state_dict(model)
+    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    if sum(v.numel() for v in adapter.values()) < trainable:
+        log("some trainable parameters are outside the PEFT adapter; "
+            "saving the whole model", level="DEBUG")
+        return None
+    return adapter
 
+
+def _fsdp_full_state_dict_context(model: Any) -> Any:
     from torch.distributed.fsdp import FullStateDictConfig, FullyShardedDataParallel, StateDictType
 
-    config = FullStateDictConfig(offload_to_cpu=True, rank0_only=False)
-    with FullyShardedDataParallel.state_dict_type(
-        model, StateDictType.FULL_STATE_DICT, config
-    ):
-        return model.state_dict()
+    return FullyShardedDataParallel.state_dict_type(
+        model, StateDictType.FULL_STATE_DICT,
+        FullStateDictConfig(offload_to_cpu=True, rank0_only=False),
+    )
 
 
-def _load_model_state_dict(model: Any, state: Dict[str, Any]) -> None:
-    """Put *state* back on *model*, re-sharding it when FSDP owns the model."""
-    if not _is_fsdp(model):
-        model.load_state_dict(state)
+def _model_state_dict(model: Any) -> tuple:
+    """*model*'s state and the format it is in, whatever wraps it.
+
+    FSDP has to be asked through the wrapper, which gathers the shards back
+    into the tensors the training script declared. A PEFT model is saved as
+    its adapter alone: the base model it is frozen onto comes back from
+    wherever the script loads it, as it did on the first run.
+    """
+    if _is_peft(model):
+        adapter = _peft_adapter_state(model)
+        if adapter is not None:
+            return adapter, PEFT_ADAPTER
+    if _is_fsdp(model):
+        with _fsdp_full_state_dict_context(model):
+            return model.state_dict(), None
+    return model.state_dict(), None
+
+
+def _load_model_state_dict(
+    model: Any, state: Dict[str, Any], fmt: Optional[str] = None
+) -> None:
+    """Put *state* back on *model*, in whatever form it was saved."""
+    if fmt == PEFT_ADAPTER:
+        from peft import set_peft_model_state_dict
+
+        set_peft_model_state_dict(model, state)
         return
-
-    from torch.distributed.fsdp import FullStateDictConfig, FullyShardedDataParallel, StateDictType
-
-    config = FullStateDictConfig(offload_to_cpu=True, rank0_only=False)
-    with FullyShardedDataParallel.state_dict_type(
-        model, StateDictType.FULL_STATE_DICT, config
-    ):
-        model.load_state_dict(state)
+    if _is_fsdp(model):
+        with _fsdp_full_state_dict_context(model):
+            model.load_state_dict(state)
+        return
+    model.load_state_dict(state)
 
 
 def _has_parameters(module: Any) -> bool:
@@ -570,11 +608,11 @@ def _checkpoint_payload() -> Dict[str, Any]:
 
     for idx, mdl in enumerate(models):
         inner = _unwrap_model(mdl)
-        payload["models"].append({
-            "idx": idx,
-            "cls": type(inner).__qualname__,
-            "state_dict": _model_state_dict(inner),
-        })
+        state, fmt = _model_state_dict(inner)
+        entry = {"idx": idx, "cls": type(inner).__qualname__, "state_dict": state}
+        if fmt is not None:
+            entry["format"] = fmt
+        payload["models"].append(entry)
 
     for idx, opt in enumerate(optimizers):
         payload["optimizers"].append({
@@ -606,6 +644,18 @@ def _checkpoint_payload() -> Dict[str, Any]:
             payload["extras"][name] = value
 
     return payload
+
+
+def start_data_position() -> None:
+    """Begin counting this run's data from zero.
+
+    A process can train more than once -- a notebook kernel does -- and the
+    batch count is what the epoch position and the next checkpoint's resume
+    point are read from. Only a run that is not resuming calls this.
+    """
+    global _batches_consumed, _batches_at_last_update
+    _batches_consumed = 0
+    _batches_at_last_update = None
 
 
 def estimated_checkpoint_bytes() -> int:
@@ -919,7 +969,7 @@ def _apply_checkpoint_payload(ckpt: Dict[str, Any]) -> None:
         if idx < len(models):
             inner = _unwrap_model(models[idx])
             try:
-                _load_model_state_dict(inner, entry["state_dict"])
+                _load_model_state_dict(inner, entry["state_dict"], entry.get("format"))
                 log(f"Restored model[{idx}] ({entry['cls']})")
             except Exception as exc:
                 failures.append(f"model[{idx}] ({entry['cls']}): {exc}")

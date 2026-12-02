@@ -79,3 +79,35 @@ def test_the_checkpoint_holds_the_whole_model(one_rank_group):
 
     saved = payload["models"][0]["state_dict"]
     assert sum(v.numel() for v in saved.values()) == whole
+
+
+def test_a_lora_model_under_fsdp_is_saved_through_fsdp(one_rank_group):
+    """accelerate wraps the PEFT model in FSDP, so FSDP is the outer one.
+
+    The adapter-only shortcut must not be taken there: it reads
+    model.parameters(), which under sharding is a flat local shard rather than
+    the adapter.
+    """
+    peft = pytest.importorskip("peft")
+    transformers = pytest.importorskip("transformers")
+    from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+
+    config = transformers.LlamaConfig(
+        vocab_size=64, hidden_size=32, intermediate_size=64,
+        num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1,
+    )
+    inner = peft.get_peft_model(
+        transformers.AutoModelForCausalLM.from_config(config).cuda(),
+        peft.LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "v_proj"],
+                        task_type="CAUSAL_LM"),
+    )
+    # use_orig_params is what a real LoRA run needs: FSDP1 refuses to flatten a
+    # group whose parameters do not agree on requires_grad, and a PEFT model's
+    # frozen base sits next to its trainable adapter.
+    wrapped = FSDP(inner, device_id=torch.cuda.current_device(), use_orig_params=True)
+
+    state, fmt = pt._model_state_dict(wrapped)
+
+    assert fmt is None
+    assert "_flat_param" not in state
+    assert any("lora" in key for key in state)

@@ -154,3 +154,59 @@ def test_the_integration_does_not_build_a_second_train_dataloader(tmp_path, monk
     trainer.train()
 
     assert len(built) == 1
+
+
+def only_tracked(trainer):
+    """Track just this Trainer's model, as a real run with one Trainer would."""
+    pt._tracked_models = [weakref.ref(trainer.model)]
+    pt._tracked_optimizers = []
+    pt._tracked_schedulers = []
+    return trainer
+
+
+def test_the_reported_epoch_counts_what_was_trained_before_the_restore(tmp_path):
+    """state.epoch is recomputed each step from a counter that restarts at zero.
+
+    The Trainer derives it as `epoch + (step + 1) / steps_in_epoch`, where step
+    is a local of the training loop. After a migration that local starts over,
+    so a run that is half an epoch in reports a quarter.
+    """
+    from fluidcr import _config
+
+    uninterrupted = only_tracked(make_trainer(tmp_path, max_steps=6))
+    uninterrupted.train()
+    expected = uninterrupted.state.epoch
+
+    path = str(tmp_path / "half" / "latest.pt")
+    _config.set_checkpoint_path_resolver(lambda: path)
+    try:
+        halfway = only_tracked(make_trainer(tmp_path / "a", max_steps=3))
+        halfway.train()
+        pt._save_checkpoint(path)
+
+        pt._checkpoint_loaded = False
+        pt._batches_consumed = 0
+        pt._batches_at_last_update = None
+        resumed = only_tracked(make_trainer(tmp_path / "b", max_steps=6))
+        resumed.train()
+    finally:
+        _config.set_checkpoint_path_resolver(None)
+
+    assert resumed.state.global_step == 6
+    assert resumed.state.epoch == pytest.approx(expected)
+
+
+def test_a_second_training_run_does_not_inherit_the_first_ones_position(tmp_path):
+    """A notebook kernel trains more than once in the same process.
+
+    The batch counter is what the epoch position and the next checkpoint are
+    read from, so a fresh run has to start it at zero rather than continue the
+    previous one's.
+    """
+    first = only_tracked(make_trainer(tmp_path / "first", max_steps=4))
+    first.train()
+
+    second = only_tracked(make_trainer(tmp_path / "second", max_steps=4))
+    second.train()
+
+    assert second.state.epoch == pytest.approx(first.state.epoch)

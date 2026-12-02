@@ -91,6 +91,26 @@ def adopt_trainer_state(saved: dict, trainer: Any) -> None:
         % (state.global_step, len(getattr(state, "log_history", []) or [])))
 
 
+def _report_epoch_from_data_position(state: Any) -> None:
+    """Set ``state.epoch`` from the batches the run has consumed.
+
+    The Trainer recomputes it every step as ``epoch + (step + 1) /
+    steps_in_epoch``, where ``step`` counts batches *in this process*. After a
+    migration that count starts over, so a run half an epoch in reports a
+    quarter. FluidCR already counts the batches the run has consumed in total,
+    which is what an epoch position means.
+    """
+    try:
+        from fluidcr.backends import pytorch as _pt
+
+        per_epoch = _pt._steps_per_epoch
+        consumed = _pt._batches_consumed
+        if per_epoch:
+            state.epoch = consumed / per_epoch
+    except Exception:
+        pass
+
+
 def _register_state_provider() -> None:
     """Have the PyTorch backend carry the TrainerState in its checkpoint."""
     try:
@@ -141,6 +161,7 @@ def _get_fluidcr_progress_callback():
 
         def on_step_end(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
             control = super().on_step_end(args, state, control, **kwargs)
+            _report_epoch_from_data_position(state)
             self._release()
             return control
 
@@ -174,7 +195,15 @@ def _get_fluidcr_progress_callback():
                     pass
 
                 log("Restored Trainer state.global_step = %d" % step)
-            else:
+            elif _pending_trainer_state is None:
+                # Not resuming: this run's data position starts at zero, even
+                # if an earlier run in this process left a count behind.
+                try:
+                    from fluidcr.backends import pytorch as _pt
+
+                    _pt.start_data_position()
+                except Exception:
+                    pass
                 log("FluidCRProgressCallback: fresh run (global_step=0)", level="DEBUG")
 
             if trainer is not None and _pending_trainer_state is not None:

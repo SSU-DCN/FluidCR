@@ -437,6 +437,51 @@ def rebuild_tracked_ddp() -> None:
         _rebuilding = False
 
 
+def rebind_fsdp2_process_groups() -> int:
+    """Point every FSDP2 (``fully_shard``) module at the rebuilt process group.
+
+    FSDP2 resolves its process group once, when ``fully_shard`` runs, and keeps
+    the object in ``FSDPMeshInfo.shard_process_group``. After the survivor's
+    ``destroy_process_group()`` that object is gone from the world map, and the
+    first all-gather after the rebuild raises "is not initialized in the world
+    group map". The DeviceMesh itself only stores group *names*; for a mesh over
+    the default group the rebuilt default group is registered under the same
+    name, so re-running ``__post_init__`` resolves the live group again. The
+    sharded parameters and optimizer state are not touched.
+
+    Returns the number of mesh infos rebound (0 when no FSDP2 module exists).
+    """
+    try:
+        from torch.distributed.fsdp import FSDPModule
+    except ImportError:  # torch without FSDP2
+        return 0
+    from fluidcr.backends import pytorch as pt
+
+    infos: Dict[int, Any] = {}
+    for module in pt._live_refs(pt._tracked_models):
+        if not isinstance(module, FSDPModule):
+            continue
+        group = module._get_fsdp_state()._fsdp_param_group
+        if group is None:  # a fully_shard'ed module that owns no parameters
+            continue
+        candidates = [group.mesh_info, group.post_forward_mesh_info]
+        for param in group.fsdp_params:
+            candidates += [param.mesh_info, param.post_forward_mesh_info]
+        for info in candidates:
+            if info is not None:
+                infos[id(info)] = info
+    for info in infos.values():
+        try:
+            info.__post_init__()
+        except Exception as exc:
+            raise RuntimeError(
+                "could not rebind an FSDP2 mesh to the rebuilt process group "
+                f"({exc}). Survivor rebuild supports meshes whose groups are the "
+                "default process group (fully_shard over the whole world)."
+            ) from exc
+    return len(infos)
+
+
 def _pause_lock_path() -> str:
     """Path to this rank's pause-lock, next to its checkpoint file."""
     ckpt = os.environ.get("FLUIDCR_CHECKPOINT_PATH", "/checkpoint/latest.pt")
@@ -515,8 +560,16 @@ def survivor_pause_and_rebuild() -> None:
 
     _wait_for_pause_lock_removal(lock)
 
-    log("Unparked. Rebuilding process group and DDP wrappers ...")
+    log("Unparked. Rebuilding process group and DDP/FSDP2 state ...")
     _reinit_process_group()
     rebuild_tracked_ddp()
+    rebound = rebind_fsdp2_process_groups()
+    if rebound:
+        log(f"Rebound {rebound} FSDP2 mesh(es) to the rebuilt process group.")
+    # The restored targets compare steps at their first rendezvous; this rank
+    # must issue the same collectives, so its once-per-process check re-arms.
+    from fluidcr.backends import pytorch as pt
+
+    pt._resume_consensus_done = False
     clear_migration_flags()
     log("Survivor rejoined. Resuming training.")

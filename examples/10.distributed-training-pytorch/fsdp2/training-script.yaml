@@ -1,0 +1,109 @@
+# Plain PyTorch FSDP2 (torch.distributed.fsdp.fully_shard) training, one rank
+# per pod. The pods find each other through RANK/WORLD_SIZE/MASTER_ADDR set in
+# their specs. It holds no FluidCR code.
+#
+# The loop issues no collective of its own outside the model and the optimizer
+# step (the logged loss is the local one): a survivor of a partial migration
+# resumes right after optimizer.step() while a restored rank starts a fresh
+# iteration, so an extra all_reduce between the two would not line up.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fluidcr-fsdp2-script
+  namespace: fluidcr-demo
+data:
+  train.py: |
+    import os
+    import socket
+    import time
+
+    import torch
+    import torch.distributed as dist
+    import torch.nn as nn
+    import torch.nn.functional as F
+    from torch.distributed.fsdp import fully_shard
+    from torch.utils.data import DataLoader, DistributedSampler, TensorDataset
+
+    EPOCHS = int(os.environ.get("EPOCHS", "50"))
+    BATCH = int(os.environ.get("BATCH", "32"))
+    SAMPLES = int(os.environ.get("SAMPLES", "8192"))
+    HIDDEN = int(os.environ.get("HIDDEN", "2048"))
+    LAYERS = int(os.environ.get("LAYERS", "6"))
+    STEP_DELAY = float(os.environ.get("STEP_DELAY", "0.05"))
+    LOG_EVERY = int(os.environ.get("LOG_EVERY", "20"))
+
+    for key, value in (("RANK", "0"), ("LOCAL_RANK", "0"), ("WORLD_SIZE", "1"),
+                       ("MASTER_ADDR", "127.0.0.1"), ("MASTER_PORT", "29500")):
+        os.environ.setdefault(key, value)
+    local_rank = int(os.environ["LOCAL_RANK"])
+    torch.cuda.set_device(local_rank)
+    dist.init_process_group("nccl")
+    rank, world = dist.get_rank(), dist.get_world_size()
+    print(f"[rank {rank}/{world}] host={socket.gethostname()} gpu={torch.cuda.get_device_name(local_rank)}", flush=True)
+
+
+    class Block(nn.Module):
+        def __init__(self, dim):
+            super().__init__()
+            self.norm = nn.LayerNorm(dim)
+            self.fc1 = nn.Linear(dim, 2 * dim)
+            self.fc2 = nn.Linear(2 * dim, dim)
+
+        def forward(self, x):
+            return x + self.fc2(F.gelu(self.fc1(self.norm(x))))
+
+
+    class Net(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.inp = nn.Linear(512, HIDDEN)
+            self.blocks = nn.ModuleList(Block(HIDDEN) for _ in range(LAYERS))
+            self.out = nn.Linear(HIDDEN, 10)
+
+        def forward(self, x):
+            x = self.inp(x)
+            for block in self.blocks:
+                x = block(x)
+            return self.out(x)
+
+
+    # Fixed fake classification data: the same on every rank and every run.
+    gen = torch.Generator().manual_seed(1234)
+    inputs = torch.randn(SAMPLES, 512, generator=gen)
+    labels = (inputs @ torch.randn(512, 10, generator=gen)).argmax(dim=1)
+    dataset = TensorDataset(inputs, labels)
+    sampler = DistributedSampler(dataset, num_replicas=world, rank=rank, shuffle=True, seed=0)
+    loader = DataLoader(dataset, batch_size=BATCH, sampler=sampler, drop_last=True)
+
+    # Same initial weights on every rank, then shard: each rank keeps 1/world
+    # of every parameter (dim 0) as a DTensor, and the optimizer state follows.
+    torch.manual_seed(0)
+    model = Net().cuda()
+    for block in model.blocks:
+        fully_shard(block)
+    fully_shard(model)
+    n_params = sum(p.numel() for p in model.parameters())
+    n_local = sum(p.to_local().numel() for p in model.parameters())
+    print(f"[rank {rank}] FSDP2: {n_params / 1e6:.1f}M parameters, {n_local / 1e6:.1f}M held by this rank", flush=True)
+
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=0.01)
+    total_steps = EPOCHS * len(loader)
+    scheduler = torch.optim.lr_scheduler.OneCycleLR(optimizer, max_lr=1e-3, total_steps=total_steps, pct_start=0.05)
+
+    for epoch in range(EPOCHS):
+        sampler.set_epoch(epoch)
+        for step, (x, y) in enumerate(loader):
+            x, y = x.cuda(non_blocking=True), y.cuda(non_blocking=True)
+            loss = F.cross_entropy(model(x), y)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            optimizer.step()
+            scheduler.step()
+            optimizer.zero_grad(set_to_none=True)
+            if step % LOG_EVERY == 0:
+                print(f"[rank {rank}] Epoch {epoch} | Step {step}/{len(loader)} | global {scheduler.last_epoch} "
+                      f"| loss {loss.item():.6f} | lr {scheduler.get_last_lr()[0]:.3e}", flush=True)
+            time.sleep(STEP_DELAY)
+
+    print(f"[rank {rank}] Training complete at global step {scheduler.last_epoch}.", flush=True)
+    dist.destroy_process_group()

@@ -1,0 +1,17 @@
+# Rendezvous address of rank 0 (the c10d TCPStore and NCCL bootstrap). Selected
+# by label, so a pod restored from a checkpoint is found under the same name.
+apiVersion: v1
+kind: Service
+metadata:
+  name: fluidcr-fsdp2-master
+  namespace: fluidcr-demo
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app: fluidcr-fsdp2
+    fluidcr-rank: "0"
+  ports:
+    - name: rendezvous
+      port: 29500
+      targetPort: 29500

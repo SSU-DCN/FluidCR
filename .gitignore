@@ -18,3 +18,16 @@ examples/normal-terminal/cnlab-k8s-key
 examples/normal-terminal/cnlab-k8s-key.pub
 
 prompt.txt
+# build output
+build/
+
+# renumbered examples: live manifests with real tokens/keys, and the test keypair
+examples/05.normal-terminal/cnlab-k8s-key
+examples/05.normal-terminal/cnlab-k8s-key.pub
+examples/06.notebook/notebook.yaml
+examples/06.notebook/restore-notebook.yaml
+examples/06.notebook/z-notebook-vitu.yaml
+examples/07.notebook-eg/notebook.yaml
+examples/07.notebook-eg/restore-notebook.yaml
+examples/07.notebook-eg/z-notebook-vitu.yaml
+examples/09.vscode-server/z-vscode-vitu.yaml

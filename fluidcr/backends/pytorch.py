@@ -590,6 +590,9 @@ def _checkpoint_payload() -> Dict[str, Any]:
         "extras": {},
         "step_counts": step_counts,
         "rng_states": _collect_rng_states(),
+        # FSDP2 state is this rank's shard only; a restore must land on the
+        # same rank of a world of the same size (see _apply_checkpoint_payload).
+        "dist": _dist_identity(),
     }
 
     # Epoch-mode: save epoch and step_in_epoch for transparent resume.
@@ -658,6 +661,37 @@ def start_data_position() -> None:
     _batches_at_last_update = None
 
 
+def _local_shard(tensor: Any) -> Any:
+    """This rank's piece of a DTensor (FSDP2), or *tensor* itself.
+
+    ``numel()`` of a DTensor is the global size; what this rank writes is its
+    local shard.
+    """
+    to_local = getattr(tensor, "to_local", None)
+    return to_local() if callable(to_local) else tensor
+
+
+def _holds_sharded_state(ckpt: Dict[str, Any]) -> bool:
+    """True when a model in *ckpt* was saved as DTensor shards (FSDP2)."""
+    for entry in ckpt.get("models", []):
+        for value in entry.get("state_dict", {}).values():
+            if hasattr(value, "device_mesh") and hasattr(value, "placements"):
+                return True
+    return False
+
+
+def _dist_identity() -> Optional[Dict[str, int]]:
+    """This process's rank and world size, or None outside a process group."""
+    try:
+        import torch.distributed as dist
+
+        if dist.is_available() and dist.is_initialized():
+            return {"rank": dist.get_rank(), "world_size": dist.get_world_size()}
+    except Exception:  # pragma: no cover - defensive
+        pass
+    return None
+
+
 def estimated_checkpoint_bytes() -> int:
     """Roughly what the next checkpoint will weigh, without building it.
 
@@ -670,11 +704,13 @@ def estimated_checkpoint_bytes() -> int:
         for model in _root_models():
             inner = _unwrap_model(model)
             for tensor in list(inner.parameters()) + list(inner.buffers()):
+                tensor = _local_shard(tensor)
                 total += tensor.numel() * tensor.element_size()
         for opt in _scoped_optimizers():
             for state in getattr(opt, "state", {}).values():
                 for value in state.values():
                     if hasattr(value, "numel") and hasattr(value, "element_size"):
+                        value = _local_shard(value)
                         total += value.numel() * value.element_size()
     except Exception as exc:  # pragma: no cover - an estimate is never worth failing over
         log(f"could not size the checkpoint: {exc}", level="DEBUG")
@@ -969,6 +1005,11 @@ def _report_restore_failures(failures: List[str]) -> None:
     )
 
 
+# Hyperparameters of each param group as the checkpoint saved them, set on the
+# optimizer at restore time.
+_SAVED_GROUPS_ATTR = "_fluidcr_saved_param_groups"
+
+
 def _adopt_pending_scheduler_state(sched: Any) -> None:
     """Give *sched* the state the checkpoint saved for the scheduler in its position.
 
@@ -986,6 +1027,14 @@ def _adopt_pending_scheduler_state(sched: Any) -> None:
         for group, lr in zip(sched.optimizer.param_groups, last_lr):
             group["lr"] = lr
         sched._last_lr = list(last_lr)
+    # Constructing the scheduler stepped it once, which rewrote every
+    # hyperparameter it schedules -- not only lr: OneCycleLR and CyclicLR also
+    # cycle the momentum (betas[0] for Adam). The values the optimizer held
+    # when it was saved are the ones its next update has to use.
+    saved_groups = getattr(sched.optimizer, _SAVED_GROUPS_ATTR, None)
+    if saved_groups:
+        for group, hyper in zip(sched.optimizer.param_groups, saved_groups):
+            group.update(hyper)
     log(f"Restored {type(sched).__qualname__} at last_epoch={sched.last_epoch}")
 
 
@@ -1062,6 +1111,20 @@ def _apply_checkpoint_payload(ckpt: Dict[str, Any]) -> None:
 
     failures: List[str] = []
 
+    # Sharded state (FSDP2 DTensors) is one rank's piece of every tensor, and
+    # every rank's piece has the same shape: loading rank 2's shard on rank 3
+    # succeeds and silently produces a different model. Refuse it instead.
+    saved, here = ckpt.get("dist"), _dist_identity()
+    if saved and _holds_sharded_state(ckpt) and saved != here:
+        failures.append(
+            f"the checkpoint holds the FSDP2 shards of rank {saved['rank']} of "
+            f"{saved['world_size']}, but this process is "
+            + (f"rank {here['rank']} of {here['world_size']}" if here else "not in a process group")
+            + "; sharded state can only be restored onto the same rank and world size"
+        )
+        _report_restore_failures(failures)
+        return
+
     # Restore models --------------------------------------------------------
     models = _root_models()
     for entry in ckpt.get("models", []):
@@ -1089,6 +1152,12 @@ def _apply_checkpoint_payload(ckpt: Dict[str, Any]) -> None:
             except Exception as exc:
                 failures.append(f"optimizer[{idx}] ({entry['cls']}): {exc}")
                 continue
+            # Kept for a scheduler built after this point; see
+            # _adopt_pending_scheduler_state.
+            setattr(optimizers[idx], _SAVED_GROUPS_ATTR, [
+                {k: v for k, v in group.items() if k != "params"}
+                for group in entry["state_dict"].get("param_groups", [])
+            ])
             try:
                 # Placement only: the state is already restored, so a failure
                 # here is not a reason to end the run.
@@ -1354,6 +1423,10 @@ def _release_gpu() -> None:
 # interpreter reuses the address.
 _HOLD_ATTR = "_fluidcr_scheduler_hold"
 _NO_HOLD_ATTR = "_fluidcr_no_scheduler_hold"
+# Set while the coordinated rendezvous of the last update waits for the
+# scheduler (see _counted_step): every rank defers it the same way, since the
+# hold decision depends only on step counts the ranks share.
+_RENDEZVOUS_ATTR = "_fluidcr_rendezvous_pending"
 
 
 def _schedulers_of(opt: Any) -> List[Any]:
@@ -1416,6 +1489,13 @@ def _install_step_counter(opt: Any) -> None:
     def _counted_step(o: Any, *a: Any, **kw: Any) -> Any:
         global _training_thread
         _training_thread = threading.get_ident()
+        if getattr(o, _RENDEZVOUS_ATTR, False):
+            # The previous update's rendezvous waited for a scheduler that did
+            # not step (it is not a per-update schedule): meet here instead,
+            # before this update changes anything.
+            _release_scheduler_hold(o, stepped=False)
+            setattr(o, _RENDEZVOUS_ATTR, False)
+            _maybe_coordinated_checkpoint(o)
         _safepoint.enter_update()
         global _batches_at_last_update
         _release_scheduler_hold(o, stepped=False)
@@ -1432,7 +1512,14 @@ def _install_step_counter(opt: Any) -> None:
         # Coordinated-checkpoint rendezvous: a lockstep point across all
         # ranks where the backward all-reduce is done and no training
         # collective is in flight (no-op unless FLUIDCR_DISTRIBUTED=1).
-        _maybe_coordinated_checkpoint(o)
+        # While the scheduler is still a step behind, the update is not
+        # complete: a rank saved here resumes with its LR one step stale,
+        # while a survivor goes on to step its scheduler. The rendezvous then
+        # happens in LRScheduler.step instead.
+        if getattr(o, _HOLD_ATTR, False):
+            setattr(o, _RENDEZVOUS_ATTR, True)
+        else:
+            _maybe_coordinated_checkpoint(o)
         return result
 
     opt.step = types.MethodType(_counted_step, opt)
@@ -1580,6 +1667,10 @@ def _apply_patches(_module: Any) -> None:
         # The update its optimizer took is now fully recorded. May not return:
         # this is where a request made during the update is served.
         _release_scheduler_holds_for(self)
+        opt = getattr(self, "optimizer", None)
+        if opt is not None and getattr(opt, _RENDEZVOUS_ATTR, False):
+            setattr(opt, _RENDEZVOUS_ATTR, False)
+            _maybe_coordinated_checkpoint(opt)
         return result
 
     _LRScheduler.step = _patched_scheduler_step  # type: ignore[method-assign]

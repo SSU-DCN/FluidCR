@@ -120,6 +120,11 @@ _cached_checkpoint: Optional[Dict[str, Any]] = None
 # (see _patch_tensor_parallel).
 _saving_as_partial_target: bool = False
 
+# torch.distributed.pipelining schedules, tracked so that a survivor of a
+# partial migration can make them run their first-step initialization again
+# (see fluidcr.distributed.reset_pipeline_schedules).
+_tracked_pipeline_schedules: List[weakref.ref] = []
+
 # The thread that trains (created the optimizer, steps it). Whether it is
 # inside optimizer.step() right now is tracked by fluidcr._safepoint, so
 # parameters and optimizer state are never saved half updated.
@@ -960,6 +965,47 @@ def _patch_tensor_parallel(module: Any) -> None:
         api.parallelize_module = _patched_parallelize_module
 
 
+def _patch_pipeline_schedules(module: Any) -> None:
+    """Track every ``torch.distributed.pipelining`` schedule.
+
+    All schedules derive from ``_PipelineSchedule``, so wrapping its
+    ``__init__`` records each one, whatever schedule class the script picks.
+    """
+    base = getattr(module, "_PipelineSchedule", None)
+    if base is None or getattr(base.__init__, "_fluidcr_patched", False):
+        return
+    original = base.__init__
+
+    @functools.wraps(original)
+    def _patched_init(self: Any, *args: Any, **kwargs: Any) -> None:
+        original(self, *args, **kwargs)
+        _tracked_pipeline_schedules.append(weakref.ref(self))
+
+    _patched_init._fluidcr_patched = True  # type: ignore[attr-defined]
+    base.__init__ = _patched_init
+
+
+def _patch_pipeline_stage(module: Any) -> None:
+    """Remember whether a manual ``PipelineStage`` infers its shapes at runtime.
+
+    A stage built without ``input_args`` (torch <= 2.10) leaves ``inputs_meta``
+    unset and fills it from its neighbours on the first schedule step. Only
+    such a stage may have its shapes cleared for that exchange to run again.
+    """
+    stage_cls = getattr(module, "PipelineStage", None)
+    if stage_cls is None or getattr(stage_cls.__init__, "_fluidcr_patched", False):
+        return
+    original = stage_cls.__init__
+
+    @functools.wraps(original)
+    def _patched_init(self: Any, *args: Any, **kwargs: Any) -> None:
+        original(self, *args, **kwargs)
+        self._fluidcr_runtime_shapes = getattr(self, "inputs_meta", False) is None
+
+    _patched_init._fluidcr_patched = True  # type: ignore[attr-defined]
+    stage_cls.__init__ = _patched_init
+
+
 def collective_device() -> Any:
     """The device a collective on the default process group has to live on.
 
@@ -1776,6 +1822,14 @@ def _apply_patches(_module: Any) -> None:
         install_hook("torch.distributed.tensor.parallel", _patch_tensor_parallel)
     except Exception as exc:  # pragma: no cover - defensive
         warn(f"could not patch tensor parallel: {exc}")
+
+    try:
+        from fluidcr._hook import install_hook
+
+        install_hook("torch.distributed.pipelining.schedules", _patch_pipeline_schedules)
+        install_hook("torch.distributed.pipelining.stage", _patch_pipeline_stage)
+    except Exception as exc:  # pragma: no cover - defensive
+        warn(f"could not patch pipeline parallel: {exc}")
 
     log("Patches applied -- tracking torch.nn.Module & torch.optim.Optimizer")
 

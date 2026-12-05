@@ -482,6 +482,46 @@ def rebind_fsdp2_process_groups() -> int:
     return len(infos)
 
 
+_PIPELINE_INIT_FLAGS = (
+    "_stage_forward_initialized",
+    "_stage_backward_initialized",
+    "_stages_forward_initialized",
+    "_stages_backward_initialized",
+)
+
+
+def reset_pipeline_schedules() -> int:
+    """Make every ``torch.distributed.pipelining`` schedule initialize again.
+
+    On its first ``step()`` a schedule exchanges a warm-up send/recv with the
+    neighbouring stages and, for a stage built without ``input_args``, the
+    activation shapes. A restored target of a partial migration builds a new
+    schedule and runs that exchange; a survivor's schedule did it long ago and
+    goes straight to sending activations, so both sides wait on each other.
+    Clearing the init flags (and the shapes a stage inferred at runtime) makes
+    the survivor run the same exchange as the target. Parameters, optimizer
+    state and the stage's process group (None: the default group, looked up on
+    every send) are not touched.
+
+    Returns the number of schedules reset (0 when none exists).
+    """
+    from fluidcr.backends import pytorch as pt
+
+    schedules = pt._live_refs(pt._tracked_pipeline_schedules)
+    for schedule in schedules:
+        for flag in _PIPELINE_INIT_FLAGS:
+            if hasattr(schedule, flag):
+                setattr(schedule, flag, False)
+        stages = list(getattr(schedule, "_stages", None) or [])
+        if getattr(schedule, "_stage", None) is not None:
+            stages.append(schedule._stage)
+        for stage in stages:
+            if getattr(stage, "_fluidcr_runtime_shapes", False):
+                stage.inputs_meta = None
+                stage._outputs_meta = None
+    return len(schedules)
+
+
 def _pause_lock_path() -> str:
     """Path to this rank's pause-lock, next to its checkpoint file."""
     ckpt = os.environ.get("FLUIDCR_CHECKPOINT_PATH", "/checkpoint/latest.pt")
@@ -566,6 +606,9 @@ def survivor_pause_and_rebuild() -> None:
     rebound = rebind_fsdp2_process_groups()
     if rebound:
         log(f"Rebound {rebound} FSDP2 mesh(es) to the rebuilt process group.")
+    reset = reset_pipeline_schedules()
+    if reset:
+        log(f"Reset {reset} pipeline schedule(s): the first step re-runs the stage warm-up.")
     # The restored targets compare steps at their first rendezvous; this rank
     # must issue the same collectives, so its once-per-process check re-arms.
     from fluidcr.backends import pytorch as pt

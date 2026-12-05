@@ -114,6 +114,12 @@ _pending_checkpoint: Optional[Dict[str, Any]] = None
 # deserializing an LLM's weights and optimizer state twice.
 _cached_checkpoint: Optional[Dict[str, Any]] = None
 
+# Set on a rank that saves as the target of a partial migration, and recorded
+# in its payload. The survivors keep training while that rank is restored, so
+# when it rebuilds its model it must not issue a collective they never will
+# (see _patch_tensor_parallel).
+_saving_as_partial_target: bool = False
+
 # The thread that trains (created the optimizer, steps it). Whether it is
 # inside optimizer.step() right now is tracked by fluidcr._safepoint, so
 # parameters and optimizer state are never saved half updated.
@@ -593,6 +599,7 @@ def _checkpoint_payload() -> Dict[str, Any]:
         # FSDP2 state is this rank's shard only; a restore must land on the
         # same rank of a world of the same size (see _apply_checkpoint_payload).
         "dist": _dist_identity(),
+        "partial_migration_target": _saving_as_partial_target,
     }
 
     # Epoch-mode: save epoch and step_in_epoch for transparent resume.
@@ -872,10 +879,13 @@ def peek_checkpoint_epoch_resume() -> Optional[tuple]:
     deserialized once per resume rather than once per reader.
     """
     global _cached_checkpoint
-    try:
-        ckpt = _read_checkpoint()
-    except Exception:
-        return None
+    if _cached_checkpoint is not None:
+        ckpt = _cached_checkpoint
+    else:
+        try:
+            ckpt = _read_checkpoint()
+        except Exception:
+            return None
     _cached_checkpoint = ckpt
     if ckpt is None:
         return None
@@ -889,6 +899,65 @@ def peek_checkpoint_epoch_resume() -> Optional[tuple]:
     ):
         return (int(epoch), int(step_in_epoch))
     return None
+
+
+def _restoring_partial_migration_target() -> bool:
+    """True when this process is about to load a payload saved as the target
+    of a partial migration.
+
+    Asked while the model is being built, before the optimizer whose creation
+    triggers the restore exists. What it reads is kept for that restore, as
+    the epoch peek does, so the payload is still deserialized once.
+    """
+    global _cached_checkpoint
+    if _checkpoint_loaded:
+        return False
+    ckpt = _pending_checkpoint
+    if ckpt is None:
+        if _cached_checkpoint is None:
+            try:
+                _cached_checkpoint = _read_checkpoint()
+            except Exception:
+                return False
+        ckpt = _cached_checkpoint
+    return isinstance(ckpt, dict) and bool(ckpt.get("partial_migration_target"))
+
+
+def _patch_tensor_parallel(module: Any) -> None:
+    """Build a restored partial-migration target's TP model without collectives.
+
+    ``parallelize_module`` defaults to ``src_data_rank=0``: every weight is
+    scattered from rank 0 while it is split. A target of a partial migration
+    rebuilds its model while the survivors are already training, so that
+    scatter is never matched and the restored rank hangs. On such a rank only,
+    each rank's slice is cut from its local copy instead; the checkpoint loaded
+    right after replaces those values anyway. A fresh start and a full restore
+    keep torch's default.
+    """
+    import inspect
+
+    original = getattr(module, "parallelize_module", None)
+    if original is None or getattr(original, "_fluidcr_patched", False):
+        return
+    try:
+        if "src_data_rank" not in inspect.signature(original).parameters:
+            return  # torch before src_data_rank: nothing to override
+    except (TypeError, ValueError):
+        return
+
+    @functools.wraps(original)
+    def _patched_parallelize_module(*args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("src_data_rank", 0) is not None and _restoring_partial_migration_target():
+            log("Restoring a partial-migration target: parallelize_module splits "
+                "weights locally (src_data_rank=None); the checkpoint replaces them.")
+            kwargs["src_data_rank"] = None
+        return original(*args, **kwargs)
+
+    _patched_parallelize_module._fluidcr_patched = True  # type: ignore[attr-defined]
+    module.parallelize_module = _patched_parallelize_module
+    api = sys.modules.get(module.__name__ + ".api")
+    if api is not None and getattr(api, "parallelize_module", None) is original:
+        api.parallelize_module = _patched_parallelize_module
 
 
 def collective_device() -> Any:
@@ -1117,7 +1186,7 @@ def _apply_checkpoint_payload(ckpt: Dict[str, Any]) -> None:
     saved, here = ckpt.get("dist"), _dist_identity()
     if saved and _holds_sharded_state(ckpt) and saved != here:
         failures.append(
-            f"the checkpoint holds the FSDP2 shards of rank {saved['rank']} of "
+            f"the checkpoint holds the DTensor shards (FSDP2/tensor parallel) of rank {saved['rank']} of "
             f"{saved['world_size']}, but this process is "
             + (f"rank {here['rank']} of {here['world_size']}" if here else "not in a process group")
             + "; sharded state can only be restored onto the same rank and world size"
@@ -1277,6 +1346,7 @@ def _maybe_coordinated_checkpoint(opt: Any) -> None:
     The manifest (not the signal) decides roles, so any number of targets is
     handled without a signalling race.
     """
+    global _saving_as_partial_target
     import fluidcr
     from fluidcr import deepspeed_integration
 
@@ -1358,6 +1428,7 @@ def _maybe_coordinated_checkpoint(opt: Any) -> None:
         if is_full(targets, world_size):
             log("Coordinated full checkpoint: this rank saves and exits.")
         else:
+            _saving_as_partial_target = True
             log(f"Partial migration: rank {rank} is a target -- save, free GPU, exit.")
         fluidcr.perform_checkpoint_and_exit(_active_backend_for_exit())
         return
@@ -1698,6 +1769,13 @@ def _apply_patches(_module: Any) -> None:
             _install_dataloader_patch(DataLoader)
         except Exception as exc:  # pragma: no cover - defensive
             warn(f"could not patch DataLoader iteration: {exc}")
+
+    try:
+        from fluidcr._hook import install_hook
+
+        install_hook("torch.distributed.tensor.parallel", _patch_tensor_parallel)
+    except Exception as exc:  # pragma: no cover - defensive
+        warn(f"could not patch tensor parallel: {exc}")
 
     log("Patches applied -- tracking torch.nn.Module & torch.optim.Optimizer")
 

@@ -100,7 +100,7 @@ def test_a_sharded_payload_is_refused_on_another_rank(monkeypatch):
         "dist": {"rank": 2, "world_size": 4},
         "models": [{"idx": 0, "cls": "FSDPNet", "state_dict": {"w": FakeShard()}}],
     }
-    with pytest.raises(RuntimeError, match="FSDP2 shards of rank 2 of 4"):
+    with pytest.raises(RuntimeError, match=r"shards \(FSDP2/tensor parallel\) of rank 2 of 4"):
         pt._apply_checkpoint_payload(ckpt)
 
 

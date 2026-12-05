@@ -1,0 +1,491 @@
+# A 4-rank tensor-parallel job, one rank and one fluidcr-launcher per pod (the shape of a
+# multi-node job), each pod holding one V100. All pods share
+# FLUIDCR_CHECKPOINT_DIR (migration generation and manifest); each has its own
+# FLUIDCR_CHECKPOINT_PATH, so its own lock, pause-lock and checkpoint sidecar.
+#
+#   kubectl apply -f resource-claim-template.yaml -f service.yaml \
+#     -f training-script.yaml -f training-pods.yaml
+#   ./checkpoint-restore.sh            # ranks 2,3 migrate, ranks 0,1 stay paused
+#   TARGETS=all ./checkpoint-restore.sh
+#
+# What a rank saves is what it holds: its tensor-parallel slice of every
+# parameter and of the AdamW state (DTensor local pieces), the LR scheduler, RNG
+# and data position. A restored rank loads exactly that shard back, so it must come back
+# as the same rank in a world of the same size.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: fluidcr-tp-0
+  namespace: fluidcr-demo
+  labels:
+    app: fluidcr-tp
+    fluidcr-rank: "0"
+    # Lets the patched CRI-O remap the HAMi per-pod mount on restore.
+    hami.io/dra: "true"
+spec:
+  restartPolicy: Never
+  # A hostname nodeSelector, never nodeName: nodeName skips DRA allocation.
+  nodeSelector:
+    kubernetes.io/hostname: gpu-1
+  resourceClaims:
+    - name: gpu
+      resourceClaimTemplateName: fluidcr-tp-gpu
+  containers:
+    - name: trainer
+      image: 192.168.40.246:30080/anhvt/deepspeed:0.19.9-torch2.10.0-cu128
+      imagePullPolicy: IfNotPresent
+      command: ["/bin/bash", "-c"]
+      args:
+        - |
+          set -e
+          pip install -q --no-index --no-deps --force-reinstall /checkpoint/fluidcr-tp/dist/fluidcr-*.whl
+          # A new job starts from scratch; a CRIU-restored container does not
+          # run this command again. Rank 0 also drops a leftover manifest.
+          if [ "${FRESH_START:-1}" = "1" ]; then
+            rm -rf "$(dirname "$FLUIDCR_CHECKPOINT_PATH")"
+            if [ "$RANK" = "0" ]; then rm -f "$FLUIDCR_CHECKPOINT_DIR/migration-manifest.json"; fi
+          fi
+          exec fluidcr-launcher --debug python -u /workspace/train.py
+      env:
+        - name: EPOCHS
+          value: "50"
+        - name: RANK
+          value: "0"
+        - name: LOCAL_RANK
+          value: "0"
+        - name: WORLD_SIZE
+          value: "4"
+        - name: MASTER_ADDR
+          value: fluidcr-tp-master.fluidcr-demo.svc.cluster.local
+        - name: MASTER_PORT
+          value: "29500"
+        - name: NCCL_SOCKET_IFNAME
+          value: eth0
+        - name: NCCL_IB_DISABLE
+          value: "1"
+        - name: OMP_NUM_THREADS
+          value: "1"
+        # HAMi-core's cuMemCreate hook crashes on NCCL's host-memory cuMem
+        # buffers (SIGSEGV in libvgpu.so); NCCL must not use them.
+        - name: NCCL_CUMEM_HOST_ENABLE
+          value: "0"
+        # Cap the CPU ISA at AVX2 so an archive from gpu-1 (AVX-512) restores on
+        # gpu-3 (no AVX-512). A restored process keeps the environment it was
+        # checkpointed with, so this must be set when the pod is created.
+        - name: GLIBC_TUNABLES
+          value: "glibc.cpu.hwcaps=-AVX512F,-AVX512BW,-AVX512CD,-AVX512DQ,-AVX512VL,-AVX512_VBMI,-AVX512_VBMI2,-AVX512_VNNI,-AVX512_BITALG,-AVX512_VPOPCNTDQ,-AVX512_IFMA,-AVX512_BF16,-AVX512_FP16"
+        - name: ATEN_CPU_CAPABILITY
+          value: "avx2"
+        - name: MKL_ENABLE_INSTRUCTIONS
+          value: "AVX2"
+        - name: OPENBLAS_CORETYPE
+          value: "Haswell"
+        - name: NPY_DISABLE_CPU_FEATURES
+          value: "AVX512F AVX512CD AVX512_SKX AVX512_CLX AVX512_CNL AVX512_ICL"
+        # Coordinated checkpoint at the optimizer-step boundary, roles from the
+        # shared manifest (target: save + exit; survivor: pause, keep VRAM).
+        - name: FLUIDCR_DISTRIBUTED
+          value: "1"
+        - name: FLUIDCR_CHECKPOINT_DIR
+          value: /checkpoint/fluidcr-tp/run
+        - name: FLUIDCR_CHECKPOINT_PATH
+          value: /checkpoint/fluidcr-tp/run/rank0/latest.pt
+        - name: FLUIDCR_REGISTRY_DIR
+          value: /tmp/fluidcr-workers
+      resources:
+        requests:
+          cpu: "1"
+          memory: 8Gi
+        limits:
+          cpu: "8"
+          memory: 32Gi
+        claims:
+          - name: gpu
+      ports:
+        - name: fluidcr-ctrl
+          containerPort: 8298
+        - name: rendezvous
+          containerPort: 29500
+      readinessProbe:
+        tcpSocket:
+          port: 8298
+        initialDelaySeconds: 10
+        periodSeconds: 10
+      volumeMounts:
+        - name: workspace
+          mountPath: /workspace
+        - name: checkpoint
+          mountPath: /checkpoint
+        - name: dshm
+          mountPath: /dev/shm
+  volumes:
+    - name: workspace
+      configMap:
+        name: fluidcr-tp-script
+    - name: checkpoint
+      persistentVolumeClaim:
+        claimName: fluidcr-checkpoint-shared
+    - name: dshm
+      emptyDir:
+        medium: Memory
+        sizeLimit: 4Gi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: fluidcr-tp-1
+  namespace: fluidcr-demo
+  labels:
+    app: fluidcr-tp
+    fluidcr-rank: "1"
+    # Lets the patched CRI-O remap the HAMi per-pod mount on restore.
+    hami.io/dra: "true"
+spec:
+  restartPolicy: Never
+  # A hostname nodeSelector, never nodeName: nodeName skips DRA allocation.
+  nodeSelector:
+    kubernetes.io/hostname: gpu-1
+  resourceClaims:
+    - name: gpu
+      resourceClaimTemplateName: fluidcr-tp-gpu
+  containers:
+    - name: trainer
+      image: 192.168.40.246:30080/anhvt/deepspeed:0.19.9-torch2.10.0-cu128
+      imagePullPolicy: IfNotPresent
+      command: ["/bin/bash", "-c"]
+      args:
+        - |
+          set -e
+          pip install -q --no-index --no-deps --force-reinstall /checkpoint/fluidcr-tp/dist/fluidcr-*.whl
+          # A new job starts from scratch; a CRIU-restored container does not
+          # run this command again. Rank 0 also drops a leftover manifest.
+          if [ "${FRESH_START:-1}" = "1" ]; then
+            rm -rf "$(dirname "$FLUIDCR_CHECKPOINT_PATH")"
+            if [ "$RANK" = "0" ]; then rm -f "$FLUIDCR_CHECKPOINT_DIR/migration-manifest.json"; fi
+          fi
+          # The rank-0 Service resolves once a pod labelled fluidcr-rank=0 exists.
+          until getent hosts "$MASTER_ADDR" >/dev/null; do sleep 2; done
+          exec fluidcr-launcher --debug python -u /workspace/train.py
+      env:
+        - name: EPOCHS
+          value: "50"
+        - name: RANK
+          value: "1"
+        - name: LOCAL_RANK
+          value: "0"
+        - name: WORLD_SIZE
+          value: "4"
+        - name: MASTER_ADDR
+          value: fluidcr-tp-master.fluidcr-demo.svc.cluster.local
+        - name: MASTER_PORT
+          value: "29500"
+        - name: NCCL_SOCKET_IFNAME
+          value: eth0
+        - name: NCCL_IB_DISABLE
+          value: "1"
+        - name: OMP_NUM_THREADS
+          value: "1"
+        # HAMi-core's cuMemCreate hook crashes on NCCL's host-memory cuMem
+        # buffers (SIGSEGV in libvgpu.so); NCCL must not use them.
+        - name: NCCL_CUMEM_HOST_ENABLE
+          value: "0"
+        # Cap the CPU ISA at AVX2 so an archive from gpu-1 (AVX-512) restores on
+        # gpu-3 (no AVX-512). A restored process keeps the environment it was
+        # checkpointed with, so this must be set when the pod is created.
+        - name: GLIBC_TUNABLES
+          value: "glibc.cpu.hwcaps=-AVX512F,-AVX512BW,-AVX512CD,-AVX512DQ,-AVX512VL,-AVX512_VBMI,-AVX512_VBMI2,-AVX512_VNNI,-AVX512_BITALG,-AVX512_VPOPCNTDQ,-AVX512_IFMA,-AVX512_BF16,-AVX512_FP16"
+        - name: ATEN_CPU_CAPABILITY
+          value: "avx2"
+        - name: MKL_ENABLE_INSTRUCTIONS
+          value: "AVX2"
+        - name: OPENBLAS_CORETYPE
+          value: "Haswell"
+        - name: NPY_DISABLE_CPU_FEATURES
+          value: "AVX512F AVX512CD AVX512_SKX AVX512_CLX AVX512_CNL AVX512_ICL"
+        # Coordinated checkpoint at the optimizer-step boundary, roles from the
+        # shared manifest (target: save + exit; survivor: pause, keep VRAM).
+        - name: FLUIDCR_DISTRIBUTED
+          value: "1"
+        - name: FLUIDCR_CHECKPOINT_DIR
+          value: /checkpoint/fluidcr-tp/run
+        - name: FLUIDCR_CHECKPOINT_PATH
+          value: /checkpoint/fluidcr-tp/run/rank1/latest.pt
+        - name: FLUIDCR_REGISTRY_DIR
+          value: /tmp/fluidcr-workers
+      resources:
+        requests:
+          cpu: "1"
+          memory: 8Gi
+        limits:
+          cpu: "8"
+          memory: 32Gi
+        claims:
+          - name: gpu
+      ports:
+        - name: fluidcr-ctrl
+          containerPort: 8298
+        - name: rendezvous
+          containerPort: 29500
+      readinessProbe:
+        tcpSocket:
+          port: 8298
+        initialDelaySeconds: 10
+        periodSeconds: 10
+      volumeMounts:
+        - name: workspace
+          mountPath: /workspace
+        - name: checkpoint
+          mountPath: /checkpoint
+        - name: dshm
+          mountPath: /dev/shm
+  volumes:
+    - name: workspace
+      configMap:
+        name: fluidcr-tp-script
+    - name: checkpoint
+      persistentVolumeClaim:
+        claimName: fluidcr-checkpoint-shared
+    - name: dshm
+      emptyDir:
+        medium: Memory
+        sizeLimit: 4Gi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: fluidcr-tp-2
+  namespace: fluidcr-demo
+  labels:
+    app: fluidcr-tp
+    fluidcr-rank: "2"
+    # Lets the patched CRI-O remap the HAMi per-pod mount on restore.
+    hami.io/dra: "true"
+spec:
+  restartPolicy: Never
+  # A hostname nodeSelector, never nodeName: nodeName skips DRA allocation.
+  nodeSelector:
+    kubernetes.io/hostname: gpu-1
+  resourceClaims:
+    - name: gpu
+      resourceClaimTemplateName: fluidcr-tp-gpu
+  containers:
+    - name: trainer
+      image: 192.168.40.246:30080/anhvt/deepspeed:0.19.9-torch2.10.0-cu128
+      imagePullPolicy: IfNotPresent
+      command: ["/bin/bash", "-c"]
+      args:
+        - |
+          set -e
+          pip install -q --no-index --no-deps --force-reinstall /checkpoint/fluidcr-tp/dist/fluidcr-*.whl
+          # A new job starts from scratch; a CRIU-restored container does not
+          # run this command again. Rank 0 also drops a leftover manifest.
+          if [ "${FRESH_START:-1}" = "1" ]; then
+            rm -rf "$(dirname "$FLUIDCR_CHECKPOINT_PATH")"
+            if [ "$RANK" = "0" ]; then rm -f "$FLUIDCR_CHECKPOINT_DIR/migration-manifest.json"; fi
+          fi
+          # The rank-0 Service resolves once a pod labelled fluidcr-rank=0 exists.
+          until getent hosts "$MASTER_ADDR" >/dev/null; do sleep 2; done
+          exec fluidcr-launcher --debug python -u /workspace/train.py
+      env:
+        - name: EPOCHS
+          value: "50"
+        - name: RANK
+          value: "2"
+        - name: LOCAL_RANK
+          value: "0"
+        - name: WORLD_SIZE
+          value: "4"
+        - name: MASTER_ADDR
+          value: fluidcr-tp-master.fluidcr-demo.svc.cluster.local
+        - name: MASTER_PORT
+          value: "29500"
+        - name: NCCL_SOCKET_IFNAME
+          value: eth0
+        - name: NCCL_IB_DISABLE
+          value: "1"
+        - name: OMP_NUM_THREADS
+          value: "1"
+        # HAMi-core's cuMemCreate hook crashes on NCCL's host-memory cuMem
+        # buffers (SIGSEGV in libvgpu.so); NCCL must not use them.
+        - name: NCCL_CUMEM_HOST_ENABLE
+          value: "0"
+        # Cap the CPU ISA at AVX2 so an archive from gpu-1 (AVX-512) restores on
+        # gpu-3 (no AVX-512). A restored process keeps the environment it was
+        # checkpointed with, so this must be set when the pod is created.
+        - name: GLIBC_TUNABLES
+          value: "glibc.cpu.hwcaps=-AVX512F,-AVX512BW,-AVX512CD,-AVX512DQ,-AVX512VL,-AVX512_VBMI,-AVX512_VBMI2,-AVX512_VNNI,-AVX512_BITALG,-AVX512_VPOPCNTDQ,-AVX512_IFMA,-AVX512_BF16,-AVX512_FP16"
+        - name: ATEN_CPU_CAPABILITY
+          value: "avx2"
+        - name: MKL_ENABLE_INSTRUCTIONS
+          value: "AVX2"
+        - name: OPENBLAS_CORETYPE
+          value: "Haswell"
+        - name: NPY_DISABLE_CPU_FEATURES
+          value: "AVX512F AVX512CD AVX512_SKX AVX512_CLX AVX512_CNL AVX512_ICL"
+        # Coordinated checkpoint at the optimizer-step boundary, roles from the
+        # shared manifest (target: save + exit; survivor: pause, keep VRAM).
+        - name: FLUIDCR_DISTRIBUTED
+          value: "1"
+        - name: FLUIDCR_CHECKPOINT_DIR
+          value: /checkpoint/fluidcr-tp/run
+        - name: FLUIDCR_CHECKPOINT_PATH
+          value: /checkpoint/fluidcr-tp/run/rank2/latest.pt
+        - name: FLUIDCR_REGISTRY_DIR
+          value: /tmp/fluidcr-workers
+      resources:
+        requests:
+          cpu: "1"
+          memory: 8Gi
+        limits:
+          cpu: "8"
+          memory: 32Gi
+        claims:
+          - name: gpu
+      ports:
+        - name: fluidcr-ctrl
+          containerPort: 8298
+        - name: rendezvous
+          containerPort: 29500
+      readinessProbe:
+        tcpSocket:
+          port: 8298
+        initialDelaySeconds: 10
+        periodSeconds: 10
+      volumeMounts:
+        - name: workspace
+          mountPath: /workspace
+        - name: checkpoint
+          mountPath: /checkpoint
+        - name: dshm
+          mountPath: /dev/shm
+  volumes:
+    - name: workspace
+      configMap:
+        name: fluidcr-tp-script
+    - name: checkpoint
+      persistentVolumeClaim:
+        claimName: fluidcr-checkpoint-shared
+    - name: dshm
+      emptyDir:
+        medium: Memory
+        sizeLimit: 4Gi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: fluidcr-tp-3
+  namespace: fluidcr-demo
+  labels:
+    app: fluidcr-tp
+    fluidcr-rank: "3"
+    # Lets the patched CRI-O remap the HAMi per-pod mount on restore.
+    hami.io/dra: "true"
+spec:
+  restartPolicy: Never
+  # A hostname nodeSelector, never nodeName: nodeName skips DRA allocation.
+  nodeSelector:
+    kubernetes.io/hostname: gpu-1
+  resourceClaims:
+    - name: gpu
+      resourceClaimTemplateName: fluidcr-tp-gpu
+  containers:
+    - name: trainer
+      image: 192.168.40.246:30080/anhvt/deepspeed:0.19.9-torch2.10.0-cu128
+      imagePullPolicy: IfNotPresent
+      command: ["/bin/bash", "-c"]
+      args:
+        - |
+          set -e
+          pip install -q --no-index --no-deps --force-reinstall /checkpoint/fluidcr-tp/dist/fluidcr-*.whl
+          # A new job starts from scratch; a CRIU-restored container does not
+          # run this command again. Rank 0 also drops a leftover manifest.
+          if [ "${FRESH_START:-1}" = "1" ]; then
+            rm -rf "$(dirname "$FLUIDCR_CHECKPOINT_PATH")"
+            if [ "$RANK" = "0" ]; then rm -f "$FLUIDCR_CHECKPOINT_DIR/migration-manifest.json"; fi
+          fi
+          # The rank-0 Service resolves once a pod labelled fluidcr-rank=0 exists.
+          until getent hosts "$MASTER_ADDR" >/dev/null; do sleep 2; done
+          exec fluidcr-launcher --debug python -u /workspace/train.py
+      env:
+        - name: EPOCHS
+          value: "50"
+        - name: RANK
+          value: "3"
+        - name: LOCAL_RANK
+          value: "0"
+        - name: WORLD_SIZE
+          value: "4"
+        - name: MASTER_ADDR
+          value: fluidcr-tp-master.fluidcr-demo.svc.cluster.local
+        - name: MASTER_PORT
+          value: "29500"
+        - name: NCCL_SOCKET_IFNAME
+          value: eth0
+        - name: NCCL_IB_DISABLE
+          value: "1"
+        - name: OMP_NUM_THREADS
+          value: "1"
+        # HAMi-core's cuMemCreate hook crashes on NCCL's host-memory cuMem
+        # buffers (SIGSEGV in libvgpu.so); NCCL must not use them.
+        - name: NCCL_CUMEM_HOST_ENABLE
+          value: "0"
+        # Cap the CPU ISA at AVX2 so an archive from gpu-1 (AVX-512) restores on
+        # gpu-3 (no AVX-512). A restored process keeps the environment it was
+        # checkpointed with, so this must be set when the pod is created.
+        - name: GLIBC_TUNABLES
+          value: "glibc.cpu.hwcaps=-AVX512F,-AVX512BW,-AVX512CD,-AVX512DQ,-AVX512VL,-AVX512_VBMI,-AVX512_VBMI2,-AVX512_VNNI,-AVX512_BITALG,-AVX512_VPOPCNTDQ,-AVX512_IFMA,-AVX512_BF16,-AVX512_FP16"
+        - name: ATEN_CPU_CAPABILITY
+          value: "avx2"
+        - name: MKL_ENABLE_INSTRUCTIONS
+          value: "AVX2"
+        - name: OPENBLAS_CORETYPE
+          value: "Haswell"
+        - name: NPY_DISABLE_CPU_FEATURES
+          value: "AVX512F AVX512CD AVX512_SKX AVX512_CLX AVX512_CNL AVX512_ICL"
+        # Coordinated checkpoint at the optimizer-step boundary, roles from the
+        # shared manifest (target: save + exit; survivor: pause, keep VRAM).
+        - name: FLUIDCR_DISTRIBUTED
+          value: "1"
+        - name: FLUIDCR_CHECKPOINT_DIR
+          value: /checkpoint/fluidcr-tp/run
+        - name: FLUIDCR_CHECKPOINT_PATH
+          value: /checkpoint/fluidcr-tp/run/rank3/latest.pt
+        - name: FLUIDCR_REGISTRY_DIR
+          value: /tmp/fluidcr-workers
+      resources:
+        requests:
+          cpu: "1"
+          memory: 8Gi
+        limits:
+          cpu: "8"
+          memory: 32Gi
+        claims:
+          - name: gpu
+      ports:
+        - name: fluidcr-ctrl
+          containerPort: 8298
+        - name: rendezvous
+          containerPort: 29500
+      readinessProbe:
+        tcpSocket:
+          port: 8298
+        initialDelaySeconds: 10
+        periodSeconds: 10
+      volumeMounts:
+        - name: workspace
+          mountPath: /workspace
+        - name: checkpoint
+          mountPath: /checkpoint
+        - name: dshm
+          mountPath: /dev/shm
+  volumes:
+    - name: workspace
+      configMap:
+        name: fluidcr-tp-script
+    - name: checkpoint
+      persistentVolumeClaim:
+        claimName: fluidcr-checkpoint-shared
+    - name: dshm
+      emptyDir:
+        medium: Memory
+        sizeLimit: 4Gi

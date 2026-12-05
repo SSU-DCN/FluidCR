@@ -1,0 +1,127 @@
+# Plain PyTorch tensor parallel (torch.distributed.tensor.parallel) training,
+# one rank per pod. The pods find each other through RANK/WORLD_SIZE/MASTER_ADDR
+# set in their specs. It holds no FluidCR code.
+#
+# Every Linear is split across the 4 ranks (Megatron-style column/row pairs),
+# so every parameter is a DTensor and each rank holds 1/4 of it. All ranks work
+# on the same batch: tensor parallelism splits the model, not the data.
+#
+# The loop issues no collective of its own outside the model, the gradient
+# clipping and the optimizer step: a survivor of a partial migration resumes
+# right after scheduler.step() while a restored rank starts a fresh iteration,
+# so an extra all_reduce between the two would not line up.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fluidcr-tp-script
+  namespace: fluidcr-demo
+data:
+  train.py: |
+    import os
+    import socket
+    import time
+
+    import torch
+    import torch.distributed as dist
+    import torch.nn as nn
+    import torch.nn.functional as F
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import Replicate
+    from torch.distributed.tensor.parallel import ColwiseParallel, RowwiseParallel, parallelize_module
+    from torch.utils.data import DataLoader, DistributedSampler, TensorDataset
+
+    EPOCHS = int(os.environ.get("EPOCHS", "50"))
+    BATCH = int(os.environ.get("BATCH", "32"))
+    SAMPLES = int(os.environ.get("SAMPLES", "8192"))
+    HIDDEN = int(os.environ.get("HIDDEN", "2048"))
+    LAYERS = int(os.environ.get("LAYERS", "6"))
+    STEP_DELAY = float(os.environ.get("STEP_DELAY", "0.05"))
+    LOG_EVERY = int(os.environ.get("LOG_EVERY", "20"))
+    DEVICE = os.environ.get("DEVICE", "cuda")
+
+    for key, value in (("RANK", "0"), ("LOCAL_RANK", "0"), ("WORLD_SIZE", "1"),
+                       ("MASTER_ADDR", "127.0.0.1"), ("MASTER_PORT", "29500")):
+        os.environ.setdefault(key, value)
+    local_rank = int(os.environ["LOCAL_RANK"])
+    if DEVICE == "cuda":
+        torch.cuda.set_device(local_rank)
+    dist.init_process_group("nccl" if DEVICE == "cuda" else "gloo")
+    rank, world = dist.get_rank(), dist.get_world_size()
+    gpu = torch.cuda.get_device_name(local_rank) if DEVICE == "cuda" else "cpu"
+    print(f"[rank {rank}/{world}] host={socket.gethostname()} gpu={gpu}", flush=True)
+
+
+    class Block(nn.Module):
+        def __init__(self, dim):
+            super().__init__()
+            self.norm = nn.LayerNorm(dim, elementwise_affine=False)
+            self.fc1 = nn.Linear(dim, 2 * dim)
+            self.fc2 = nn.Linear(2 * dim, dim)
+
+        def forward(self, x):
+            return x + self.fc2(F.gelu(self.fc1(self.norm(x))))
+
+
+    class Net(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.inp = nn.Linear(512, HIDDEN)
+            self.blocks = nn.ModuleList(Block(HIDDEN) for _ in range(LAYERS))
+            self.out = nn.Linear(HIDDEN, 10)
+
+        def forward(self, x):
+            x = self.inp(x)
+            for block in self.blocks:
+                x = block(x)
+            return self.out(x)
+
+
+    # Fixed fake classification data: the same on every rank and every run.
+    # Every rank of a tensor-parallel group must see the same batch, so the
+    # sampler shuffles for a single replica.
+    gen = torch.Generator().manual_seed(1234)
+    inputs = torch.randn(SAMPLES, 512, generator=gen)
+    labels = (inputs @ torch.randn(512, 10, generator=gen)).argmax(dim=1)
+    dataset = TensorDataset(inputs, labels)
+    sampler = DistributedSampler(dataset, num_replicas=1, rank=0, shuffle=True, seed=0)
+    loader = DataLoader(dataset, batch_size=BATCH, sampler=sampler, drop_last=True)
+
+    # Same initial weights on every rank, then split. Inside a block, fc1 is
+    # split by output features and fc2 by input features, so the block needs
+    # one all-reduce forward and one backward. The input and output layers
+    # are split too and hand a replicated activation to the next layer.
+    torch.manual_seed(0)
+    mesh = init_device_mesh(DEVICE, (world,), mesh_dim_names=("tp",))
+    plan = {
+        "inp": ColwiseParallel(output_layouts=Replicate()),
+        "out": RowwiseParallel(input_layouts=Replicate()),
+    }
+    for i in range(LAYERS):
+        plan[f"blocks.{i}.fc1"] = ColwiseParallel()
+        plan[f"blocks.{i}.fc2"] = RowwiseParallel()
+    model = parallelize_module(Net().to(DEVICE), mesh, plan)
+    n_params = sum(p.numel() for p in model.parameters())
+    n_local = sum(p.to_local().numel() for p in model.parameters())
+    print(f"[rank {rank}] TP: {n_params / 1e6:.1f}M parameters, {n_local / 1e6:.1f}M held by this rank", flush=True)
+
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=0.01)
+    total_steps = EPOCHS * len(loader)
+    scheduler = torch.optim.lr_scheduler.OneCycleLR(optimizer, max_lr=1e-3, total_steps=total_steps, pct_start=0.05)
+
+    for epoch in range(EPOCHS):
+        sampler.set_epoch(epoch)
+        for step, (x, y) in enumerate(loader):
+            x, y = x.to(DEVICE, non_blocking=True), y.to(DEVICE, non_blocking=True)
+            loss = F.cross_entropy(model(x), y)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            optimizer.step()
+            scheduler.step()
+            optimizer.zero_grad(set_to_none=True)
+            if step % LOG_EVERY == 0:
+                print(f"[rank {rank}] Epoch {epoch} | Step {step}/{len(loader)} | global {scheduler.last_epoch} "
+                      f"| loss {loss.item():.6f} | lr {scheduler.get_last_lr()[0]:.3e}", flush=True)
+            time.sleep(STEP_DELAY)
+
+    print(f"[rank {rank}] Training complete at global step {scheduler.last_epoch}.", flush=True)
+    dist.destroy_process_group()

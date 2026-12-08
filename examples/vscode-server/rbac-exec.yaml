@@ -1,0 +1,43 @@
+# Lets the editor container drive the trainer container through `kubectl exec`.
+#
+# The namespace's default service account cannot do this: the cluster-wide
+# `kernel-controller` role grants `create` on `pods`, which is not the same as
+# `create` on the `pods/exec` subresource. `kubectl auth can-i create pods/exec`
+# answers yes against that role and the API server still denies the call, so
+# trust the exec itself, not can-i.
+#
+# Scope is deliberately narrow: exec into pods of this namespace, nothing else.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: vscode-exec
+  namespace: anhvt
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: vscode-exec
+  namespace: anhvt
+rules:
+# kubectl exec resolves the pod before opening the stream, so plain `get` on
+# pods is required alongside the subresource.
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get"]
+- apiGroups: [""]
+  resources: ["pods/exec"]
+  verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: vscode-exec
+  namespace: anhvt
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: vscode-exec
+subjects:
+- kind: ServiceAccount
+  name: vscode-exec
+  namespace: anhvt

@@ -1,0 +1,12 @@
+# Multi-stage build of the FluidCR admission webhook server.
+FROM golang:1.24 AS build
+WORKDIR /src
+COPY webhook/go.mod webhook/go.sum ./
+RUN go mod download
+COPY webhook/ ./
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -o /out/webhook ./cmd/webhook
+
+FROM gcr.io/distroless/static:nonroot
+COPY --from=build /out/webhook /webhook
+USER 65532:65532
+ENTRYPOINT ["/webhook"]

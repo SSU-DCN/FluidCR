@@ -1,0 +1,21 @@
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: fluidcr-selfsigned
+  namespace: fluidcr-system
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: fluidcr-webhook-cert
+  namespace: fluidcr-system
+spec:
+  secretName: fluidcr-webhook-tls
+  dnsNames:
+  - fluidcr-webhook.fluidcr-system.svc
+  - fluidcr-webhook.fluidcr-system.svc.cluster.local
+  issuerRef:
+    name: fluidcr-selfsigned
+    kind: Issuer

@@ -1,0 +1,12 @@
+# Build with: kubectl create configmap fluidcr-demo-train \
+#   --from-file=train.py=examples/webhook/train.py -n fluidcr-demo --dry-run=client -o yaml
+# Or apply this file after pasting train.py contents under data.train.py.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fluidcr-demo-train
+  namespace: fluidcr-demo
+data:
+  train.py: |
+    # Replace with the contents of examples/webhook/train.py, or generate this
+    # ConfigMap from the file using the kubectl command in the comment above.

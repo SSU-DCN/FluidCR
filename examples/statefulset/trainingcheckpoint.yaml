@@ -1,0 +1,205 @@
+# Operator-driven partial migration of a 3-rank DDP job.
+#
+# This is the automated form of flow (B) in ddp-statefulset.yaml: one
+# TrainingCheckpoint replaces the whole manual sequence
+#
+#   fluidcr-ctrl checkpoint --rank 1,2      -> spec.ranks
+#   curl .../checkpoint/<ns>/<pod>/trainer  -> kubelet CRIU call, one per rank
+#   kubectl scale statefulset ... --replicas=0 && kubectl wait --for=delete
+#
+# and records, per rank, everything a restore needs: statefulSetName, nodeName,
+# containerName and archivePath.
+#
+# WHAT THE CONTROLLER DOES, IN ORDER
+#   Preflight                GET /status and refuse to start if the shared PVC
+#                            still holds a lock, pause-lock or migration manifest
+#                            from an earlier round. Not tidiness: a leftover lock
+#                            is byte-for-byte what a rank parking for THIS round
+#                            looks like, and gpu_workers_alive also reads 0 in the
+#                            gap between one worker exiting and the next opening
+#                            its GPU -- so with leftovers present the park barrier
+#                            can pass instantly and the CRIU dump captures a
+#                            container that never stopped training. Clear them with
+#                            `fluidcr-ctrl resume --all`, or set
+#                            preflightPolicy: Warn/Skip to proceed anyway.
+#   AppCheckpointing         ONE POST /checkpoint {"ranks":[1,2]} to a single pod.
+#                            The in-pod handler bumps the shared generation and
+#                            writes the target manifest to the PVC, and
+#                            all_reduce(MAX) propagates "pending" to every rank,
+#                            so a second call would corrupt the round rather than
+#                            help it. Prefers a SURVIVOR as coordinator: it is
+#                            never scaled down, so it stays reachable for a later
+#                            resume.
+#   WaitingForPark           Polls GET /status on each target pod until
+#                            own_lock && gpu_workers_alive == 0 AND the lock is
+#                            younger than this round (own_lock_age_seconds vs the
+#                            time since the checkpoint was declared, plus
+#                            parkLockSlackSeconds). Dumping before that captures a
+#                            process still holding GPU memory and yields an
+#                            archive CRIU cannot restore; accepting an older lock
+#                            does the same thing while looking correct. Each rank's
+#                            saved training step is recorded here, from the sidecar
+#                            next to its .pt, so a restore can check the ranks
+#                            still agree before resuming them.
+#   ContainerCheckpointing   Concurrent kubelet CRIU dumps, all-or-nothing. If
+#                            one rank fails, NO rank is scaled down: a
+#                            half-migrated set cannot be recovered, because one
+#                            `resume --all` clears every lock on the PVC at once
+#                            and would leave the rest blocked inside
+#                            init_process_group.
+#   ScalingDown              replicas=0 per rank, then waits for the pod object
+#                            to disappear. Only then is the GPU actually free.
+#   Completed                The world stays PAUSED on purpose -- rank 0 sits at
+#                            its pause-lock holding model+optimizer state in VRAM,
+#                            waiting for the targets to come back. This is the
+#                            hand-off state a restore consumes. status.survivors
+#                            records which pods hold that state, by UID: if one of
+#                            them is replaced its VRAM is gone, and the restore
+#                            refuses to resume a world that no longer matches.
+#
+# PREREQUISITES
+#   * The FluidCR wheel in /dist must expose GET /status (fluidcr-ctrl status
+#     works in the pod). Pods pick it up on creation, not in place.
+#   * CRD installed and the manager running:
+#       cd operator && make install
+#       # in-cluster:  make docker-build docker-push deploy IMG=<registry>/fluidcr-operator:<tag>
+#       # or locally:  see docs/BUILD.md (needs a kubelet SA token on the host)
+#   * All three ranks Ready and training:
+#       kubectl apply -f examples/statefulset/ddp-statefulset.yaml
+#       kubectl wait --for=condition=Ready pod -l app=fluidcr-ddp-sts -n fluidcr-demo --timeout=10m
+#       kubectl exec -n fluidcr-demo fluidcr-ddp-rank0-0 -- fluidcr-ctrl status
+#     The last command must report locks: [], pause_locks: [] and manifest: null.
+#     Leftovers from an aborted round make new pods park immediately or make this
+#     round inherit a stale target set; clear them with `fluidcr-ctrl resume --all`.
+#     The Preflight phase checks exactly this, so a dirty PVC now fails the
+#     resource instead of quietly producing a bad archive -- but checking first
+#     still saves a round trip.
+#
+# RUN
+#   kubectl apply -f examples/statefulset/trainingcheckpoint.yaml
+#   kubectl get trainingcheckpoint -n fluidcr-demo -w
+#   kubectl describe trainingcheckpoint ddp-migrate-rank12 -n fluidcr-demo
+#
+#   While it sits in WaitingForPark, the per-pod snapshot says why:
+#     kubectl exec -n fluidcr-demo fluidcr-ddp-rank1-0 -- fluidcr-ctrl status
+#   own_lock still false means the worker is still in torch.save;
+#   gpu_workers_alive > 0 means it has not exited yet.
+#
+# AFTER Completed -- BRING THE RANKS BACK
+#   The supported way is trainingrestore.yaml (or trainingmigration.yaml, which
+#   owns both halves and needs no sequencing by hand):
+#     kubectl apply -f examples/statefulset/trainingrestore.yaml
+#
+#   The inputs it consumes, should you want to see them:
+#   kubectl get trainingcheckpoint ddp-migrate-rank12 -n fluidcr-demo -o jsonpath=\
+#   '{range .status.ranks[*]}{.rank}{"\t"}{.statefulSetName}{"\t"}{.nodeName}{"\t"}{.containerName}{"\t"}{.globalStep}{"\t"}{.archivePath}{"\n"}{end}'
+#
+#   The same thing by hand, i.e. steps 4-6 of flow (B). The nodeSelector is not
+#   optional on a multi-node cluster: the archive only exists on the node that
+#   produced it.
+#     ARCHIVE=<archivePath>; NODE=<nodeName>
+#     kubectl patch statefulset fluidcr-ddp-rank1 -n fluidcr-demo --type=json -p="[
+#       {\"op\":\"add\",\"path\":\"/spec/template/metadata/annotations\",
+#        \"value\":{\"checkpoint-restore.crio.io/trainer\":\"$ARCHIVE\"}},
+#       {\"op\":\"add\",\"path\":\"/spec/template/spec/nodeSelector\",
+#        \"value\":{\"kubernetes.io/hostname\":\"$NODE\"}}]"
+#     kubectl scale statefulset fluidcr-ddp-rank1 -n fluidcr-demo --replicas=1
+#     # once ALL targets are Running, drop the annotation, THEN resume once
+#     kubectl patch statefulset fluidcr-ddp-rank1 -n fluidcr-demo --type=json \
+#       -p='[{"op":"remove","path":"/spec/template/metadata/annotations"}]'
+#     kubectl exec -n fluidcr-demo fluidcr-ddp-rank0-0 -- fluidcr-ctrl resume --all
+#
+#   Removing the annotation is mandatory: leave it and the next recreation of
+#   that rank (drain, eviction) restores the OLD memory image and the rank
+#   silently rewinds.
+#
+#   Abandoning the round instead of restoring: scale the targets back to 1 with
+#   no annotation (they reload /checkpoint/rankN/latest.pt on their own), wait
+#   for both to be Running, then `fluidcr-ctrl resume --all`. Resuming while a
+#   target is still absent leaves the survivors burning the NCCL PG timeout.
+#
+# SAFER VARIANTS WORTH RUNNING FIRST
+#   Smoke test, zero effect on training -- a rank that does not exist keeps the
+#   resource in Pending and sends no signal at all:
+#     spec: {selector: ..., ranks: [99]}
+#   Exercises the full checkpoint path but keeps the pods alive (the world is
+#   still paused afterwards, so finish with `fluidcr-ctrl resume --all`):
+#     spec: {selector: ..., ranks: [1], scaleDown: false}
+#   Exercises the failure path -- park detection times out, nothing is scaled
+#   down and the world is left paused for you to inspect, exactly as any other
+#   mid-round failure leaves it:
+#     spec: {selector: ..., ranks: [1], parkTimeoutSeconds: 5}
+#   Release it afterwards with `fluidcr-ctrl resume --all`, or add
+#   resumeOnFailure: true to have the controller do that itself.
+apiVersion: fluidcr.dcnlab.com/v1alpha1
+kind: TrainingCheckpoint
+metadata:
+  name: ddp-migrate-rank12
+  namespace: fluidcr-demo
+spec:
+  # Must match the WHOLE world, survivors included. The controller derives each
+  # pod's rank from the rank label, and it needs the survivors both to pick a
+  # coordinator and to resume the job if the round fails. Narrowing this to the
+  # target ranks would leave it with no reachable pod after scale-down.
+  selector:
+    matchLabels:
+      app: fluidcr-ddp-sts
+
+  # WHICH RANKS -- exactly one of `ranks` or `allRanks: true`, never both and
+  # never neither. A round that does not say what it targets is the one mistake
+  # that cannot be undone, so the CRD rejects silence instead of reading it as
+  # "everything".
+  #
+  #   ranks: [1]        one rank frees its GPU, the other two keep training state
+  #   ranks: [1, 2]     two ranks, ONE coordinated round (below)
+  #   allRanks: true    the whole world -- a full checkpoint
+  #
+  # Ranks 1 and 2 free their GPUs in ONE coordinated round -- genuinely
+  # concurrent, because each rank owns its own StatefulSet and therefore its own
+  # pod template and node pin. Rank 0 keeps its VRAM and parks.
+  ranks: [1,2]
+
+  # allRanks: true
+  #
+  # Every rank the selector finds, resolved when the round starts and then frozen
+  # for its duration. Prefer it over spelling out `[0, 1, 2]` whenever you mean
+  # "the world": a literal list means "these ranks", so a job that grows to four
+  # turns the next round into a partial migration and says nothing about it --
+  # rank 3 quietly becomes a survivor.
+  #
+  # A full checkpoint is a different shape of outcome, not just a bigger one:
+  #   * No survivor. Nothing holds model or optimizer state in VRAM, and the
+  #     world exists only as .pt files plus CRIU archives on disk.
+  #   * No pod left to answer the control API until a restore scales one back up,
+  #     so `fluidcr-ctrl status` and `resume --all` have nowhere to land.
+  #   * status.survivors is empty, so the restore's Verifying phase has no
+  #     survivor identity to check -- one safety net fewer.
+  #   * In exchange the .pt set is complete and consistent across every rank, so
+  #     it IS a valid cold-start point. The "delete the .pt after a restore" rule
+  #     applies to PARTIAL rounds, where survivors never write one.
+
+  # Everything below is optional and carries the value shown as a CRD default, so
+  # `kubectl get trainingcheckpoint <name> -o yaml` always shows what is in effect.
+  #
+  # rankLabel: fluidcr-rank        # set as a pod label by ddp-statefulset.yaml
+  # container: trainer             # auto-resolved while the pod has one container
+  # ctrlPort: 8298                 # 0/unset reads FLUIDCR_CTRL_PORT from the pod
+  # coordinatorRank: 0             # unset picks the lowest-numbered survivor
+  # scaleDown: true                # false keeps the pods (and their GPUs) in place
+  # resumeOnFailure: false         # true lets the controller clear every lock by
+  #                                # itself when a round fails or is deleted
+  #                                # mid-round. Off by default: `resume --all` is
+  #                                # global and irreversible, and if the round had
+  #                                # already scaled a rank down the survivors
+  #                                # would rebuild waiting for a rank that is not
+  #                                # coming back. A paused world costs only time.
+  # preflightPolicy: Enforce       # Warn records leftovers and continues; Skip
+  #                                # does not look. Skip only when you know the
+  #                                # locks are yours -- see the Preflight note.
+  # parkLockSlackSeconds: 60       # tolerance on the lock-age check; absorbs NFS
+  #                                # mtime granularity and node/storage clock skew
+  # appCheckpointTimeoutSeconds: 300
+  # parkTimeoutSeconds: 900        # raise it for large models on slow NFS
+  # kubeletTimeoutSeconds: 600
+  # scaleDownTimeoutSeconds: 300
+  # statusTimeoutSeconds: 30       # per /status call, used by preflight and park

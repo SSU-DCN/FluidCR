@@ -1,0 +1,24 @@
+sequenceDiagram
+    autonumber
+    
+    box LightGreen Destination Node
+        participant DestAgent as Migration Agent
+        participant DestCR as Container Runtime
+        participant DestCRIU as CRIU
+        participant DestFluidCR as FluidCR Library
+        participant DestApp as AI/ML Application
+    end
+
+    %% PHASE 2: RESTORATION
+    rect rgb(240, 255, 240)
+        Note over DestAgent, DestApp: Phase 2: Restoration & Training Resume
+        DestAgent->>DestCR: Trigger System-level resuming
+        DestCR->>DestCRIU: Restore container process tree
+        DestCRIU-->>DestCR: Processes restored
+        DestCR-->>DestAgent: Container Runtime Ready (GPU bound)
+        DestAgent->>DestFluidCR: Trigger App-level resuming (REST API)
+        DestFluidCR->>DestApp: Command PyTorch load
+        Note over DestApp: Load model state<br/>from RAM to new GPU
+        DestApp-->>DestFluidCR: Resumed from checkpoint
+        DestFluidCR-->>DestAgent: Training successfully resumed
+    end

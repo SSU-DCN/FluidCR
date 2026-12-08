@@ -1,0 +1,3 @@
+# FluidCR — Heterogeneous GPU Migration Framework
+# Core runtime dependency (sitecustomize.py monkey-patches torch internals)
+torch>=1.10

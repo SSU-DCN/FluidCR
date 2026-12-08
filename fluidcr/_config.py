@@ -1,0 +1,111 @@
+"""
+fluidcr._config -- Centralised configuration and logging.
+
+All tunables are read from environment variables at import time.
+"""
+
+import contextlib
+import os
+import sys
+from typing import Any, Iterator, Optional
+
+# ---------------------------------------------------------------------------
+# Environment-driven configuration
+# ---------------------------------------------------------------------------
+
+CHECKPOINT_PATH: str = os.environ.get(
+    "FLUIDCR_CHECKPOINT_PATH", "/checkpoint/latest.pt"
+)
+
+EXIT_CODE: int = int(os.environ.get("FLUIDCR_EXIT_CODE", "99"))
+
+# Descriptors the Launcher hands down through ``pass_fds``. Both point at
+# anonymous memory, so the checkpoint moves between the two processes without
+# touching the shared volume. Read at call time, not import time: the Launcher
+# sets them per spawn, and a Worker that outlives one round must not reuse the
+# descriptor of a previous one.
+SAVE_FD_ENV: str = "FLUIDCR_SAVE_FD"
+RESUME_FD_ENV: str = "FLUIDCR_RESUME_FD"
+
+# Logging verbosity: DEBUG, INFO (default), QUIET
+LOG_LEVEL: str = os.environ.get("FLUIDCR_LOG_LEVEL", "INFO").upper()
+
+# ---------------------------------------------------------------------------
+# Checkpoint handover
+# ---------------------------------------------------------------------------
+
+def inherited_fd(name: str) -> Optional[int]:
+    """Return the descriptor published under environment variable *name*.
+
+    None when it is unset, unparseable, or no longer open -- every caller has a
+    file-backed fallback, so an unusable descriptor degrades instead of failing.
+    """
+    raw = os.environ.get(name, "")
+    if not raw:
+        return None
+    try:
+        fd = int(raw)
+        os.fstat(fd)
+    except (ValueError, OSError):
+        return None
+    return fd
+
+
+@contextlib.contextmanager
+def open_checkpoint() -> Iterator[Optional[Any]]:
+    """Yield a seekable stream over the checkpoint to resume from, or None.
+
+    Prefers the Launcher's in-memory handover; falls back to CHECKPOINT_PATH.
+    The stream is a duplicate, so closing it leaves the handover intact for a
+    second reader -- the HF Trainer peeks at the epoch before the optimizer that
+    triggers the real load exists.
+    """
+    fd = inherited_fd(RESUME_FD_ENV)
+    if fd is not None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        stream = os.fdopen(os.dup(fd), "rb")
+        try:
+            yield stream
+        finally:
+            stream.close()
+        return
+    if not os.path.isfile(CHECKPOINT_PATH):
+        yield None
+        return
+    with open(CHECKPOINT_PATH, "rb") as stream:
+        yield stream
+
+
+def release_checkpoint_handover() -> None:
+    """Close the resume handover, returning its memory to the kernel.
+
+    Called once the weights are in the model: the Worker holds the last
+    reference, so this is what turns the anonymous memory loose instead of
+    letting it sit for the whole training run.
+    """
+    fd = inherited_fd(RESUME_FD_ENV)
+    os.environ.pop(RESUME_FD_ENV, None)
+    if fd is None:
+        return
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Lightweight logger
+# ---------------------------------------------------------------------------
+
+_LEVELS = {"DEBUG": 0, "INFO": 1, "QUIET": 2}
+
+
+def log(msg: str, *, level: str = "INFO") -> None:
+    """Print a ``[FluidCR]``-prefixed message if *level* >= configured threshold."""
+    if _LEVELS.get(level, 1) >= _LEVELS.get(LOG_LEVEL, 1):
+        print(f"[FluidCR] {msg}", flush=True)
+
+
+def warn(msg: str) -> None:
+    """Print a warning to *stderr* (always shown, even in QUIET mode)."""
+    print(f"[FluidCR] WARNING -- {msg}", file=sys.stderr, flush=True)

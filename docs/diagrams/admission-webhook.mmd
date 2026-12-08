@@ -1,0 +1,40 @@
+sequenceDiagram
+    autonumber
+    participant Orchestrator as DL Framework
+    participant Webhook as Admission Webhook
+    participant Kubelet as Node Kubelet
+    participant InitC as InitContainer
+    participant Volume as Shared Volume
+    participant MainC as Main Container
+
+    activate Orchestrator
+    Orchestrator->>Webhook: Pod Creation Request
+    activate Webhook
+    
+    Note over Webhook: - Add Shared Volume<br/>- Add InitContainer<br/>- Overwrite Main Entrypoint<br/>- Inject ENV vars
+    
+    Webhook->>Kubelet: Mutated Pod Spec
+    deactivate Webhook
+    
+    Kubelet->>InitC: Start InitContainer
+    activate InitC
+    InitC<<->>Volume: Mounts Shared Volume
+    activate Volume
+    InitC<<->>Volume: Save FluidCR Lib to Shared Volume
+    InitC-->>Kubelet: InitContainer Exits Successfully
+    deactivate InitC
+    deactivate Volume
+
+    Kubelet->>MainC: Start Main Container (Mutated Entrypoint)
+    activate MainC
+    MainC<<->>Volume: Mounts Shared Volume
+    activate Volume
+    MainC<<->>Volume: Load FluidCR Lib
+    
+    Note over MainC,Volume: AI Framework Wrapper hooks <br/>into PyTorch/TensorFlow dynamically.
+    MainC-->>MainC: ML/AI Workload Running
+    deactivate MainC
+    deactivate Volume
+    deactivate Orchestrator
+
+    

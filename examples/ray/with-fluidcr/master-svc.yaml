@@ -1,0 +1,18 @@
+# NCCL rendezvous address.  Selector picks the single rank-0 worker pod,
+# regardless of its random KubeRay-generated name.  All other ranks connect
+# to this Service's DNS as MASTER_ADDR.
+apiVersion: v1
+kind: Service
+metadata:
+  name: fluidcr-master-svc
+  namespace: fluidcr-demo
+spec:
+  clusterIP: None   # headless: resolves directly to the rank-0 pod IP
+  selector:
+    app: fluidcr-ddp
+    fluidcr-rank: "0"
+  ports:
+    - name: rendezvous
+      port: 29500
+      targetPort: 29500
+  publishNotReadyAddresses: true

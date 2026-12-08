@@ -1,0 +1,17 @@
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaim
+metadata:
+  name: shared-time-slicing-gpu
+  namespace: fluidcr-demo
+spec:
+  devices:
+    requests:
+      - name: time-slicing-gpu
+        exactly:
+          allocationMode: ExactCount
+          count: 1
+          deviceClassName: gpu.nvidia.com
+          selectors:
+          - cel:
+              # expression: device.attributes["gpu.nvidia.com"].uuid == "GPU-8b22cd1c-83b5-d862-1680-c8a9a6b3a3f4" # GPU-1
+              expression: device.attributes["gpu.nvidia.com"].productName.contains("V100")

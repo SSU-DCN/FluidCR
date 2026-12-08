@@ -1,0 +1,106 @@
+# One round of partial migration, end to end, as a single object.
+#
+# A TrainingMigration owns a TrainingCheckpoint and then a TrainingRestore. Both
+# remain independently usable -- this exists because sequencing them by hand means
+# watching one resource reach Completed before creating the other, and because the
+# pair is what a migration actually is.
+#
+#   ddp-move-rank1                  (this resource)
+#     |- ddp-move-rank1-checkpoint  TrainingCheckpoint, created immediately
+#     `- ddp-move-rank1-restore     TrainingRestore, created after the checkpoint
+#                                   completes (and after holdSeconds, if set)
+#
+# Both children are OWNED, so deleting this resource deletes them and their
+# finalizers run: a staged restore annotation is stripped, so no rank is left
+# pointing at an old memory image. The checkpoint locks are NOT released -- see
+# checkpoint.resumeOnFailure -- so an unfinished round leaves the world paused
+# rather than restarting it behind your back. Release it yourself with
+# `fluidcr-ctrl resume --all`.
+#
+# PHASES
+#   Checkpointing   the child checkpoint is running; its own phases (Preflight,
+#                   AppCheckpointing, WaitingForPark, ContainerCheckpointing,
+#                   ScalingDown) are visible on that resource
+#   Holding         only with holdSeconds: the ranks are down and their GPUs are
+#                   free, and the restore has not started yet
+#   Restoring       the child restore is running (Preparing, ScalingUp,
+#                   WaitingForReady, Cleanup, Verifying, Resuming)
+#   Completed       the ranks are back and training resumed
+#   Failed          a child failed. It is NOT undone here: the child controller
+#                   already decided what is safe -- both halves leave the world
+#                   paused, with the survivors' VRAM and any archives intact --
+#                   and its status says what happened and how to release it.
+#
+# WHY holdSeconds IS THE INTERESTING KNOB
+#   It is the GPU-lending window: the listed ranks stay down for that long while
+#   the survivors keep model and optimizer state resident in VRAM, then the job
+#   continues from exactly where it stopped. The cost of the window is bounded and
+#   known in advance, which is what makes it schedulable against another workload.
+#   skipRestore: true is the open-ended version -- the GPUs stay free until you
+#   apply a TrainingRestore (or flip the flag back) yourself.
+#
+# RUN
+#   kubectl apply -f examples/statefulset/trainingmigration.yaml
+#   kubectl get trainingmigration -n fluidcr-demo -w
+#
+#   Both halves at once:
+#     kubectl get trainingmigration,trainingcheckpoint,trainingrestore -n fluidcr-demo
+#   Why a phase is stuck is always on the child, never here:
+#     kubectl describe trainingcheckpoint ddp-move-rank1-checkpoint -n fluidcr-demo
+#
+#   Once Completed, delete the per-rank .pt -- the state is back in the running
+#   processes, and a leftover file makes a later cold start inconsistent (only the
+#   ranks that have one resume from it). See trainingrestore.yaml for the caveat:
+#     kubectl exec -n fluidcr-demo fluidcr-ddp-rank0-0 -- \
+#       bash -c 'rm -f /checkpoint/rank*/latest.pt /checkpoint/rank*/latest.pt.meta.json'
+#
+# THE RANKS COME BACK ON THE NODE THEY LEFT
+#   The checkpoint is the CRIU archive and nothing else -- the Worker saves into a
+#   memfd that the dump captures, so no .pt reaches the volume for a fresh
+#   container to read. An archive is a file on one node's disk, so the node is not
+#   a choice: restore.placements can name the StatefulSet a rank comes back into,
+#   its nodeSelector and the ResourceClaimTemplate behind its GPU, but a selector
+#   the archive's own node cannot satisfy is refused rather than applied. Passed
+#   through verbatim to the child TrainingRestore; see trainingrestore.yaml.
+#
+#     restore:
+#       placements:
+#         - rank: 1
+#           nodeSelector:
+#             kubernetes.io/hostname: gpu-1
+#           resourceClaimTemplateName: fluidcr-ddp-gpu-v100
+#
+apiVersion: fluidcr.dcnlab.com/v1alpha1
+kind: TrainingMigration
+metadata:
+  name: ddp-move-rank1
+  namespace: fluidcr-demo
+spec:
+  # The checkpoint half, passed verbatim to the child TrainingCheckpoint -- so
+  # every field of that CRD is available here, with the same defaults.
+  checkpoint:
+    # Must match the WHOLE world, survivors included: the controller reads each
+    # pod's rank from the rank label, and it needs a survivor both as coordinator
+    # and to resume the job if the round fails.
+    selector:
+      matchLabels:
+        app: fluidcr-ddp-sts
+    # Exactly one of ranks or allRanks. See trainingcheckpoint.yaml -- every
+    # field of that CRD is available here with the same meaning and defaults.
+    ranks:
+      - 1
+    # allRanks: true               # the whole world; no survivor, and the GPU
+    #                              # window is then bounded only by holdSeconds
+    # preflightPolicy: Enforce
+    # parkTimeoutSeconds: 900
+
+  # The restore half. Omit the whole block to bring every checkpointed rank back
+  # and resume, which is exactly what this says.
+  restore:
+    # consistencyPolicy: Enforce
+    # ranks: [1]                   # leaving a rank out keeps its GPU free
+    # placements: []               # per-rank destination; see above
+    # resume: true
+
+  # holdSeconds: 600               # keep the GPUs free for 10 minutes
+  # skipRestore: false             # true stops after the checkpoint

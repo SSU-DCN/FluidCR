@@ -1,0 +1,83 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ray-train-script
+  namespace: fluidcr-demo
+data:
+  train_ddp.py: |
+    import sys
+    import torch
+    import torch.optim as optim
+    from torch.utils.data import DataLoader, Dataset, DistributedSampler
+    from transformers import GPT2Config, GPT2LMHeadModel
+
+    import ray
+    import ray.train
+    import ray.train.torch as ray_torch
+    from ray.train import ScalingConfig
+    from ray.train.torch import TorchTrainer
+
+
+    class RandomTextDataset(Dataset):
+        def __init__(self, vocab_size, seq_len, length=10_000_000):
+            self.vocab_size = vocab_size
+            self.seq_len = seq_len
+            self.length = length
+
+        def __len__(self):
+            return self.length
+
+        def __getitem__(self, idx):
+            return torch.randint(0, self.vocab_size, (self.seq_len,))
+
+
+    def train_func(config):
+        ctx = ray.train.get_context()
+        rank = ctx.get_world_rank()
+        world_size = ctx.get_world_size()
+
+        model_cfg = GPT2Config(vocab_size=50257, n_layer=4, n_head=4, n_embd=256)
+        model = GPT2LMHeadModel(model_cfg)
+        model = ray_torch.prepare_model(model)
+
+        optimizer = optim.AdamW(model.parameters(), lr=5e-4)
+
+        dataset = RandomTextDataset(vocab_size=50257, seq_len=128)
+        sampler = DistributedSampler(
+            dataset, num_replicas=world_size, rank=rank, shuffle=True
+        )
+        dataloader = DataLoader(dataset, batch_size=8, sampler=sampler, num_workers=0)
+        dataloader = ray_torch.prepare_data_loader(dataloader)
+
+        num_epochs = config.get("num_epochs", 3)
+        model.train()
+
+        for epoch in range(num_epochs):
+            sampler.set_epoch(epoch)
+            for step, batch in enumerate(dataloader):
+                outputs = model(batch, labels=batch.clone())
+                loss = outputs.loss
+
+                optimizer.zero_grad()
+                loss.backward()
+                optimizer.step()
+
+                if step % 10 == 0 and rank == 0:
+                    print(f"Epoch {epoch} | Step {step} | Loss {loss.item():.4f}", flush=True)
+
+        if rank == 0:
+            print("Training completed.", flush=True)
+
+
+    if __name__ == "__main__":
+        ray.init()
+
+        trainer = TorchTrainer(
+            train_loop_per_worker=train_func,
+            train_loop_config={"num_epochs": 3},
+            scaling_config=ScalingConfig(num_workers=3, use_gpu=True),
+        )
+
+        result = trainer.fit()
+        print("Done:", result)
+        sys.exit(0)

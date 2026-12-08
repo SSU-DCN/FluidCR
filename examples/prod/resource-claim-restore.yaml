@@ -1,0 +1,17 @@
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaim
+metadata:
+  name: shared-time-slicing-gpu-restore
+  namespace: fluidcr-demo
+spec:
+  devices:
+    requests:
+      - name: time-slicing-gpu
+        exactly:
+          allocationMode: ExactCount
+          count: 1
+          deviceClassName: gpu.nvidia.com
+          selectors:
+          - cel: 
+              # expression: device.attributes["gpu.nvidia.com"].uuid == "GPU-e92160ac-3435-0a32-d8da-387b7818059e"
+              expression: device.attributes["gpu.nvidia.com"].productName.contains("5090")

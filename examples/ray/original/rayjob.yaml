@@ -1,0 +1,159 @@
+apiVersion: ray.io/v1
+kind: RayJob
+metadata:
+  name: ray-ddp-original
+  namespace: fluidcr-demo
+spec:
+  # Script that runs on the Ray head node.
+  # TorchTrainer inside it distributes train_func() to all GPU workers.
+  entrypoint: python /workspace/train_ddp.py
+  # entrypoint: RAY_DEDUP_LOGS=0 python /home/ray/test_ddp.py
+
+  # Clean up the RayCluster automatically after the job finishes.
+  shutdownAfterJobFinishes: true
+  ttlSecondsAfterFinished: 600
+
+  # Runtime env: applied AFTER Ray cluster is running (worker task env only).
+  # Ray itself must be installed via initContainer below -- runtimeEnvYAML
+  # cannot install Ray because Ray must already be running to apply it.
+  runtimeEnvYAML: |
+    pip:
+      - transformers
+    env_vars:
+      OMP_NUM_THREADS: "1"
+
+  # -------------------------------------------------------------------------
+  # Inline RayCluster spec
+  # -------------------------------------------------------------------------
+  rayClusterSpec:
+
+    # -- Head node -----------------------------------------------------------
+    headGroupSpec:
+      rayStartParams:
+        dashboard-host: "0.0.0.0"
+        num-cpus: "2"
+        num-gpus: "1"
+      template:
+        spec:
+          # Install Ray + deps into a shared emptyDir BEFORE KubeRay runs
+          # `ray start`. The initContainer uses the same image so the Python
+          # interpreter path matches the main container's shebang.
+          # initContainers:
+          #   - name: install-ray
+          #     image: 192.168.40.246:30080/anhvt/raytrain_base:v8
+          #     imagePullPolicy: IfNotPresent
+          #     command: ["/bin/bash", "-c"]
+          #     args:
+          #       - |
+          #         pip install 'ray[train]==2.3.0' transformers==4.18.0 \
+          #           --target=/ray-pkgs --ignore-installed --quiet
+          #     volumeMounts:
+          #       - name: ray-pkgs
+          #         mountPath: /ray-pkgs
+
+          resourceClaims:
+            - name: gpu
+              resourceClaimTemplateName: ray-worker-gpu-template
+          containers:
+            - name: ray-head
+              image: 192.168.40.246:30080/anhvt/raytrain_base:v8
+              imagePullPolicy: IfNotPresent
+              env:
+                - name: OMP_NUM_THREADS
+                  value: "1"
+                # Make `ray` binary and Python packages visible to the main container.
+                # - name: PYTHONPATH
+                #   value: "/ray-pkgs"
+                # - name: PATH
+                #   value: "/ray-pkgs/bin:/opt/conda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+              resources:
+                requests:
+                  cpu: "2"
+                  memory: "4Gi"
+                limits:
+                  cpu: "2"
+                  memory: "4Gi"
+                claims:
+                  - name: gpu
+              volumeMounts:
+                - name: workspace
+                  mountPath: /workspace
+                - name: ray-pkgs
+                  mountPath: /ray-pkgs
+
+          volumes:
+            - name: workspace
+              configMap:
+                name: ray-train-script
+            - name: ray-pkgs
+              emptyDir: {}
+
+    # -- GPU workers ---------------------------------------------------------
+    workerGroupSpecs:
+      - groupName: gpu-workers
+        replicas: 2
+        minReplicas: 2
+        maxReplicas: 2
+
+        rayStartParams:
+          num-gpus: "1"
+
+        template:
+          spec:
+            runtimeClassName: nvidia-cdi
+
+            # ResourceClaimTemplate creates a unique DRA claim per pod
+            # automatically — avoids HAMi webhook conflict with multiple replicas.
+            # Requires: kubectl apply -f resource-claim-template.yaml first.
+            resourceClaims:
+              - name: gpu
+                resourceClaimTemplateName: ray-worker-gpu-template
+
+            # initContainers:
+            #   - name: install-ray
+            #     image: 192.168.40.246:30080/anhvt/raytrain_base:v8
+            #     imagePullPolicy: IfNotPresent
+            #     command: ["/bin/bash", "-c"]
+            #     args:
+            #       - |
+            #         pip install 'ray[train]==2.3.0' transformers==4.18.0 \
+            #           --target=/ray-pkgs --ignore-installed --quiet
+            #     volumeMounts:
+            #       - name: ray-pkgs
+            #         mountPath: /ray-pkgs
+
+            containers:
+              - name: ray-worker
+                image: 192.168.40.246:30080/anhvt/raytrain_base:v8
+                imagePullPolicy: IfNotPresent
+                env:
+                  - name: OMP_NUM_THREADS
+                    value: "1"
+                  # - name: PYTHONPATH
+                  #   value: "/ray-pkgs"
+                  # - name: PATH
+                  #   value: "/ray-pkgs/bin:/opt/conda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+                resources:
+                  requests:
+                    cpu: "4"
+                    memory: "16Gi"
+                  limits:
+                    cpu: "4"
+                    memory: "16Gi"
+                  # GPU allocated via DRA claim above, not via extended resource.
+                  # Do NOT add nvidia.com/gpu here — HAMi webhook would create
+                  # duplicate ResourceClaim names across replicas.
+                  claims:
+                    - name: gpu
+                volumeMounts:
+                  - name: ray-pkgs
+                    mountPath: /ray-pkgs
+                  - name: workspace
+                    mountPath: /workspace
+
+            volumes:
+              - name: workspace
+                configMap:
+                  name: ray-train-script
+              - name: ray-pkgs
+                emptyDir: {}

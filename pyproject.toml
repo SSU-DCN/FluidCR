@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fluidcr"
+version = "0.3.6"
+description = "FluidCR: Heterogeneous GPU Migration framework for deep learning (PyTorch today, TensorFlow-ready)"
+readme = "README.md"
+requires-python = ">=3.6"
+license = { file = "LICENSE" }
+authors = [
+  { name = "Leehun", email = "lehuannhatrang98@gmail.com" }
+]
+classifiers = [
+  "Programming Language :: Python",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.6",
+  "License :: OSI Approved :: Apache Software License",
+  "Operating System :: POSIX :: Linux",
+  "Intended Audience :: Developers",
+  "Topic :: Software Development :: Libraries",
+  "Topic :: System :: Clustering",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/lehuannhatrang/FluidCR"
+
+[project.scripts]
+fluidcr-launcher = "fluidcr.launcher:main_cli"
+fluidcr-ctrl = "fluidcr.ctrl:main_cli"
+
+[tool.setuptools]
+py-modules = ["sitecustomize"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["fluidcr*"]
+
+# _bootstrap is a data directory, not a package: it must stay importable-as-a-
+# path-entry with nothing in it but sitecustomize.py (see fluidcr/launcher.py).
+[tool.setuptools.package-data]
+fluidcr = ["_bootstrap/sitecustomize.py"]
+
